@@ -27,7 +27,7 @@ ARG ENVOY_TOOLS_IMAGE=envoyproxy/envoy:tools-v1.34-latest@sha256:74a4aebd5cc9ca0
 # Base image Go must match go.mod's `toolchain` directive (go1.27.4).
 # GOTOOLCHAIN=local turns a drift between the two into a hard build error
 # instead of a silent mid-build toolchain download from dl.google.com.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 ENV GOTOOLCHAIN=local
 
 ARG TARGETOS
@@ -60,7 +60,7 @@ FROM ${ENVOY_TOOLS_IMAGE} AS envoy-tools
 # ---- runtime stage -------------------------------------------------------
 # distroless/cc (not /static): router_check_tool is a dynamically linked C++
 # binary needing glibc + libstdc++. The Go server itself stays CGO_ENABLED=0.
-FROM gcr.io/distroless/cc:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+FROM gcr.io/distroless/cc:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 
 ARG VERSION=dev
 ARG COMMIT=unknown
