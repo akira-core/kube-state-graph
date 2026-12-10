@@ -51,7 +51,7 @@ Groups are ordered so the module compiles after each one: the `pkg/build` consum
 
 ## 7. Integration checks
 
-- [ ] 7.1 With `docs/` staged or committed, run `make ci` (lint, vuln, test with `-race -shuffle=on`, check-docs, verify-mocks, containment) and confirm it passes with no mock regeneration needed.
+- [x] 7.1 With `docs/` staged or committed, run `make ci` (lint, vuln, test with `-race -shuffle=on`, check-docs, verify-mocks, containment) and confirm it passes with no mock regeneration needed.
 - [ ] 7.2 Push and confirm the Docker-gated `internal/integration` suite (`TestDedicatedBackendDrivesGraphAndStorage` and the rest) passes on CI.
 - [x] 7.3 Run `openspec validate remove-app-metadata-pod-field --strict` and confirm the change is valid.
 
