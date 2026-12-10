@@ -73,12 +73,12 @@ type Config struct {
 	// and required to differ.
 	AZLabel  string
 	EnvLabel string
-	// AppMetadataMetric names the per-pod application-metadata series
+	// AppMetadataMetric names the application-metadata series
 	// (--app-metadata-metric / KSG_APP_METADATA_METRIC). Empty disables the
 	// feature: no query is issued.
 	AppMetadataMetric string
 	// AppMetadataLabels is a comma-separated field=label list overriding any
-	// subset of the nine default bindings (--app-metadata-labels /
+	// subset of the eight default bindings (--app-metadata-labels /
 	// KSG_APP_METADATA_LABELS). Empty keeps every default. It is an error
 	// without AppMetadataMetric.
 	AppMetadataLabels string
@@ -223,7 +223,7 @@ func Parse(args []string, lookup LookupEnvFunc) (Config, error) {
 	fs.StringVar(&cfg.AZLabel, "az-label", cfg.AZLabel, "Upstream label the ?az= request parameter is matched against on every topology query.")
 	fs.StringVar(&cfg.EnvLabel, "env-label", cfg.EnvLabel, "Upstream label the ?env= request parameter is matched against on every topology query.")
 	fs.StringVar(&cfg.AppMetadataMetric, "app-metadata-metric", cfg.AppMetadataMetric, "Per-pod application-metadata metric. Empty disables the feature.")
-	fs.StringVar(&cfg.AppMetadataLabels, "app-metadata-labels", cfg.AppMetadataLabels, "Comma-separated field=label overrides for the application-metadata metric. Fields: app, user, ns_owner, namespace, pod, deploy_time, ns_group, ns_group_owner, ns_alias. Omitted fields keep their defaults.")
+	fs.StringVar(&cfg.AppMetadataLabels, "app-metadata-labels", cfg.AppMetadataLabels, "Comma-separated field=label overrides for the application-metadata metric. Fields: app, user, ns_owner, namespace, deploy_time, ns_group, ns_group_owner, ns_alias. Omitted fields keep their defaults.")
 	fs.Var(&volumeKeyRewriteFlag{dst: &cfg.NetAppVolumeKeyRewrite}, "netapp-volume-key-rewrite", "Ordered `<regex>=<replacement>` rule deriving the Harvest match token from a PVC's bound PV name. Repeat for several rules, applied in order. Unset uses `-=_`. Splits on the first `=`; write \\x3d for a literal one.")
 	fs.IntVar(&cfg.NetAppQoSScopeBatchBytes, "netapp-qos-scope-batch-bytes", cfg.NetAppQoSScopeBatchBytes, "Byte budget for one data-derived alternation: a scoped QoS query's `volume`, a storage-graph pod/node/controller-name read's scope, an application recovery's tracking-id or owner-name alternation, or a storage-rooted volume_labels read's aggregate / cluster / token set. A larger set is split across several queries; a literal alternation is also split at 100 values, independently of this budget.")
 	fs.IntVar(&cfg.UpstreamMaxConcurrency, "upstream-max-concurrency", cfg.UpstreamMaxConcurrency, "Maximum upstream queries in flight to each backend store, shared by every request. Excess queries wait until their build deadline. 0 disables the bound.")
@@ -483,19 +483,26 @@ func (c Config) Validate() error {
 // labelNameRE is the PromQL label-name grammar.
 var labelNameRE = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
-// appMetadataDefaults are the nine field=label bindings an operator keeps
-// by omitting them from --app-metadata-labels. The four added fields follow
-// the original five so a label collision names the earlier field first.
+// appMetadataDefaults are the eight field=label bindings an operator keeps
+// by omitting them from --app-metadata-labels, in the order a label collision
+// names the earlier field first.
 var appMetadataDefaults = []struct{ field, label string }{
 	{"app", promql.DefaultAppMetadataAppLabel},
 	{"user", promql.DefaultAppMetadataUserLabel},
 	{"ns_owner", promql.DefaultAppMetadataNSOwnerLabel},
 	{"namespace", promql.DefaultAppMetadataNamespaceLabel},
-	{"pod", promql.DefaultAppMetadataPodLabel},
 	{"deploy_time", promql.DefaultAppMetadataDeployTimeLabel},
 	{"ns_group", promql.DefaultAppMetadataNSGroupLabel},
 	{"ns_group_owner", promql.DefaultAppMetadataNSGroupOwnerLabel},
 	{"ns_alias", promql.DefaultAppMetadataNSAliasLabel},
+}
+
+// appMetadataRemovedFields are logical fields that no longer exist. Naming one
+// in --app-metadata-labels is a startup error that says so, distinct from the
+// unknown-field error. The set lives here, not in pkg/promql: an embedder
+// never parses these flags.
+var appMetadataRemovedFields = map[string]struct{}{
+	"pod": {},
 }
 
 // AppMetadata resolves the application-metadata source. A nil source with a
@@ -525,6 +532,9 @@ func (c Config) AppMetadata() (*promql.AppMetadataSource, error) {
 			if !ok || field == "" {
 				return nil, fmt.Errorf("app-metadata-labels: entry %q has no field=label separator", part)
 			}
+			if _, removed := appMetadataRemovedFields[field]; removed {
+				return nil, fmt.Errorf("app-metadata-labels: field %q was removed", field)
+			}
 			if _, known := labels[field]; !known {
 				return nil, fmt.Errorf("app-metadata-labels: unknown field %q", field)
 			}
@@ -546,7 +556,6 @@ func (c Config) AppMetadata() (*promql.AppMetadataSource, error) {
 		User:         labels["user"],
 		NSOwner:      labels["ns_owner"],
 		Namespace:    labels["namespace"],
-		Pod:          labels["pod"],
 		DeployTime:   labels["deploy_time"],
 		NSGroup:      labels["ns_group"],
 		NSGroupOwner: labels["ns_group_owner"],

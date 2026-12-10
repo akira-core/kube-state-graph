@@ -1,3 +1,25 @@
+# BREAKING — the application-metadata metric no longer supplies a pod's Application
+
+*Change: `remove-app-metadata-pod-field`.*
+
+**What changed.** The metric no longer supplies a pod's Application: the metric's `pod` label carries a static value in real deployments, so a per-pod join either missed every pod or attached an Application to the wrong one. A pod's `data.application` now comes only from the controller-annotation chain on every endpoint (`/v1/graph`, `/v1/storage-graph`, `/v1/k8s-graph`), and an Application-less PVC inherits only controller-chain values from its mounting pods. Application groups follow. The metric keeps supplying the six group fields (`namespace_owner`, `namespace_group`, `namespace_group_owner`, `namespace_alias`, `deployed_by`, `deployed_at`) by the same rules, and rows are still read whatever their `pod` label holds.
+
+**The `application=` seed is removed.** `/v1/storage-graph` with an `application=` root no longer issues the application-metadata seed: candidate pods come only from the three-stage tracking-id recovery, and the seed's separate chunk cap goes with it. A root set that only that cap rejected (400 `invalid_scope`) is now admitted; the tracking-id cap is the only root cap left.
+
+**The pod Application lookup no longer reads the metric.** `build.ResolvePodApplication` never issues an `appmeta` query: zone and environment pinning come only from the pod-owner rows, and an ownerless pod resolves an empty Application after the pod-owner query (it no longer pins from, or fails `ErrAmbiguousPod` on, metric rows). **Go API:** `build.PodApplicationRequest.AppMetadata` is removed, with no deprecated shim; the compiler finds each use.
+
+**The `pod` field is removed from the source.** `--app-metadata-labels` / `KSG_APP_METADATA_LABELS` naming `pod` fails startup with `app-metadata-labels: field "pod" was removed`; the label name `pod` is no longer reserved, so another field may bind it, and the metric keeps eight fields. **Go API removed, no deprecated shim:** `promql.AppMetadataSource.Pod`, `promql.DefaultAppMetadataPodLabel`, `promql.RenderAppMetadataByApp` and `promql.AppMetadataMatcherCost` (used only by the removed seed). **Migration:** drop `pod=…` from the labels setting before upgrading; an embedder drops the field and the two functions, and the compiler finds each use.
+
+**The application-metadata read now degrades on `/v1/storage-graph` and `/v1/k8s-graph`.** It used to fail those two requests with 502 `upstream query failed: app_metadata`. The metric feeds only the six group fields, so a failure of any chunk now discards the whole vector, logs one Warn and answers 200 with the metric-unset body, as `/v1/graph` already did. **Log change on all three endpoints:** the Warn `optional topology query failed; continuing with empty vector` for `query=app_metadata` no longer carries an `error` attribute (the error chain embeds the backend URL and, on a bad query, the configured metric name; the client has already logged the full error). A caller cancel or build timeout still gives 499 / 504, and a failing required sibling still gives its own reason. **Who is affected:** a client that retried or alerted on that 502, and a log alert that matched the `error` attribute. **Migration:** alert on the Warn message and `query=app_metadata`.
+
+**Rows without a namespace no longer reach the group maps.** A metric row with an empty namespace label used to leave `{cluster, ""}` entries in `Graph.NamespaceMetadata` / `Graph.ApplicationMetadata`; it now feeds no pick. No wire body changes (no node carries an empty namespace), but an embedder that ranges over those maps no longer sees the empty-namespace keys. Two new diagnostics ship with it: a Warn once per `Builder` when a configured label is absent from every row read (field and label, never the metric name), and a per-build Debug `app_metadata_rows_skipped`.
+
+**Who is affected.** A deployment that enabled `--app-metadata-metric` and whose rows' `pod` label happened to equal real pod names: those pods now carry their controller-chain Application or none, and the `application` compound groups and PVC inheritance follow. Nothing changes for a deployment with the metric unset.
+
+**Migration.** Annotate a pod's controller with the ArgoCD tracking id to restore its Application. Rollback is a revert.
+
+---
+
 # BREAKING — module requirements raised: `client_golang` v1.25, `otel` v1.47, `istio.io/api` v1.32
 
 *Change: dependency bumps (`prometheus/client_golang`, `prometheus/common`, the OpenTelemetry family, `istio.io/api`).*

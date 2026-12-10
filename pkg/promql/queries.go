@@ -256,7 +256,7 @@ const (
 	// with RenderAlertsPortable: alerts still attach, without a time.
 	QAlerts Query = "ALERTS"
 
-	// QAppMetadata is the LOGICAL name of the operator-configured per-pod
+	// QAppMetadata is the LOGICAL name of the operator-configured
 	// application-metadata metric. It is the queryDims and queryFamily key,
 	// the self-metric `query` label, the span query_name and the tally key.
 	// It is never sent upstream as a metric name: the build issues
@@ -393,7 +393,7 @@ const (
 	// not issued, and no node carries `data.alerts`. Requiring it would break
 	// every backends file written before the overlay existed.
 	FamilyAlerts Family = "alerts"
-	// FamilyAppMeta is the operator-named per-pod application-metadata metric.
+	// FamilyAppMeta is the operator-named application-metadata metric.
 	// It is OPTIONAL, like FamilyAlerts: a table serving it on no backend is
 	// valid, and the feature stays off until a metric is configured and a
 	// backend serves the family.

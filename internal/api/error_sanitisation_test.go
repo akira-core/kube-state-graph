@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -139,26 +140,6 @@ func TestStorageGraphEndpoint_FailsClosedNamingFamily(t *testing.T) {
 		})
 	}
 
-	t.Run("app_metadata", func(t *testing.T) {
-		// The loaded claim's namespace is what the application-metadata read
-		// is restricted to, so the read is issued and its failure is fatal.
-		s := newServerWithAppMetadata(t, claimThenFailQuerier(t, "app_metadata", upstreamDialErr()), appMetadataSource())
-		srv := httptest.NewServer(s.Handler())
-		t.Cleanup(srv.Close)
-
-		resp, err := httpGet(t, srv.URL+path)
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusBadGateway, resp.StatusCode)
-
-		var body errReason
-		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
-		assert.Equal(t, "upstream", body.Error.Reason)
-		assert.Equal(t, "upstream query failed: app_metadata", body.Error.Message)
-		assert.NotContains(t, body.Error.Message, "argocd_app_pod_info")
-		assertNoUpstreamLeak(t, body.Error.Message)
-	})
-
 	t.Run("ALERTS", func(t *testing.T) {
 		s := newServerWithMocks(t, nameFailQuerier(t, "ALERTS", upstreamDialErr()), nil)
 		srv := httptest.NewServer(s.Handler())
@@ -227,4 +208,69 @@ func TestMapBuildError_DefaultInternal_SanitisedMessage(t *testing.T) {
 	assert.Equal(t, "internal", body.Error.Reason, "reason string is a contract and must not change")
 	assert.Equal(t, "internal error", body.Error.Message)
 	assertNoUpstreamLeak(t, body.Error.Message)
+}
+
+// failingFixtureQuerier answers from fixtures except for the named query,
+// which returns err.
+func failingFixtureQuerier(t *testing.T, fixtures fixtureSet, failing string, err error) *promqlmocks.MockQuerier {
+	t.Helper()
+	inner := newMockQuerier(t, fixtures)
+	q := promqlmocks.NewMockQuerier(t)
+	q.EXPECT().Instant(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(ctx context.Context, name, query string, end time.Time) (model.Vector, error) {
+			if name == failing {
+				return nil, err
+			}
+			return inner.Instant(ctx, name, query, end)
+		}).
+		Maybe()
+	return q
+}
+
+// Spec: "Storage graph degrades instead of failing" and "K8s graph degrades
+// instead of failing" — the application-metadata read feeds only the group
+// fields, so its failure answers 200 with the metric-unset body and leaks
+// nothing of the upstream error.
+func TestStorageAndK8sGraphEndpoints_AppMetadataFailureDegrades(t *testing.T) {
+	const storagePath = "/v1/storage-graph?start=2026-05-01T12:00:00Z&end=2026-05-01T12:05:00Z&az=zone-a&env=prod&aggr=aggr1"
+	k8sPath := func(base string) string { return k8sGraphURL(base, url.Values{"node": {"worker-1"}}) }
+
+	storageFixtures := func() fixtureSet {
+		return fixtureSet{
+			"volume_labels{": vec(map[string]string{
+				"volume": "trident_pvc_ab12", "cluster": "ontap-prod", "node": "ontap-prod-01",
+				"aggr": "aggr1", "svm": "svm0", "az": "zone-a", "env": "prod",
+			}),
+			"kube_persistentvolumeclaim_info{": vec(map[string]string{
+				"cluster": "c1", "namespace": "shop", "persistentvolumeclaim": "data",
+				"volumename": "pvc-ab12", "az": "zone-a", "env": "prod",
+			}),
+		}
+	}
+
+	cases := []struct {
+		name     string
+		marker   string
+		fixtures func() fixtureSet
+		path     func(base string) string
+	}{
+		{"storage-graph", "aggr1", storageFixtures, func(base string) string { return base + storagePath }},
+		{"k8s-graph", "web-0", k8sFixtures, k8sPath},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			degraded := httptest.NewServer(newServerWithAppMetadata(t,
+				failingFixtureQuerier(t, tc.fixtures(), "app_metadata", upstreamDialErr()), appMetadataSource()).Handler())
+			t.Cleanup(degraded.Close)
+			unset := httptest.NewServer(newServerWithMocks(t, newMockQuerier(t, tc.fixtures()), nil).Handler())
+			t.Cleanup(unset.Close)
+
+			got := string(getBody(t, tc.path(degraded.URL)))
+			want := string(getBody(t, tc.path(unset.URL)))
+			require.Contains(t, got, tc.marker, "a vacuous body would prove nothing")
+			assert.JSONEq(t, want, got, "the body equals the metric-unset body")
+			assert.NotContains(t, got, "upstream query failed")
+			assertNoUpstreamLeak(t, got)
+		})
+	}
 }

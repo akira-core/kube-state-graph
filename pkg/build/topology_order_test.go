@@ -108,7 +108,7 @@ func TestParseTopology_IsOrderInsensitiveAcrossKeys(t *testing.T) {
 	fx := planEstate()
 	fx[promql.QAppMetadata] = model.Vector{
 		appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice"),
-		appMetaRow("shop", "web-0", "storefront-v2", "team-a", "bob"),
+		appMetaRow("shop", "web-0", "storefront", "team-a", "bob"),
 		appMetaRow("platform", "redis-0", "redis-app", "team-p", "carol"),
 	}
 	b := New(promqlfake.New(fx), opts, nil, nil)
@@ -122,7 +122,8 @@ func TestParseTopology_IsOrderInsensitiveAcrossKeys(t *testing.T) {
 
 	base := unscopedVectors(t, fx, opts)
 	reference := body(base)
-	require.Contains(t, reference, `"storefront-v2"`, "a vacuous body would prove nothing")
+	require.Contains(t, reference, `"team-a"`, "a vacuous body would prove nothing")
+	require.Contains(t, reference, `"bob"`, "the deployer of the chain-resolved Application is drawn")
 
 	for seed := uint64(1); seed <= 12; seed++ {
 		rng := rand.New(rand.NewPCG(seed, seed*7919))

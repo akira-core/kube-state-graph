@@ -264,7 +264,6 @@ func TestParse_AppMetadataPartialOverrideKeepsDefaults(t *testing.T) {
 		User:         "deployer",
 		NSOwner:      "owner",
 		Namespace:    "namespace",
-		Pod:          "pod",
 		DeployTime:   promql.DefaultAppMetadataDeployTimeLabel,
 		NSGroup:      promql.DefaultAppMetadataNSGroupLabel,
 		NSGroupOwner: promql.DefaultAppMetadataNSGroupOwnerLabel,
@@ -294,7 +293,6 @@ func TestParse_AppMetadataFromEnvOnly(t *testing.T) {
 		User:         promql.DefaultAppMetadataUserLabel,
 		NSOwner:      "team",
 		Namespace:    promql.DefaultAppMetadataNamespaceLabel,
-		Pod:          promql.DefaultAppMetadataPodLabel,
 		DeployTime:   promql.DefaultAppMetadataDeployTimeLabel,
 		NSGroup:      promql.DefaultAppMetadataNSGroupLabel,
 		NSGroupOwner: promql.DefaultAppMetadataNSGroupOwnerLabel,
@@ -315,13 +313,13 @@ func TestParse_AppMetadataFlagOverridesEnv(t *testing.T) {
 	}
 	cfg, err := Parse([]string{
 		"--app-metadata-metric=from_flag",
-		"--app-metadata-labels=pod=workload",
+		"--app-metadata-labels=ns_owner=workload",
 	}, lookup)
 	require.NoError(t, err)
 	src, err := cfg.AppMetadata()
 	require.NoError(t, err)
 	assert.Equal(t, "from_flag", src.Metric)
-	assert.Equal(t, "workload", src.Pod)
+	assert.Equal(t, "workload", src.NSOwner)
 	assert.Equal(t, "argocd_app", src.App)
 }
 
@@ -353,6 +351,28 @@ func TestParse_AppMetadataLabelOverrides(t *testing.T) {
 		assert.Equal(t, "namespace_alias", src.User)
 		assert.Equal(t, "ns_display", src.NSAlias)
 	})
+}
+
+// Scenarios "The removed-field error is not the unknown-field error" and "A
+// field may bind the label `pod`".
+func TestParse_AppMetadataRemovedField(t *testing.T) {
+	noEnv := func(string) (string, bool) { return "", false }
+
+	_, err := Parse([]string{"--app-metadata-metric=m", "--app-metadata-labels=pod=pod"}, noEnv)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `field "pod" was removed`)
+	assert.NotContains(t, err.Error(), "unknown")
+
+	_, err = Parse([]string{"--app-metadata-metric=m", "--app-metadata-labels=application=argocd_app"}, noEnv)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown field "application"`)
+	assert.NotContains(t, err.Error(), "removed")
+
+	cfg, err := Parse([]string{"--app-metadata-metric=m", "--app-metadata-labels=ns_alias=pod"}, noEnv)
+	require.NoError(t, err)
+	src, err := cfg.AppMetadata()
+	require.NoError(t, err)
+	assert.Equal(t, "pod", src.NSAlias, "the label name pod is not reserved")
 }
 
 func TestParse_AppMetadataRejected(t *testing.T) {
@@ -389,8 +409,38 @@ func TestParse_AppMetadataRejected(t *testing.T) {
 		},
 		{
 			name: "label collides with cluster",
+			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=ns_alias=cluster"},
+			want: []string{"ns_alias", "cluster"},
+		},
+		{
+			name: "removed field",
+			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=pod=workload"},
+			want: []string{"pod", "removed"},
+		},
+		{
+			name: "removed field naming a colliding label is still the removed-field error",
 			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=pod=cluster"},
-			want: []string{"pod", "cluster"},
+			want: []string{"pod", "removed"},
+		},
+		{
+			name: "removed field repeated",
+			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=pod=a,pod=b"},
+			want: []string{"pod", "removed"},
+		},
+		{
+			name: "unknown field before a removed one: unknown wins",
+			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=bogus=x,pod=y"},
+			want: []string{"unknown field", "bogus"},
+		},
+		{
+			name: "removed field before an unknown one: removed wins",
+			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=pod=y,bogus=x"},
+			want: []string{"pod", "removed"},
+		},
+		{
+			name: "removed field with no metric: requires-metric wins",
+			args: []string{"--app-metadata-labels=pod="},
+			want: []string{"KSG_APP_METADATA_LABELS", "KSG_APP_METADATA_METRIC"},
 		},
 		{
 			name: "label collides with the zone key",

@@ -282,6 +282,7 @@ func (r *k8sRead) fanOut(tracked map[claimKey]struct{}, rootInfo, rootOwner mode
 				return nil
 			}
 			appRows, err = issueAppMetadata(ctx, r.q, r.window, r.end, r.opts, r.sel, r.v, r.mu, scopes)
+			appRows, err = settleAppMetadataRead(ctx, appRows, err)
 			return err
 		},
 		func(ctx context.Context) error { return r.issueNameReads(ctx, nodes) },

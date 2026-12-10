@@ -164,8 +164,9 @@ func TestBuild_AppMetadataGroupIndexes(t *testing.T) {
 
 // Spec: "A row without zone labels is ignored under a zone matcher". The
 // pod's kube-state-metrics series carry az / env; the metric row does not. A
-// zone filter excludes the row upstream and the controller chain resolves the
-// pod. Without the filter the cluster ladder adopts the row.
+// zone filter excludes the row upstream, so the namespace carries no owner from
+// it. Without the filter the cluster ladder adopts the row. The pod's
+// Application comes from the controller chain either way.
 func TestBuild_AppMetadataRowWithoutZoneLabels(t *testing.T) {
 	end := time.Unix(1, 0).UTC()
 	src := defaultAppMetadata()
@@ -183,19 +184,20 @@ func TestBuild_AppMetadataRowWithoutZoneLabels(t *testing.T) {
 		promql.QDeploymentAnnotations: {zoned("deployment", "web",
 			"annotation_argocd_argoproj_io_tracking_id", "chain-app:apps/Deployment:shop/web")},
 		promql.QAppMetadata: {appMetaSample(map[string]string{
-			"cluster": "c1", "namespace": "shop", "pod": "web-1", "argocd_app": "metric-app",
+			"cluster": "c1", "namespace": "shop", "pod": "web-1", "argocd_app": "metric-app", "owner": "team-a",
 		}, 1)},
 	}
-	appOf := func(t *testing.T, sel promql.Selector) string {
+	ownerOf := func(t *testing.T, sel promql.Selector) string {
 		t.Helper()
 		g, err := New(promqlfake.New(fixtures), Options{AppMetadata: &src}, nil, nil).Build(t.Context(), time.Minute, end, sel)
 		require.NoError(t, err)
 		pod := g.NodesByID["us-dev-c1/u1"]
 		require.NotNil(t, pod)
-		return pod.Application()
+		assert.Equal(t, "chain-app", pod.Application(), "the metric never supplies a pod's Application")
+		return g.NamespaceMetadata[graph.NamespaceRef{Cluster: "us-dev-c1", Namespace: "shop"}].Owner
 	}
-	assert.Equal(t, "chain-app", appOf(t, promql.Selector{AZ: []string{"us"}}), "the zone matcher excludes the row")
-	assert.Equal(t, "metric-app", appOf(t, promql.Selector{}), "an unfiltered build adopts the row")
+	assert.Empty(t, ownerOf(t, promql.Selector{AZ: []string{"us"}}), "the zone matcher excludes the row")
+	assert.Equal(t, "team-a", ownerOf(t, promql.Selector{}), "an unfiltered build adopts the row")
 }
 
 func TestBuildStorage_ConfiguredAppMetadataSkipsUnscopedLeg(t *testing.T) {

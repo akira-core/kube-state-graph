@@ -205,6 +205,12 @@ type Topology struct {
 	// alertWindow is the build window, against which each ALERTS last-sample
 	// time is bounded. Zero for a hand-built Topology, which skips the bound.
 	alertWindow alertWindow
+
+	// appMetadataMissing lists, in field order, the application-metadata
+	// fields whose configured label no row of this build carried. Empty when
+	// the metric is unset, the read degraded, or it returned no row. The
+	// Builder turns each newly-missing field into one Warn per process.
+	appMetadataMissing []missingAppLabel
 }
 
 // topologyVectors groups the raw result vectors of the topology fan-out. It
@@ -243,7 +249,7 @@ type topologyVectors struct {
 	ReplicaSetAnnotations  model.Vector
 	JobAnnotations         model.Vector
 	CronJobAnnotations     model.Vector
-	// AppMetadata is the operator-named per-pod metric, already evaluated as
+	// AppMetadata is the operator-named application-metadata metric, already evaluated as
 	// tlast_over_time. Nil means the metric was not read (unset, unserved, or
 	// the /v1/graph leg degraded). AppMetadataSource is the label binding; a
 	// nil source ignores AppMetadata, which is how an unset metric stays

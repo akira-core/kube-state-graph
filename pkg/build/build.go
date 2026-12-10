@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -30,6 +31,13 @@ type Builder struct {
 	opts    Options
 	metrics Metrics
 	clk     clock.Clock
+
+	// appMetadataWarned holds, per field, whether the missing-label Warn was
+	// already emitted by this Builder. The server builds one Builder per
+	// process, so this is once per process there; an embedder gets one per
+	// kubegraph.Engine. It is per Builder, never a package global, so a test
+	// order or a second Engine with another label binding cannot silence it.
+	appMetadataWarned [appFieldCount]atomic.Bool
 }
 
 // New constructs a Builder. clk may be nil (falls back to clock.System); m may
@@ -125,6 +133,7 @@ func (b *Builder) Build(ctx context.Context, window time.Duration, end time.Time
 	if err != nil {
 		return nil, classifyReadError(ctx, span, "topology read failed", err)
 	}
+	b.warnMissingAppMetadataLabels(ctx, topology)
 
 	// Outside-retention check: zero pods + healthy upstream ⇒ retention miss.
 	// Only meaningful for an UNFILTERED build. With any selector-level filter
@@ -455,6 +464,7 @@ func (b *Builder) buildStorage(ctx context.Context, window time.Duration, end ti
 	if err != nil {
 		return nil, classifyReadError(ctx, span, "topology read failed", err)
 	}
+	b.warnMissingAppMetadataLabels(ctx, topology)
 
 	nodes, edges := run.assemble(topology)
 	// Same "bake before freeze" point as Build: the overlay must reach this
@@ -554,7 +564,7 @@ func (b *Builder) freeze(ctx context.Context, topology Topology, nodes []graph.G
 // upstream failure it is rather than as a 499. DeadlineExceeded (build timeout) and
 // any other upstream error are genuine failures and mark the span Error. An
 // invalid_scope rejection raised inside the read (a cap that needs the bound
-// querier, such as the application-metadata seed's) is the caller's fault and
+// querier, such as a root-set cap) is the caller's fault and
 // passes through unchanged rather than becoming an upstream failure.
 func classifyReadError(ctx context.Context, span trace.Span, what string, err error) error {
 	if be, ok := errors.AsType[*Error](err); ok && be.Reason == ReasonInvalidScope {

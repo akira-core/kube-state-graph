@@ -1,6 +1,8 @@
 package build
 
 import (
+	"context"
+	"log/slog"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -31,13 +33,84 @@ type nsGroupPick struct {
 // last-seen time and user. It is zero when every such value parsed or the
 // label is absent.
 type appMetadataIndex struct {
-	podApps             map[podNameKey]string
 	nsOwners            map[appNamespaceKey]string
 	nsGroups            map[appNamespaceKey]nsGroupPick
 	nsAliases           map[appNamespaceKey]string
 	deployers           map[appDeployerKey]string
 	deployTimes         map[appDeployerKey]time.Time
 	unparsedDeployTimes int
+
+	// present is set for every field whose configured label carried a
+	// non-empty value on at least one row, whatever the row's namespace or
+	// app held. It is read from the row itself, never from the picks'
+	// conditional reads (ns_group_owner is read only beside ns_group,
+	// deploy_time only beside app and user).
+	present [appFieldCount]bool
+	// nsSkipped counts rows with an empty namespace, which feed no pick.
+	// appSkipped counts the rows of a non-empty namespace with an empty app,
+	// which feed no deployer or deploy-time pick. The two are exclusive.
+	nsSkipped, appSkipped int
+}
+
+// appField is one of the eight configured labels of the application-metadata
+// source, in the fixed order the missing-label Warn is emitted in.
+type appField int
+
+const (
+	appFieldApp appField = iota
+	appFieldUser
+	appFieldNSOwner
+	appFieldNamespace
+	appFieldDeployTime
+	appFieldNSGroup
+	appFieldNSGroupOwner
+	appFieldNSAlias
+	appFieldCount
+)
+
+// appFieldNames are the field names `--app-metadata-labels` uses.
+var appFieldNames = [appFieldCount]string{
+	"app", "user", "ns_owner", "namespace", "deploy_time", "ns_group", "ns_group_owner", "ns_alias",
+}
+
+// appFieldLabel is the label field f is bound to in src.
+func appFieldLabel(src promql.AppMetadataSource, f appField) string {
+	switch f {
+	case appFieldApp:
+		return src.App
+	case appFieldUser:
+		return src.User
+	case appFieldNSOwner:
+		return src.NSOwner
+	case appFieldNamespace:
+		return src.Namespace
+	case appFieldDeployTime:
+		return src.DeployTime
+	case appFieldNSGroup:
+		return src.NSGroup
+	case appFieldNSGroupOwner:
+		return src.NSGroupOwner
+	default:
+		return src.NSAlias
+	}
+}
+
+// missingAppLabel is a field whose configured label no row of the build read
+// carried.
+type missingAppLabel struct {
+	field appField
+	label string
+}
+
+// missingLabels lists, in field order, the fields no row carried a label for.
+func (idx appMetadataIndex) missingLabels(src promql.AppMetadataSource) []missingAppLabel {
+	var out []missingAppLabel
+	for f := range appFieldCount {
+		if !idx.present[f] {
+			out = append(out, missingAppLabel{field: f, label: appFieldLabel(src, f)})
+		}
+	}
+	return out
 }
 
 type appMetadataSeen struct {
@@ -64,8 +137,8 @@ type deployerCandidate struct {
 
 // resolveAppMetadata builds the indexes from one vector. Each pick skips an
 // empty value before it records, so an empty row never masks a populated
-// sibling. Pod Application is the lexically-smallest non-empty app per
-// (cluster, namespace, pod). Namespace owner and namespace alias are the
+// sibling. No row is joined to a pod: the metric supplies namespace and
+// Application group metadata only. Namespace owner and namespace alias are the
 // latest-seen value, with the lexically-smallest value breaking an exact
 // timestamp tie. The namespace group and its owner are one pick: latest
 // non-empty group, then the lexically-smallest group, then a non-empty owner
@@ -73,8 +146,7 @@ type deployerCandidate struct {
 // borrowed from another row. The deployer and its deploy time are one pick
 // keyed by the row's own app label: latest non-empty user, then the
 // lexically-smallest user, then a parsable deploy time before an unparsable
-// one, then the later parsed instant. A row with an empty pod still feeds
-// the namespace picks. Cluster keys go through clusterResolver.bucket. The
+// one, then the later parsed instant. Cluster keys go through clusterResolver.bucket. The
 // sample and its Metric map are read only.
 func resolveAppMetadata(vec model.Vector, src promql.AppMetadataSource, mc *clusterResolver) appMetadataIndex {
 	picks := newAppMetadataPicks(len(vec))
@@ -86,16 +158,17 @@ func resolveAppMetadata(vec model.Vector, src promql.AppMetadataSource, mc *clus
 
 // appMetadataPicks accumulates the in-progress picks of one vector.
 type appMetadataPicks struct {
-	pods      map[podNameKey]string
 	owners    map[appNamespaceKey]appMetadataSeen
 	aliases   map[appNamespaceKey]appMetadataSeen
 	groups    map[appNamespaceKey]groupCandidate
 	deployers map[appDeployerKey]deployerCandidate
+
+	present               [appFieldCount]bool
+	nsSkipped, appSkipped int
 }
 
 func newAppMetadataPicks(n int) *appMetadataPicks {
 	return &appMetadataPicks{
-		pods:      make(map[podNameKey]string, n),
 		owners:    make(map[appNamespaceKey]appMetadataSeen, n),
 		aliases:   make(map[appNamespaceKey]appMetadataSeen, n),
 		groups:    make(map[appNamespaceKey]groupCandidate, n),
@@ -106,15 +179,24 @@ func newAppMetadataPicks(n int) *appMetadataPicks {
 // add feeds one row, already bucketed to cluster, into every pick it can
 // contribute to.
 func (p *appMetadataPicks) add(s *model.Sample, src promql.AppMetadataSource, cluster string) {
-	ns := metricLabel(s.Metric, src.Namespace)
-	app := metricLabel(s.Metric, src.App)
-	nsKey := appNamespaceKey{cluster, ns}
-	if pod := metricLabel(s.Metric, src.Pod); pod != "" && app != "" {
-		key := podNameKey{cluster, ns, pod}
-		if cur, ok := p.pods[key]; !ok || app < cur {
-			p.pods[key] = app
+	// Presence is read before any skip: a row with no namespace still shows
+	// which labels the metric carries.
+	for f := range appFieldCount {
+		if metricLabel(s.Metric, appFieldLabel(src, f)) != "" {
+			p.present[f] = true
 		}
 	}
+	ns := metricLabel(s.Metric, src.Namespace)
+	if ns == "" {
+		// No join key: the row feeds no pick, so no {cluster, ""} entry exists.
+		p.nsSkipped++
+		return
+	}
+	app := metricLabel(s.Metric, src.App)
+	if app == "" {
+		p.appSkipped++
+	}
+	nsKey := appNamespaceKey{cluster, ns}
 	if owner := metricLabel(s.Metric, src.NSOwner); owner != "" {
 		keepLatest(p.owners, nsKey, owner, s.Value)
 	}
@@ -132,12 +214,15 @@ func (p *appMetadataPicks) add(s *model.Sample, src promql.AppMetadataSource, cl
 // index freezes the picks into the index the callers read.
 func (p *appMetadataPicks) index() appMetadataIndex {
 	out := appMetadataIndex{
-		podApps:     p.pods,
 		nsOwners:    make(map[appNamespaceKey]string, len(p.owners)),
 		nsGroups:    make(map[appNamespaceKey]nsGroupPick, len(p.groups)),
 		nsAliases:   make(map[appNamespaceKey]string, len(p.aliases)),
 		deployers:   make(map[appDeployerKey]string, len(p.deployers)),
 		deployTimes: make(map[appDeployerKey]time.Time),
+
+		present:    p.present,
+		nsSkipped:  p.nsSkipped,
+		appSkipped: p.appSkipped,
 	}
 	for key, seen := range p.owners {
 		out.nsOwners[key] = seen.value
@@ -281,4 +366,22 @@ func keepLatest[K comparable](dst map[K]appMetadataSeen, key K, value string, at
 		return
 	}
 	dst[key] = appMetadataSeen{value: value, at: at}
+}
+
+// warnMissingAppMetadataLabels logs one Warn per field whose configured label
+// no row of the build carried, at most once per field for the life of the
+// Builder. It runs only after a topology read succeeded, so a cancelled, timed
+// out or failed read never spends the once, and a degraded read (no vector)
+// has nothing to report. The Warn names the field and its label and never the
+// metric. Rows are read exactly as without it; the body does not change.
+func (b *Builder) warnMissingAppMetadataLabels(ctx context.Context, t Topology) {
+	for _, m := range t.appMetadataMissing {
+		if !b.appMetadataWarned[m.field].CompareAndSwap(false, true) {
+			continue
+		}
+		slog.WarnContext(ctx, "application-metadata label absent from every row read",
+			"query", string(promql.QAppMetadata),
+			"field", appFieldNames[m.field],
+			"label", m.label)
+	}
 }

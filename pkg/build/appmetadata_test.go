@@ -19,7 +19,6 @@ func defaultAppMetadata() promql.AppMetadataSource {
 		User:         "user",
 		NSOwner:      "owner",
 		Namespace:    "namespace",
-		Pod:          "pod",
 		DeployTime:   promql.DefaultAppMetadataDeployTimeLabel,
 		NSGroup:      promql.DefaultAppMetadataNSGroupLabel,
 		NSGroupOwner: promql.DefaultAppMetadataNSGroupOwnerLabel,
@@ -48,24 +47,6 @@ func appMetaBase(pod, app, owner, user string) map[string]string {
 	}
 }
 
-func TestResolveAppMetadata_SmallestNonEmptyAppWins(t *testing.T) {
-	vec := model.Vector{
-		appMetaSample(appMetaBase("web-1", "", "team-a", "alice"), 1),
-		appMetaSample(appMetaBase("web-1", "shop-b", "team-a", "alice"), 2),
-		appMetaSample(appMetaBase("web-1", "shop-a", "team-a", "alice"), 3),
-	}
-	got := resolveAppMetadata(vec, defaultAppMetadata(), newClusterResolver(promql.LabelKeys{}))
-	assert.Equal(t, "shop-a", got.podApps[podNameKey{"us-dev-c1", "shop", "web-1"}])
-}
-
-func TestResolveAppMetadata_AppIsNotSplitOnColon(t *testing.T) {
-	vec := model.Vector{
-		appMetaSample(appMetaBase("web-1", "shop:v2", "team-a", "alice"), 1),
-	}
-	got := resolveAppMetadata(vec, defaultAppMetadata(), newClusterResolver(promql.LabelKeys{}))
-	assert.Equal(t, "shop:v2", got.podApps[podNameKey{"us-dev-c1", "shop", "web-1"}])
-}
-
 func TestResolveAppMetadata_LatestOwnerWins(t *testing.T) {
 	vec := model.Vector{
 		appMetaSample(appMetaBase("web-1", "checkout", "team-a", "alice"), 1),
@@ -85,15 +66,13 @@ func TestResolveAppMetadata_OwnerTieBrokenLexically(t *testing.T) {
 }
 
 func TestResolveAppMetadata_DeployerKeyedByTheRowsOwnApp(t *testing.T) {
-	// The pod's Application is the lexically-smallest app (shop-a). The
-	// deployer of shop-b stays alice: it is keyed by the row's own app, not
-	// by the pod's resolved Application.
+	// The deployer of shop-b stays alice: it is keyed by the row's own app,
+	// not by any pod's resolved Application.
 	vec := model.Vector{
 		appMetaSample(appMetaBase("web-1", "shop-b", "team-a", "alice"), 1),
 		appMetaSample(appMetaBase("web-1", "shop-a", "team-a", "bob"), 2),
 	}
 	got := resolveAppMetadata(vec, defaultAppMetadata(), newClusterResolver(promql.LabelKeys{}))
-	assert.Equal(t, "shop-a", got.podApps[podNameKey{"us-dev-c1", "shop", "web-1"}])
 	assert.Equal(t, "alice", got.deployers[appDeployerKey{"us-dev-c1", "shop", "shop-b"}])
 	assert.Equal(t, "bob", got.deployers[appDeployerKey{"us-dev-c1", "shop", "shop-a"}])
 }
@@ -107,11 +86,10 @@ func TestResolveAppMetadata_LatestDeployerWins(t *testing.T) {
 	assert.Equal(t, "bob", got.deployers[appDeployerKey{"us-dev-c1", "shop", "checkout"}])
 }
 
-func TestResolveAppMetadata_EmptyPodStillFeedsOwnerAndDeployer(t *testing.T) {
+func TestResolveAppMetadata_NamespaceLevelRowFeedsOwnerAndDeployer(t *testing.T) {
 	labels := appMetaBase("", "checkout", "team-z", "carol")
 	vec := model.Vector{appMetaSample(labels, 9)}
 	got := resolveAppMetadata(vec, defaultAppMetadata(), newClusterResolver(promql.LabelKeys{}))
-	assert.Empty(t, got.podApps)
 	assert.Equal(t, "team-z", got.nsOwners[appNamespaceKey{"us-dev-c1", "shop"}])
 	assert.Equal(t, "carol", got.deployers[appDeployerKey{"us-dev-c1", "shop", "checkout"}])
 }
@@ -122,7 +100,6 @@ func TestResolveAppMetadata_EmptyValuesNeverMask(t *testing.T) {
 		appMetaSample(appMetaBase("web-1", "", "", ""), 9),
 	}
 	got := resolveAppMetadata(vec, defaultAppMetadata(), newClusterResolver(promql.LabelKeys{}))
-	assert.Equal(t, "shop-a", got.podApps[podNameKey{"us-dev-c1", "shop", "web-1"}])
 	assert.Equal(t, "team-a", got.nsOwners[appNamespaceKey{"us-dev-c1", "shop"}])
 	assert.Equal(t, "alice", got.deployers[appDeployerKey{"us-dev-c1", "shop", "shop-a"}])
 }
@@ -133,7 +110,6 @@ func TestResolveAppMetadata_ReadsConfiguredLabelsAndZoneKeys(t *testing.T) {
 	src.User = "deployer"
 	src.NSOwner = "ns_owner"
 	src.Namespace = "k8s_namespace"
-	src.Pod = "workload"
 	labels := map[string]string{
 		"zone":          "us",
 		"env":           "dev",
@@ -144,17 +120,15 @@ func TestResolveAppMetadata_ReadsConfiguredLabelsAndZoneKeys(t *testing.T) {
 		"owner":         "ignored-owner",
 		"user":          "ignored-user",
 		"k8s_namespace": "shop",
-		"workload":      "web-1",
 		"application":   "checkout",
 		"ns_owner":      "team-a",
 		"deployer":      "alice",
 	}
 	keys := promql.LabelKeys{AZ: "zone", Env: "env"}
 	got := resolveAppMetadata(model.Vector{appMetaSample(labels, 1)}, src, newClusterResolver(keys))
-	assert.Equal(t, "checkout", got.podApps[podNameKey{"us-dev-c1", "shop", "web-1"}])
 	assert.Equal(t, "team-a", got.nsOwners[appNamespaceKey{"us-dev-c1", "shop"}])
 	assert.Equal(t, "alice", got.deployers[appDeployerKey{"us-dev-c1", "shop", "checkout"}])
-	assert.NotContains(t, got.podApps, podNameKey{"c1", "ignored-ns", "ignored-pod"})
+	assert.NotContains(t, got.nsOwners, appNamespaceKey{"c1", "ignored-ns"})
 }
 
 func TestResolveAppMetadata_DoesNotMutateSamples(t *testing.T) {
@@ -177,10 +151,12 @@ func TestResolveAppMetadata_DoesNotMutateSamples(t *testing.T) {
 	}
 }
 
-func TestParseTopology_MetricApplicationWinsOverAnnotation(t *testing.T) {
+// Scenario "A static `pod` value is ignored" and "No row is joined to a pod":
+// the metric never supplies a pod's Application, whatever its `pod` label holds.
+func TestParseTopology_MetricNeverSuppliesPodApplication(t *testing.T) {
 	src := defaultAppMetadata()
 	tp := parseTopology(topologyVectors{
-		Pod:      sampleVec(appPod("shop", "checkout-1", "u1"), appPod("shop", "checkout-2", "u2")),
+		Pod:      sampleVec(appPod("shop", "checkout-1", "u1"), appPod("shop", "checkout-2", "u2"), appPod("shop", "exporter", "u3")),
 		PodOwner: sampleVec(appOwner("shop", "checkout-1", "ReplicaSet", "checkout-7f9c"), appOwner("shop", "checkout-2", "ReplicaSet", "checkout-7f9c")),
 		ReplicaSetOwner: sampleVec(model.Sample{Metric: model.Metric{
 			"cluster": "c", "namespace": "shop", "replicaset": "checkout-7f9c",
@@ -189,7 +165,10 @@ func TestParseTopology_MetricApplicationWinsOverAnnotation(t *testing.T) {
 		DeploymentAnnotations: sampleVec(ctrlAnn("deployment", "shop", "checkout", "storefront:apps/Deployment:shop/checkout")),
 		AppMetadata: sampleVec(
 			model.Sample{Metric: model.Metric{
-				"cluster": "c", "namespace": "shop", "pod": "checkout-1", "argocd_app": "shop-v2",
+				"cluster": "c", "namespace": "shop", "pod": "checkout-1", "argocd_app": "shop-v2", "owner": "team-a",
+			}, Value: 1},
+			model.Sample{Metric: model.Metric{
+				"cluster": "c", "namespace": "shop", "pod": "exporter", "argocd_app": "checkout", "owner": "team-a",
 			}, Value: 1},
 		),
 		AppMetadataSource: &src,
@@ -199,13 +178,16 @@ func TestParseTopology_MetricApplicationWinsOverAnnotation(t *testing.T) {
 	for _, p := range tp.Pods {
 		byName[p.Name()] = p
 	}
-	assert.Equal(t, "shop-v2", byName["checkout-1"].Application())
+	assert.Equal(t, "storefront", byName["checkout-1"].Application(), "the controller chain wins even where a metric row names the pod")
 	require.NotNil(t, byName["checkout-1"].Owner())
 	assert.Equal(t, graph.Owner{Kind: "Deployment", Name: "checkout"}, *byName["checkout-1"].Owner())
-	assert.Equal(t, "storefront", byName["checkout-2"].Application(), "a pod with no metric row keeps the controller chain")
+	assert.Equal(t, "storefront", byName["checkout-2"].Application())
+	assert.Empty(t, byName["exporter"].Application(), "a pod named by a metric row but with no controller chain carries no Application")
+	assert.Equal(t, "team-a", tp.NamespaceMetadata[graph.NamespaceRef{Cluster: "c", Namespace: "shop"}].Owner,
+		"the metric still supplies the namespace owner")
 }
 
-func TestParseTopology_MetricResolvesRolloutPod(t *testing.T) {
+func TestParseTopology_MetricDoesNotResolveRolloutPod(t *testing.T) {
 	src := defaultAppMetadata()
 	tp := parseTopology(topologyVectors{
 		Pod:      sampleVec(appPod("shop", "canary-1", "u1")),
@@ -217,12 +199,12 @@ func TestParseTopology_MetricResolvesRolloutPod(t *testing.T) {
 	}, promql.LabelKeys{})
 
 	require.Len(t, tp.Pods, 1)
-	assert.Equal(t, "canary-app", tp.Pods[0].Application())
+	assert.Empty(t, tp.Pods[0].Application())
 	require.NotNil(t, tp.Pods[0].Owner())
 	assert.Equal(t, graph.Owner{Kind: "Rollout", Name: "canary"}, *tp.Pods[0].Owner())
 }
 
-func TestParseTopology_PVCInheritsMetricApplication(t *testing.T) {
+func TestParseTopology_PVCInheritsOnlyControllerChainApplication(t *testing.T) {
 	src := defaultAppMetadata()
 	tp := parseTopology(topologyVectors{
 		Pod:                   sampleVec(appPod("shop", "checkout-1", "u1")),
@@ -238,7 +220,7 @@ func TestParseTopology_PVCInheritsMetricApplication(t *testing.T) {
 	}, promql.LabelKeys{})
 
 	require.Len(t, tp.PVCs, 1)
-	assert.Equal(t, "shop-v2", tp.PVCs[0].Application())
+	assert.Equal(t, "storefront", tp.PVCs[0].Application())
 	_, hasApp := tp.PVCs[0].Labels()["application"]
 	assert.False(t, hasApp)
 }
@@ -249,4 +231,18 @@ func TestResolveAppMetadata_OrderIndependent(t *testing.T) {
 	forward := resolveAppMetadata(model.Vector{a, b}, defaultAppMetadata(), newClusterResolver(promql.LabelKeys{}))
 	reverse := resolveAppMetadata(model.Vector{b, a}, defaultAppMetadata(), newClusterResolver(promql.LabelKeys{}))
 	require.Equal(t, forward, reverse)
+}
+
+// Scenario "A field may bind the label `pod`": the label name is not reserved,
+// so a namespace alias bound to it is read like any other label.
+func TestParseTopology_AFieldMayBindTheLabelPod(t *testing.T) {
+	src := defaultAppMetadata()
+	src.NSAlias = "pod"
+	tp := parseTopology(topologyVectors{
+		AppMetadata: sampleVec(model.Sample{Metric: model.Metric{
+			"cluster": "c", "namespace": "shop", "pod": "Shop",
+		}, Value: 1}),
+		AppMetadataSource: &src,
+	}, promql.LabelKeys{})
+	assert.Equal(t, "Shop", tp.NamespaceMetadata[graph.NamespaceRef{Cluster: "c", Namespace: "shop"}].Alias)
 }

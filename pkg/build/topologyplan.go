@@ -167,7 +167,8 @@ type topologyPlan struct {
 	// restriction ignores them: an application root is workload-side, and the
 	// projection ANDs it with the storage roots.
 	applicationRoots []string
-	// failClosed makes a query error of every family but ALERTS fail the build,
+	// failClosed makes a query error of every family but the two optional ones
+	// (ALERTS and the application-metadata metric) fail the build,
 	// whatever error class /v1/graph gives that family. The storage body's
 	// subject IS the Harvest and kubelet data /v1/graph treats as optional
 	// decoration, so a silently missing family would render as a smaller,
@@ -229,8 +230,10 @@ func (p topologyPlan) readsK8sWorkload() bool {
 
 // failsClosed reports whether a query error of q must fail this build even
 // though its family's default class would degrade. ALERTS is the one
-// exception: it only feeds data.alerts and the status fold, and coupling the
-// storage view to the alert store's availability would buy nothing.
+// exception here: it only feeds data.alerts and the status fold, and coupling
+// the storage view to the alert store's availability would buy nothing. The
+// application-metadata metric degrades on every plan too, but through its own
+// classifier (settleAppMetadataRead), not through this predicate.
 func (p topologyPlan) failsClosed(q promql.Query) bool {
 	return p.failClosed && q != promql.QAlerts
 }
@@ -733,10 +736,10 @@ func tallySeries(legs []topologyLeg, plan topologyPlan, v *topologyVectors) map[
 		// A flowless gauge read is issued beside the first wave but lands
 		// through the scoped writer, so it is tallied from ScopeIssued rather
 		// than from the beside-seed bit. ExtraSeriesCount adds a read that
-		// landed in a local vector — the application-metadata seed, whose
-		// namespace read owns the leg's own slot; the seed's own scoped write
-		// marks the family issued. Families a later target loop owns are
-		// overwritten there with the same sum.
+		// landed in a local vector. Families a later target loop owns are
+		// overwritten there with the same sum. A degraded application-metadata
+		// read on a by-reference plan never marks its family issued, so it is
+		// absent here; /v1/graph's first-wave leg is tallied present-and-zero.
 		if plan.issuesFirstWave(l.query) || plan.issuesBesideSeed(l.query) || v.ScopeIssued[l.query] {
 			raw[string(l.query)] = len(*l.dst) + v.ExtraSeriesCount[l.query]
 		}

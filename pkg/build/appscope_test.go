@@ -123,20 +123,6 @@ func TestTallySeries_AddsExtraSeries(t *testing.T) {
 	assert.NotContains(t, tallySeries(nil, topologyPlan{}, &topologyVectors{}), "kube_deployment_annotations")
 }
 
-// The application-metadata seed lands in a local vector and is recorded as
-// extra. The leg's own slot is the namespace read. The tally is their sum.
-func TestTallySeries_AppMetadataSeedAddsToTheNamespaceRead(t *testing.T) {
-	src := defaultAppMetadata()
-	v := &topologyVectors{
-		AppMetadata:      model.Vector{&model.Sample{}, &model.Sample{}},
-		ScopeIssued:      map[promql.Query]bool{promql.QAppMetadata: true},
-		ExtraSeriesCount: map[promql.Query]int{promql.QAppMetadata: 3},
-	}
-	plan := storagePlan(graph.StorageRoots{Kind: graph.StorageRootApplication, Names: []string{"checkout"}})
-	got := tallySeries(topologyLegs(v, &src), plan, v)
-	assert.Equal(t, 5, got[string(promql.QAppMetadata)])
-}
-
 func TestReadScopedApplications_DeploymentManagedClaimlessPod(t *testing.T) {
 	f := promqlfake.New(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
@@ -248,26 +234,32 @@ func TestReadScopedApplications_NoControllerMatches(t *testing.T) {
 }
 
 // Spec: "No controller or claim carries the Application", with the metric
-// configured: the seed is still issued in the stage-1 wave, and with no row
-// naming the Application nothing downstream is read.
-func TestReadScopedApplications_NoControllerMatchesStillSeeds(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+// configured: the metric plays no part in the recovery, so no application-metadata
+// query is issued and nothing downstream is read.
+func TestReadScopedApplications_NoControllerMatchesIssuesNoMetricRead(t *testing.T) {
+	fx := map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "other:apps/Deployment:shop/web"),
 		},
-	})
-	opts := appMetadataOpts()
-	names, _, err := recoverNames(t, f, opts, promql.Selector{}, []string{"typo"})
+		promql.QAppMetadata: {appMetaRow("shop", "web-0", "typo", "team-a", "alice")},
+	}
+	f := promqlfake.New(fx)
+	names, _, err := recoverNames(t, f, appMetadataOpts(), promql.Selector{}, []string{"typo"})
 	require.NoError(t, err)
 	assert.Empty(t, names)
-	seed := f.QueriesFor(promql.QAppMetadata)
-	require.Len(t, seed, 1)
-	assert.Contains(t, seed[0], opts.AppMetadata.App+`="typo"`)
+	assert.Empty(t, f.QueriesFor(promql.QAppMetadata), "no application-metadata query restricted on the app label")
 	assert.Empty(t, f.QueriesFor(promql.QReplicaSetOwner))
 	assert.Empty(t, f.QueriesFor(promql.QJobOwner))
 	assert.Empty(t, f.QueriesFor(promql.QPodOwner))
 	assert.Empty(t, f.QueriesFor(promql.QPVCBindings))
 	assert.Empty(t, f.QueriesFor(promql.QPodInfo))
+
+	scope := vlrScope(t, graph.StorageRootApplication, []string{"typo"})
+	q := promqlfake.New(fx)
+	g, err := New(q, appMetadataOpts(), nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	require.NoError(t, err)
+	assert.Empty(t, q.QueriesFor(promql.QAppMetadata))
+	assert.Empty(t, cytoscape.Serialise(g, graph.ProjectStorage(g, scope)).Elements.Nodes, "the body is empty")
 }
 
 func TestReadScopedApplications_NamespaceFilterNarrows(t *testing.T) {
@@ -490,7 +482,8 @@ func TestReadScopedPods_UnrelatedBindingPodsNotRead(t *testing.T) {
 }
 
 // canaryAppEstate is a Rollout pod the controller-annotation chain cannot
-// name: no tracking-id carries canary-app. The metric row is the only seed.
+// name: no tracking-id carries canary-app. The metric row is the only thing
+// that names it, and the metric supplies no pod.
 func canaryAppEstate() map[promql.Query]model.Vector {
 	fx := map[promql.Query]model.Vector{
 		promql.QAppMetadata: {
@@ -523,90 +516,127 @@ func appMetadataOpts() Options {
 	return Options{AppMetadata: &src}
 }
 
-// Spec: "A pod named only by the metric is seeded and drawn".
+// Spec: "A static `pod` value is ignored" for the storage seed — a pod named
+// only by a metric row is neither seeded nor drawn.
 func TestApplicationSeed_MetricOnlyRolloutPod(t *testing.T) {
 	opts := appMetadataOpts()
-	names, _, err := recoverNames(t, promqlfake.New(canaryAppEstate()), opts, vlrSel, []string{"canary-app"})
-	require.NoError(t, err)
-	assert.Equal(t, []string{"canary-0"}, names)
-
 	scope := vlrScope(t, graph.StorageRootApplication, []string{"canary-app"})
 	q := promqlfake.New(canaryAppEstate())
 	g, err := New(q, opts, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 	require.NoError(t, err)
-	assert.Equal(t, [][]string{{"canary-app"}}, q.ScopeValues(promql.QAppMetadata, "argocd_app"),
-		"the seed restricts the configured app label to the root")
 
-	const cluster = "zone-a-prod-c1"
+	for _, query := range q.QueriesFor(promql.QAppMetadata) {
+		assert.NotContains(t, query, opts.AppMetadata.App+"=", "no query restricted on the configured app label")
+	}
+	assert.Empty(t, q.QueriesFor(promql.QPVCBindings), "canary-data is not tracked")
+	assert.Empty(t, q.QueriesFor(promql.QPodInfo), "canary-0 is not tracked")
+	assert.Empty(t, q.QueriesFor(promql.QPodOwner))
 	body := cytoscape.Serialise(g, graph.ProjectStorage(g, scope))
-	var pod *cytoscape.NodeData
-	for i := range body.Elements.Nodes {
-		if body.Elements.Nodes[i].Data.ID == cluster+"/uid-canary" {
-			pod = &body.Elements.Nodes[i].Data
-		}
-	}
-	require.NotNil(t, pod, "the metric-only pod is drawn")
-	assert.Equal(t, "canary-app", pod.Application)
-	require.NotNil(t, pod.Owner)
-	assert.Equal(t, "Rollout", pod.Owner.Kind)
-	assert.Equal(t, "canary", pod.Owner.Name)
-
-	pvcID := cluster + "/shop/canary-data"
-	tiers := map[string]bool{}
-	var sawPVCPod bool
-	for _, e := range body.Elements.Edges {
-		tier := e.Data.Labels["tier"]
-		tiers[tier] = true
-		if tier == graph.StorageTierPVCPod && e.Data.Source == pvcID && e.Data.Target == pod.ID {
-			sawPVCPod = true
-		}
-	}
-	assert.True(t, sawPVCPod, "the claim is tracked onto the pod")
-	assert.True(t, tiers[graph.StorageTierNodeAggr], "the claim's storage path is drawn")
-	assert.True(t, tiers[graph.StorageTierSVMPVC])
+	assert.Empty(t, body.Elements.Nodes, "a pod only the metric names is not drawn")
+	assert.Empty(t, body.Elements.Edges)
 }
 
-// Spec: "A seeded pod whose resolved Application differs is dropped".
-func TestApplicationSeed_ResolvedApplicationDiffersIsDropped(t *testing.T) {
-	pod := model.Vector{planKSM("namespace", "shop", "pod", "web-0", "uid", "uid-w0", "node", "worker-1")}
-	// 200 is later than 100. The lexically smaller app is w, so a latest-wins
-	// pick would keep the pod and the two bodies would differ.
-	both := model.Vector{
-		appMetaSample(map[string]string{
-			"az": "zone-a", "env": "prod", "cluster": "c1",
-			"namespace": "shop", "pod": "web-0",
-			"argocd_app": "x", "owner": "team-a", "user": "alice",
-		}, 200),
-		appMetaSample(map[string]string{
-			"az": "zone-a", "env": "prod", "cluster": "c1",
-			"namespace": "shop", "pod": "web-0",
-			"argocd_app": "w", "owner": "team-a", "user": "alice",
-		}, 100),
+// shapeOf reduces a body to what the controller chain decides: node ids,
+// types, applications and parents, and edge endpoints. The six group fields
+// the metric supplies are left out.
+func shapeOf(body cytoscape.Body) []string {
+	out := make([]string, 0, len(body.Elements.Nodes)+len(body.Elements.Edges))
+	for _, n := range body.Elements.Nodes {
+		out = append(out, "n "+n.Data.ID+" "+n.Data.Type+" app="+n.Data.Application+" parent="+n.Data.Parent)
 	}
-	onlyW := model.Vector{both[1]}
-	build := func(rows model.Vector) (cytoscape.Body, *promqlfake.Querier) {
+	for _, e := range body.Elements.Edges {
+		out = append(out, "e "+e.Data.Type+" "+e.Data.Source+" "+e.Data.Target)
+	}
+	return out
+}
+
+// Spec: "A seeded pod whose resolved Application differs is dropped" — the
+// metric's app label plays no part: the controller chain loads the pod and
+// resolves its Application, and the body equals the metric-unset body.
+func TestApplicationSeed_MetricRowWithAnotherAppChangesNothing(t *testing.T) {
+	fx := map[promql.Query]model.Vector{
+		promql.QPodInfo: {planKSM("namespace", "shop", "pod", "web-0", "uid", "uid-w0", "node", "worker-1")},
+		promql.QPodOwner: {
+			planKSM("namespace", "shop", "pod", "web-0", "owner_kind", "StatefulSet", "owner_name", "web", "owner_is_controller", "true"),
+		},
+		promql.QStatefulSetAnnotations: {
+			planKSM("namespace", "shop", "statefulset", "web", trackingLabel, "x:apps/StatefulSet:shop/web"),
+		},
+		promql.QAppMetadata: {
+			appMetaSample(map[string]string{
+				"az": "zone-a", "env": "prod", "cluster": "c1",
+				"namespace": "shop", "pod": "web-0",
+				"argocd_app": "w", "owner": "team-a", "user": "alice",
+			}, 100),
+		},
+	}
+	scope := vlrScope(t, graph.StorageRootApplication, []string{"x"})
+	build := func(opts Options) (cytoscape.Body, *promqlfake.Querier) {
 		t.Helper()
-		scope := vlrScope(t, graph.StorageRootApplication, []string{"x"})
-		q := promqlfake.New(map[promql.Query]model.Vector{
-			promql.QPodInfo:     pod,
-			promql.QAppMetadata: rows,
-		})
-		g, err := New(q, appMetadataOpts(), nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+		q := promqlfake.New(fx)
+		g, err := New(q, opts, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 		require.NoError(t, err)
 		return cytoscape.Serialise(g, graph.ProjectStorage(g, scope)), q
 	}
-	bodyBoth, qBoth := build(both)
-	bodyW, qW := build(onlyW)
-	assert.JSONEq(t, planBodyJSON(t, bodyW), planBodyJSON(t, bodyBoth))
-	assert.NotContains(t, planBodyJSON(t, bodyBoth), "web-0")
-	assert.NotContains(t, planBodyJSON(t, bodyBoth), "uid-w0")
-	assert.Contains(t, strings.Join(qBoth.QueriesFor(promql.QPodInfo), "\n"), "web-0", "the seed loads the pod")
-	assert.NotContains(t, strings.Join(qW.QueriesFor(promql.QPodInfo), "\n"), "web-0")
+	withMetric, q := build(appMetadataOpts())
+	unset, _ := build(Options{})
+	assert.Equal(t, shapeOf(unset), shapeOf(withMetric))
+
+	const pod = "zone-a-prod-c1/uid-w0"
+	var found bool
+	for _, n := range withMetric.Elements.Nodes {
+		if n.Data.ID == pod {
+			found = true
+			assert.Equal(t, "x", n.Data.Application, "the pod resolves its controller's Application and is drawn as a root")
+		}
+	}
+	assert.True(t, found, "the recovery loads web-0")
+	assert.Contains(t, strings.Join(q.QueriesFor(promql.QPodInfo), "\n"), "web-0")
 }
 
-// Spec: "Unserved metric issues no seed".
-func TestApplicationSeed_UnservedIssuesNoSeed(t *testing.T) {
-	fx := map[promql.Query]model.Vector{
+// Spec: "The application-metadata seed runs beside stage 1" — the metric is
+// read only by namespace, after pods and claims load, and feeds neither
+// tracked set.
+func TestApplicationSeed_MetricIsReadOnlyByNamespaceAfterPodsLoad(t *testing.T) {
+	fx := unservedEstate()
+	fx[promql.QAppMetadata] = model.Vector{appMetaRow("shop", "web-7d9f-abc", "checkout", "team-a", "alice")}
+	scope := vlrScope(t, graph.StorageRootApplication, []string{"checkout"})
+	opts := appMetadataOpts()
+
+	q := promqlfake.New(fx)
+	g, err := New(q, opts, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	require.NoError(t, err)
+	withMetric := cytoscape.Serialise(g, graph.ProjectStorage(g, scope))
+
+	issued := q.Issued()
+	firstPod, firstMeta := -1, -1
+	for i, is := range issued {
+		switch is.Name {
+		case string(promql.QPodInfo):
+			if firstPod < 0 {
+				firstPod = i
+			}
+		case string(promql.QAppMetadata):
+			if firstMeta < 0 {
+				firstMeta = i
+			}
+			assert.NotContains(t, is.Query, opts.AppMetadata.App+"=", "never restricted on the app label")
+			assert.Contains(t, is.Query, opts.AppMetadata.Namespace+"=", "namespace-restricted")
+		}
+	}
+	require.GreaterOrEqual(t, firstMeta, 0, "the namespace read runs")
+	require.GreaterOrEqual(t, firstPod, 0)
+	assert.Greater(t, firstMeta, firstPod, "no application-metadata query runs before pods load")
+
+	unsetG, err := New(promqlfake.New(fx), Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	require.NoError(t, err)
+	assert.Equal(t, shapeOf(cytoscape.Serialise(unsetG, graph.ProjectStorage(unsetG, scope))), shapeOf(withMetric))
+}
+
+// unservedEstate is a Deployment-managed pod the tracking-id recovery names
+// for `checkout`.
+func unservedEstate() map[promql.Query]model.Vector {
+	return map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "checkout:apps/Deployment:shop/web"),
 		},
@@ -618,12 +648,14 @@ func TestApplicationSeed_UnservedIssuesNoSeed(t *testing.T) {
 		},
 		promql.QPodInfo: {
 			planKSM("namespace", "shop", "pod", "web-7d9f-abc", "uid", "uid-web", "node", "worker-1"),
-			planKSM("namespace", "shop", "pod", "canary-0", "uid", "uid-canary", "node", "worker-1"),
-		},
-		promql.QAppMetadata: {
-			appMetaRow("shop", "canary-0", "checkout", "team-c", "carol"),
 		},
 	}
+}
+
+// Spec: "Unserved metric issues no seed".
+func TestApplicationSeed_UnservedIssuesNoSeed(t *testing.T) {
+	fx := unservedEstate()
+	fx[promql.QAppMetadata] = model.Vector{appMetaRow("shop", "web-7d9f-abc", "checkout", "team-c", "carol")}
 	scope := vlrScope(t, graph.StorageRootApplication, []string{"checkout"})
 	draw := func(q promql.Querier, opts Options) cytoscape.Body {
 		t.Helper()
@@ -639,43 +671,28 @@ func TestApplicationSeed_UnservedIssuesNoSeed(t *testing.T) {
 	assert.Empty(t, unsetQ.QueriesFor(promql.QAppMetadata))
 	assert.Empty(t, inner.QueriesFor(promql.QAppMetadata))
 	assert.Contains(t, planBodyJSON(t, unservedBody), "uid-web")
-	assert.NotContains(t, planBodyJSON(t, unservedBody), "uid-canary")
 }
 
-// Spec: "Stage 1, the claim-annotation read and the application-metadata seed
-// are request-derived" — a set the tracking-id cap accepts and the wider
-// app-label cap rejects is 400 before any query. An unserved family does not
-// count the metric chunks.
-func TestApplicationSeed_OversizedMetricRootSetRejected(t *testing.T) {
+// Spec: "An over-large Application set is rejected" — the tracking-id cap is
+// the only root cap. A set past what the removed metric seed's wider wrapper
+// allowed, but within the tracking-id cap, is admitted.
+func TestApplicationSeed_RootSetWithinTheTrackingCapIsAdmitted(t *testing.T) {
 	const budget = 38
 	apps := make([]string, maxApplicationRootChunks+1)
 	for i := range apps {
 		apps[i] = string(rune('a' + i))
 	}
-	src := defaultAppMetadata()
 	tracking := len(applicationRootChunks(apps, budget))
-	metric := len(appMetadataRootChunks(src, promql.LabelKeys{}, vlrSel, apps, budget))
 	require.LessOrEqual(t, tracking, maxApplicationRootChunks, "tracking chunks %d", tracking)
-	require.Greater(t, metric, maxApplicationRootChunks, "metric chunks %d", metric)
 
-	opts := Options{AppMetadata: &src, QoSScopeBatchBytes: budget}
+	opts := appMetadataOpts()
+	opts.QoSScopeBatchBytes = budget
 	scope := vlrScope(t, graph.StorageRootApplication, apps)
-
-	buildQ := promqlfake.New(nil)
-	_, err := New(buildQ, opts, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
-	require.Equal(t, ReasonInvalidScope, AsReason(err))
-	assert.Empty(t, buildQ.Issued())
-
-	direct := promqlfake.New(nil)
-	_, err = readTopology(t.Context(), direct, time.Minute, vlrEnd, opts, vlrSel, storagePlan(scope.Roots))
-	require.Equal(t, ReasonInvalidScope, AsReason(err))
-	assert.Empty(t, direct.Issued())
-
-	inner := promqlfake.New(nil)
-	_, err = New(appMetaUnserved{inner}, opts, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	q := promqlfake.New(nil)
+	_, err := New(q, opts, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 	require.NoError(t, err)
-	assert.Empty(t, inner.QueriesFor(promql.QAppMetadata))
-	assert.NotEmpty(t, inner.QueriesFor(promql.QDeploymentAnnotations), "annotation recovery still runs")
+	assert.NotEmpty(t, q.QueriesFor(promql.QDeploymentAnnotations), "annotation recovery runs")
+	assert.Empty(t, q.QueriesFor(promql.QAppMetadata))
 }
 
 // Spec: "A request with another root kind issues no recovery" — the namespace
@@ -705,25 +722,4 @@ func TestApplicationSeed_OtherRootKindsIssueNoAppRestriction(t *testing.T) {
 			assert.NotContains(t, query, "argocd_app=")
 		}
 	})
-}
-
-// Spec: "A chunk error SHALL fail the build" for the application-metadata seed.
-func TestApplicationSeed_ChunkErrorFailsClosed(t *testing.T) {
-	q := promqlfake.New(canaryAppEstate())
-	q.Fail = func(name, _ string) error {
-		if name == string(promql.QAppMetadata) {
-			return assert.AnError
-		}
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	_, err := New(q, appMetadataOpts(), nil, nil).BuildStorage(
-		ctx, time.Minute, vlrEnd, vlrSel, vlrScope(t, graph.StorageRootApplication, []string{"canary-app"}).Roots)
-	require.Error(t, err)
-	require.NoError(t, ctx.Err(), "the build returned on the chunk error instead of running into the deadline")
-	be, ok := errors.AsType[*Error](err)
-	require.True(t, ok)
-	assert.Equal(t, ReasonUpstream, be.Reason)
-	assert.Equal(t, string(promql.QAppMetadata), be.Query)
 }

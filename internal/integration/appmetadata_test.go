@@ -99,18 +99,20 @@ kube_replicaset_owner{cluster="c1",namespace="shop",replicaset="web-7d9",owner_k
 kube_deployment_annotations{cluster="c1",namespace="shop",deployment="web",annotation_argocd_argoproj_io_tracking_id="chain-app:apps/Deployment:shop/web",az="zone-a",env="prod"} 1 %[1]d
 `, ts))
 
-	// Container B — the metric, and nothing else. az and env are present so
+	// Container B — the metric, and nothing else. Its row carries the
+	// controller-chain Application (chain-app), so the deployer attaches to the
+	// application group the chain already draws. az and env are present so
 	// the row's cluster identity composes to the same zone-a-prod-c1 the pod
 	// uses; the namespace owner and deployer are keyed on that identity.
 	s.ingestMeta(fmt.Sprintf(`
-argocd_app_pod_info{cluster="c1",namespace="shop",pod="web-0",argocd_app="metric-app",owner="team-a",user="alice",az="zone-a",env="prod"} 1 %d
+argocd_app_pod_info{cluster="c1",namespace="shop",pod="web-0",argocd_app="chain-app",owner="team-a",user="alice",az="zone-a",env="prod"} 1 %d
 `, ts))
 
 	s.Require().True(s.WaitForSeries(`kube_pod_info{pod="web-0",uid="uid-web"}`, fixedNow, 30*time.Second),
 		"container A did not observe the pod fixture")
 	s.Require().True(s.WaitForSeries(`kube_deployment_annotations{deployment="web"}`, fixedNow, 30*time.Second),
 		"container A did not observe the deployment annotation")
-	s.Require().True(s.waitMeta(`argocd_app_pod_info{pod="web-0",argocd_app="metric-app"}`, fixedNow, 30*time.Second),
+	s.Require().True(s.waitMeta(`argocd_app_pod_info{pod="web-0",argocd_app="chain-app"}`, fixedNow, 30*time.Second),
 		"container B did not observe the application-metadata fixture")
 }
 
@@ -248,7 +250,7 @@ func (s *AppMetadataSuite) assertMetric(body cytoscape.Body) {
 	byID := nodesByID(body)
 	s.Require().Contains(byID, amPodID)
 	pod := byID[amPodID]
-	s.Equal("metric-app", pod.Application)
+	s.Equal("chain-app", pod.Application, "the metric supplies no pod Application")
 	s.Empty(pod.NamespaceOwner, "namespace_owner belongs on the namespace group")
 	s.Empty(pod.DeployedBy, "deployed_by belongs on the application group")
 
@@ -258,7 +260,7 @@ func (s *AppMetadataSuite) assertMetric(body cytoscape.Body) {
 	s.Equal("team-a", ns.NamespaceOwner)
 	s.Empty(ns.Labels)
 
-	appID := amNSID + "/application/metric-app"
+	appID := amNSID + "/application/chain-app"
 	s.Require().Contains(byID, appID)
 	app := byID[appID]
 	s.Equal("application", app.Type)
@@ -278,11 +280,12 @@ func (s *AppMetadataSuite) assertChain(body cytoscape.Body) {
 	s.Empty(byID[amNSID].NamespaceOwner)
 	s.Require().Contains(byID, amNSID+"/application/chain-app")
 	s.Empty(byID[amNSID+"/application/chain-app"].DeployedBy)
-	s.NotContains(byID, amNSID+"/application/metric-app")
 }
 
-// A configured metric on the dedicated appmeta backend wins over the
-// controller chain on both endpoints, for the same window.
+// A configured metric on the dedicated appmeta backend supplies group metadata
+// only: the pod's Application stays the controller chain's, while the namespace
+// owner and the deployer of that Application come from the metric, on both
+// endpoints, for the same window.
 func (s *AppMetadataSuite) TestDedicatedBackendDrivesGraphAndStorage() {
 	srv := s.startAPI("argocd_app_pod_info", true)
 	s.assertMetric(s.graphBody(srv))

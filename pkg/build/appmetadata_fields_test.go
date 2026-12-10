@@ -90,13 +90,12 @@ func TestResolveAppMetadata_NamespaceGroup(t *testing.T) {
 		})
 	})
 
-	t.Run("empty pod still contributes", func(t *testing.T) {
+	t.Run("a namespace-level row contributes", func(t *testing.T) {
 		t.Parallel()
 		got := appMetaResolve(model.Vector{
 			shopRow("", "checkout", 1, map[string]string{"namespace_group": "commerce"}),
 		})
 		assert.Equal(t, nsGroupPick{name: "commerce"}, got.nsGroups[key])
-		assert.Empty(t, got.podApps)
 	})
 }
 

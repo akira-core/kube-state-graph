@@ -15,7 +15,6 @@ func testAppMetadataSource() AppMetadataSource {
 		User:      "user",
 		NSOwner:   "owner",
 		Namespace: "k8s_namespace",
-		Pod:       "pod",
 	}
 }
 
@@ -30,7 +29,6 @@ func TestRenderAppMetadata(t *testing.T) {
 		assert.Equal(t, `tlast_over_time(argocd_app_pod_info[5m])`, got)
 		assert.NotContains(t, got, "app_metadata")
 		assert.NotContains(t, got, "{")
-		assert.Zero(t, AppMetadataMatcherCost(src, LabelKeys{}, Selector{}))
 	})
 
 	t.Run("namespace filter uses the configured label", func(t *testing.T) {
@@ -38,7 +36,6 @@ func TestRenderAppMetadata(t *testing.T) {
 		sel := Selector{Namespace: []string{"shop"}}
 		got := RenderAppMetadata(src, window, LabelKeys{}, sel)
 		assert.Equal(t, `tlast_over_time(argocd_app_pod_info{k8s_namespace="shop"}[5m])`, got)
-		assert.Equal(t, len(`k8s_namespace="shop"`), AppMetadataMatcherCost(src, LabelKeys{}, sel))
 	})
 
 	t.Run("request matchers keep az env cluster namespace order", func(t *testing.T) {
@@ -53,7 +50,6 @@ func TestRenderAppMetadata(t *testing.T) {
 		got := RenderAppMetadata(src, window, keys, sel)
 		const fragment = `zone="us",environment="dev",cluster="c1",k8s_namespace="shop"`
 		assert.Equal(t, `tlast_over_time(argocd_app_pod_info{`+fragment+`}[5m])`, got)
-		assert.Equal(t, len(fragment), AppMetadataMatcherCost(src, keys, sel))
 	})
 
 	t.Run("cluster unknown keeps the absent alternative", func(t *testing.T) {
@@ -61,7 +57,6 @@ func TestRenderAppMetadata(t *testing.T) {
 		sel := Selector{Cluster: []string{"unknown"}}
 		got := RenderAppMetadata(src, window, LabelKeys{}, sel)
 		assert.Equal(t, `tlast_over_time(argocd_app_pod_info{cluster=~"unknown|"}[5m])`, got)
-		assert.Equal(t, len(`cluster=~"unknown|"`), AppMetadataMatcherCost(src, LabelKeys{}, sel))
 	})
 }
 
@@ -112,43 +107,6 @@ func TestRenderAppMetadataByNamespace(t *testing.T) {
 	})
 }
 
-func TestRenderAppMetadataByApp(t *testing.T) {
-	t.Parallel()
-	src := testAppMetadataSource()
-	window := 5 * time.Minute
-
-	t.Run("alternation is sorted, de-duplicated and escaped", func(t *testing.T) {
-		t.Parallel()
-		got, ok := RenderAppMetadataByApp(src, window, LabelKeys{}, Selector{},
-			[]string{"shop.b", "checkout", "", "checkout"})
-		require.True(t, ok)
-		assert.Equal(t,
-			`tlast_over_time(argocd_app_pod_info{argocd_app=~"checkout|shop\\.b"}[5m])`,
-			got)
-	})
-
-	t.Run("request matchers precede the app restriction", func(t *testing.T) {
-		t.Parallel()
-		keys := LabelKeys{AZ: "zone"}
-		sel := Selector{AZ: []string{"us"}, Namespace: []string{"shop"}}
-		got, ok := RenderAppMetadataByApp(src, window, keys, sel, []string{"checkout"})
-		require.True(t, ok)
-		const request = `zone="us",k8s_namespace="shop"`
-		assert.Equal(t,
-			`tlast_over_time(argocd_app_pod_info{`+request+`,argocd_app="checkout"}[5m])`,
-			got)
-		assert.Equal(t, len(request), AppMetadataMatcherCost(src, keys, sel))
-	})
-
-	t.Run("empty values render nothing", func(t *testing.T) {
-		t.Parallel()
-		_, ok := RenderAppMetadataByApp(src, window, LabelKeys{}, Selector{}, nil)
-		assert.False(t, ok)
-		_, ok = RenderAppMetadataByApp(src, window, LabelKeys{}, Selector{}, []string{""})
-		assert.False(t, ok)
-	})
-}
-
 func TestAppMetadataSource_OrDefault(t *testing.T) {
 	t.Parallel()
 	got := AppMetadataSource{Metric: "m", User: "deployer"}.OrDefault()
@@ -158,7 +116,6 @@ func TestAppMetadataSource_OrDefault(t *testing.T) {
 		User:         "deployer",
 		NSOwner:      DefaultAppMetadataNSOwnerLabel,
 		Namespace:    DefaultAppMetadataNamespaceLabel,
-		Pod:          DefaultAppMetadataPodLabel,
 		DeployTime:   DefaultAppMetadataDeployTimeLabel,
 		NSGroup:      DefaultAppMetadataNSGroupLabel,
 		NSGroupOwner: DefaultAppMetadataNSGroupOwnerLabel,
@@ -180,12 +137,11 @@ func TestAppMetadataSource_Validate(t *testing.T) {
 		"empty metric":      {AppMetadataSource{}, LabelKeys{}, []string{"metric"}},
 		"illegal metric":    {AppMetadataSource{Metric: "a-b"}, LabelKeys{}, []string{`"a-b"`}},
 		"illegal label":     {AppMetadataSource{Metric: "m", App: `x",y="`}, LabelKeys{}, []string{`"app"`}},
-		"colon in label":    {AppMetadataSource{Metric: "m", Pod: "a:b"}, LabelKeys{}, []string{`"pod"`}},
+		"colon in label":    {AppMetadataSource{Metric: "m", NSAlias: "a:b"}, LabelKeys{}, []string{`"ns_alias"`}},
 		"cluster label":     {AppMetadataSource{Metric: "m", User: "cluster"}, LabelKeys{}, []string{`"user"`, `"cluster"`}},
 		"default az key":    {AppMetadataSource{Metric: "m", NSOwner: "az"}, LabelKeys{}, []string{`"ns_owner"`, `"az"`}},
 		"configured az key": {AppMetadataSource{Metric: "m", NSOwner: "zone"}, LabelKeys{AZ: "zone"}, []string{`"ns_owner"`, `"zone"`}},
 		"duplicate labels":  {AppMetadataSource{Metric: "m", App: "x", User: "x"}, LabelKeys{}, []string{`"x"`, `"app"`, `"user"`}},
-		"default collision": {AppMetadataSource{Metric: "m", App: "pod"}, LabelKeys{}, []string{`"pod"`, `"app"`}},
 		"new default collision": {
 			AppMetadataSource{Metric: "m", User: "namespace_alias"},
 			LabelKeys{},
@@ -202,4 +158,11 @@ func TestAppMetadataSource_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Scenario "A field may bind the label `pod`": the label name is not reserved.
+func TestValidate_PodLabelIsNotReserved(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, AppMetadataSource{Metric: "m", App: "pod"}.Validate(LabelKeys{}))
+	require.NoError(t, AppMetadataSource{Metric: "m", NSAlias: "pod"}.Validate(LabelKeys{}))
 }
