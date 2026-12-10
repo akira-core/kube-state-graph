@@ -40,7 +40,7 @@ type Options struct {
 	// build, where the only honest options would be a silent fallback to a
 	// different estate's naming or a panic.
 	VolumeKey *VolumeKeyRewriter
-	// AppMetadata is the operator-named per-pod application-metadata metric.
+	// AppMetadata is the operator-named application-metadata metric.
 	// Nil (the default) disables the feature: no application-metadata query
 	// is issued, and every response body stays byte-identical to a build
 	// without the capability. An empty label field reads its default

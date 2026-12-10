@@ -242,8 +242,8 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 | `--log-level` | `KSG_LOG_LEVEL` | `info` | `debug \| info \| warn \| error`。同樣適用於 OTLP log pipeline：低於此等級的紀錄兩邊 sink 都收不到。 |
 | `--az-label` | `KSG_AZ_LABEL` | `az` | `?az=` 參數比對的上游 label。請求參數名稱固定不變，只有 label 綁定會改；必須是合法 PromQL label name 且與 `--env-label` 不同。 |
 | `--env-label` | `KSG_ENV_LABEL` | `env` | `?env=` 參數比對的上游 label。 |
-| `--app-metadata-metric` | `KSG_APP_METADATA_METRIC` | （空） | 選用的 per-pod application-metadata 指標名稱（routing family `appmeta`）。空白代表關閉：不發出查詢，回應內容與未啟用時逐 byte 相同。已設定指標但沒有 backend 服務 `appmeta` 時，啟動會記一則 Warn，行為與未設定相同。 |
-| `--app-metadata-labels` | `KSG_APP_METADATA_LABELS` | （空） | 逗號分隔的 `field=label` 覆寫。欄位：`app`（預設 `argocd_app`）、`user`（`user`）、`ns_owner`（`owner`）、`namespace`（`namespace`）、`pod`（`pod`）、`deploy_time`（`deploy_time`）、`ns_group`（`namespace_group`）、`ns_group_owner`（`namespace_group_owner`）、`ns_alias`（`namespace_alias`）。省略的欄位保留預設。必須同時設定 `--app-metadata-metric`。`cluster` 固定讀 label `cluster`；az/env 沿用 `--az-label` / `--env-label`。 |
+| `--app-metadata-metric` | `KSG_APP_METADATA_METRIC` | （空） | 選用的 application-metadata 指標名稱（只提供 namespace 與 Application 群組中繼資料）（routing family `appmeta`）。空白代表關閉：不發出查詢，回應內容與未啟用時逐 byte 相同。已設定指標但沒有 backend 服務 `appmeta` 時，啟動會記一則 Warn，行為與未設定相同。 |
+| `--app-metadata-labels` | `KSG_APP_METADATA_LABELS` | （空） | 逗號分隔的 `field=label` 覆寫。欄位：`app`（預設 `argocd_app`）、`user`（`user`）、`ns_owner`（`owner`）、`namespace`（`namespace`）、`deploy_time`（`deploy_time`）、`ns_group`（`namespace_group`）、`ns_group_owner`（`namespace_group_owner`）、`ns_alias`（`namespace_alias`）。省略的欄位保留預設。必須同時設定 `--app-metadata-metric`。`cluster` 固定讀 label `cluster`；az/env 沿用 `--az-label` / `--env-label`。 |
 | — | `KSG_PROM_USERNAME` | （空） | 上游 VictoriaMetrics endpoint 的 HTTP Basic Auth 使用者名稱。**僅環境變數、沒有旗標**，因為帶憑證的旗標會經由 `ps` 與容器 spec 洩漏。必須與 `KSG_PROM_PASSWORD` 一起設定。 |
 | — | `KSG_PROM_PASSWORD` | （空） | 上游的 HTTP Basic Auth 密碼。僅環境變數，與 `KSG_PROM_USERNAME` 成對——只設其中一個會使啟動失敗。輪替需重啟（無熱重載）；更動 Deployment 中由 Secret 供應的環境變數本來就會觸發 rollout。 |
 

@@ -38,7 +38,6 @@ func appMetadataSource() *promql.AppMetadataSource {
 		User:      "user",
 		NSOwner:   "owner",
 		Namespace: "namespace",
-		Pod:       "pod",
 	}
 }
 
@@ -166,7 +165,7 @@ func TestGraphEndpoint_AppMetadataLeg(t *testing.T) {
 	assert.NotContains(t, meta[0].query, "tlast_over_time(app_metadata")
 
 	cfgPod := podNode(t, cfgRaw)
-	assert.Equal(t, "shop-v2", cfgPod.Application, "the metric wins over the controller annotation")
+	assert.Equal(t, "storefront", cfgPod.Application, "the metric supplies no pod Application; the controller chain does")
 	require.NotNil(t, cfgPod.Owner)
 	assert.Equal(t, graph.Owner{Kind: "Deployment", Name: "web"}, *cfgPod.Owner)
 	for _, key := range []string{"namespace_group", "namespace_alias", "deployed_at"} {
@@ -199,12 +198,14 @@ func TestGraphEndpoint_AppMetadataLeg(t *testing.T) {
 	assert.Equal(t, 1, countNamed(recordedInstants(errQ), string(promql.QAppMetadata)))
 }
 
-// appMetadataRows is one metric row for the happy pod. extra labels are the
+// appMetadataRows is one metric row for the happy pod, carrying the Application
+// its controller chain resolves (storefront) so the application group exists
+// for the deployer line. extra labels are the
 // four new fields; leaving them unset is the "metric without the new labels" body.
 func appMetadataRows(extra map[string]string) model.Vector {
 	labels := map[string]string{
 		"cluster": "test", "namespace": "default", "pod": "web-1",
-		"argocd_app": "shop-v2", "owner": "payments", "user": "alice",
+		"argocd_app": "storefront", "owner": "payments", "user": "alice",
 	}
 	maps.Copy(labels, extra)
 	return vec(labels)
@@ -273,7 +274,7 @@ func TestGraphEndpoint_AppMetadataGroupFields(t *testing.T) {
 		assert.Equal(t, "bob", ns.NamespaceGroupOwner)
 		assert.Equal(t, "Shop", ns.NamespaceAlias)
 		assert.Empty(t, ns.Labels)
-		app := bodyNode(t, raw, "test/namespace/default/application/shop-v2")
+		app := bodyNode(t, raw, "test/namespace/default/application/storefront")
 		assert.Equal(t, "alice", app.DeployedBy)
 		assert.Equal(t, "2025-10-08T13:14:15Z", app.DeployedAt)
 		assert.Empty(t, app.Labels)

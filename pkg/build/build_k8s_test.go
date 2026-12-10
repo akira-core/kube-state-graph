@@ -103,8 +103,8 @@ func TestBuildK8s_Attributes(t *testing.T) {
 		assert.Equal(t, graph.Owner{Kind: "Job", Name: "nightly-28901"}, *pod.Owner())
 		assert.Equal(t, "reports", pod.Application())
 	})
-	t.Run("metric wins over the controller chain", func(t *testing.T) {
-		assert.Equal(t, "shop-v2", byID(uid("uid-o0")).Application())
+	t.Run("metric supplies no pod Application", func(t *testing.T) {
+		assert.NotEqual(t, "shop-v2", byID(uid("uid-o0")).Application())
 	})
 	t.Run("node attributes", func(t *testing.T) {
 		node := byID(graph.K8sNodeID(k8sCluster, "worker-1"))
@@ -121,7 +121,8 @@ func TestBuildK8s_Attributes(t *testing.T) {
 	})
 	t.Run("group metadata", func(t *testing.T) {
 		assert.Equal(t, "team-a", g.NamespaceMetadata[graph.NamespaceRef{Cluster: k8sCluster, Namespace: "shop"}].Owner)
-		assert.Equal(t, "alice", g.ApplicationMetadata[graph.ApplicationRef{Cluster: k8sCluster, Namespace: "shop", Application: "shop-v2"}].DeployedBy)
+		assert.Equal(t, "alice", g.ApplicationMetadata[graph.ApplicationRef{Cluster: k8sCluster, Namespace: "shop", Application: "shop-v2"}].DeployedBy,
+			"the deployer is keyed by the row's own app, whether or not a pod resolves it")
 	})
 }
 
@@ -146,7 +147,6 @@ func TestBuildK8s_FailsClosed(t *testing.T) {
 	for _, failing := range []promql.Query{
 		promql.QKubeletVolumeUsedBytes,
 		promql.QReplicaSetAnnotations,
-		promql.QAppMetadata,
 		promql.QPodInfo,
 		promql.QNodeInfo,
 	} {
@@ -166,6 +166,39 @@ func TestBuildK8s_FailsClosed(t *testing.T) {
 			assert.Equal(t, string(failing), be.Query)
 		})
 	}
+
+	// Spec: "K8s graph degrades instead of failing" — the metric feeds only
+	// the six group fields, so its read degrades beside ALERTS.
+	t.Run("app_metadata degrades", func(t *testing.T) {
+		buf := testlog.Capture(t)
+		scope := vlrScope(t, graph.StorageRootPod, []string{"shop/orders-0", "shop/web-0"})
+		body := func(q promql.Querier, opts Options) (*graph.Graph, cytoscape.Body) {
+			g, err := New(q, opts, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
+			require.NoError(t, err)
+			return g, cytoscape.Serialise(g, graph.ProjectK8s(g, scope))
+		}
+		failing := promqlfake.New(fx)
+		failing.Fail = func(name, _ string) error {
+			if name == string(promql.QAppMetadata) {
+				return errors.New(`Post "http://vm-internal:8428/api/v1/query": 503`)
+			}
+			return nil
+		}
+		g, degraded := body(failing, Options{AppMetadata: &src})
+		_, unset := body(promqlfake.New(fx), Options{})
+		require.NotEmpty(t, degraded.Elements.Nodes)
+		assert.JSONEq(t, planBodyJSON(t, unset), planBodyJSON(t, degraded), "the body equals the metric-unset body")
+		assert.Equal(t, "storefront", g.NodesByID[graph.PodID(k8sCluster, "uid-w0")].Application(), "the Application is the controller chain's")
+		assert.Nil(t, g.NamespaceMetadata)
+		assert.Nil(t, g.ApplicationMetadata)
+		for _, n := range degraded.Elements.Nodes {
+			assert.Empty(t, n.Data.NamespaceOwner, n.Data.ID)
+			assert.Empty(t, n.Data.DeployedBy, n.Data.ID)
+		}
+		assert.Equal(t, 1, strings.Count(buf.String(), "optional topology query failed; continuing with empty vector"))
+		assert.Contains(t, buf.String(), "query=app_metadata")
+		assert.NotContains(t, buf.String(), "vm-internal", "the Warn carries no error chain")
+	})
 
 	t.Run("ALERTS degrades", func(t *testing.T) {
 		q := promqlfake.New(fx)

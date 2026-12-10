@@ -1277,8 +1277,8 @@ Every `data` object for a `type="pod"`, `type="service"`, or `type="pvc"` node S
 #### Scenario: Pod application source order
 
 - **WHEN** a `type="pod"` node's Application is resolved
-- **THEN** it comes from the `app-metadata-source` capability's metric when it names a non-empty Application for the pod (verbatim, see "Pod ArgoCD Application attribute")
-- **AND** otherwise from the annotation series of the pod's **controller** (`kube_deployment_annotations`, `kube_statefulset_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations`, `kube_cronjob_annotations` — see "Pod ArgoCD Application attribute")
+- **THEN** it comes only from the annotation series of the pod's **controller** (`kube_deployment_annotations`, `kube_statefulset_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations`, `kube_cronjob_annotations` — see "Pod ArgoCD Application attribute")
+- **AND** the `app-metadata-source` capability's metric is never a source of a pod's Application, on any endpoint, whatever its rows' `pod` label holds
 
 #### Scenario: Service and PVC application source
 
@@ -1365,8 +1365,9 @@ Every `data` object for a `type="pod"`, `type="service"`, or `type="pvc"` node S
 
 #### Scenario: Pod node carries the metric's application
 
-- **WHEN** the application-metadata metric names Application `shop-v2` for a pod whose Deployment's tracking-id resolves to `checkout`
-- **THEN** the corresponding `type="pod"` node carries `data.application: "shop-v2"` and nests under the `<cluster>/namespace/<ns>/application/shop-v2` group
+- **WHEN** the application-metadata metric carries a row with `app="shop-v2"` in a pod's cluster and namespace, whose `pod` label equals that pod's name, and the pod's Deployment's tracking-id resolves to `checkout`
+- **THEN** the corresponding `type="pod"` node carries `data.application: "checkout"` and nests under the `<cluster>/namespace/<ns>/application/checkout` group
+- **AND** no `<cluster>/namespace/<ns>/application/shop-v2` group is synthesised for it
 
 ### Requirement: Namespace-filter retention of cluster-scoped infra nodes
 

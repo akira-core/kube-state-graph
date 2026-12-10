@@ -19,12 +19,15 @@ import (
 // families are each scoped on a DIFFERENT set of names) and the slot its
 // merged vector lands in.
 //
-// There is no per-family error class. Only a by-reference plan — the
+// There is no per-family error class here. Only a by-reference plan — the
 // /v1/storage-graph and /v1/k8s-graph reads — issues these waves, and both
-// endpoints fail closed on every query error but ALERTS, so a chunk error of
-// ANY family here fails the build — including kube_replicaset_annotations and
-// kube_job_annotations, which /v1/graph's first wave reads as degrading
-// families.
+// endpoints fail closed on every query error but the two optional families
+// (ALERTS and the application-metadata metric), so a chunk error of any
+// family issued through this engine fails the build — including
+// kube_replicaset_annotations and kube_job_annotations, which /v1/graph's
+// first wave reads as degrading families. The application-metadata read is
+// issued through the same engine but its caller (settleAppMetadataRead)
+// degrades the whole read instead of failing the build.
 //
 // render, when non-nil, replaces promql.RenderScoped for this family's
 // chunks. nil keeps today's identity-label scope. budgetOverhead is the

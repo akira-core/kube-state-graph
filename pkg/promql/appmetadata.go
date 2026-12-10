@@ -7,14 +7,13 @@ import (
 	"time"
 )
 
-// Default label names of the nine application-metadata fields. A field left
+// Default label names of the eight application-metadata fields. A field left
 // empty on AppMetadataSource reads its default (OrDefault).
 const (
 	DefaultAppMetadataAppLabel          = "argocd_app"
 	DefaultAppMetadataUserLabel         = "user"
 	DefaultAppMetadataNSOwnerLabel      = "owner"
 	DefaultAppMetadataNamespaceLabel    = "namespace"
-	DefaultAppMetadataPodLabel          = "pod"
 	DefaultAppMetadataDeployTimeLabel   = "deploy_time"
 	DefaultAppMetadataNSGroupLabel      = "namespace_group"
 	DefaultAppMetadataNSGroupOwnerLabel = "namespace_group_owner"
@@ -22,7 +21,7 @@ const (
 )
 
 // AppMetadataSource is the operator's application-metadata metric: the series
-// name plus the nine label names its rows are read through. A nil pointer at
+// name plus the eight label names its rows are read through. A nil pointer at
 // the build options is the off switch; this value is only constructed once a
 // metric name is configured. An empty label field means its default; the
 // build and the lookup apply OrDefault before reading the value.
@@ -40,7 +39,6 @@ type AppMetadataSource struct {
 	User         string
 	NSOwner      string
 	Namespace    string
-	Pod          string
 	DeployTime   string
 	NSGroup      string
 	NSGroupOwner string
@@ -54,7 +52,6 @@ func (s AppMetadataSource) OrDefault() AppMetadataSource {
 	s.User = cmp.Or(s.User, DefaultAppMetadataUserLabel)
 	s.NSOwner = cmp.Or(s.NSOwner, DefaultAppMetadataNSOwnerLabel)
 	s.Namespace = cmp.Or(s.Namespace, DefaultAppMetadataNamespaceLabel)
-	s.Pod = cmp.Or(s.Pod, DefaultAppMetadataPodLabel)
 	s.DeployTime = cmp.Or(s.DeployTime, DefaultAppMetadataDeployTimeLabel)
 	s.NSGroup = cmp.Or(s.NSGroup, DefaultAppMetadataNSGroupLabel)
 	s.NSGroupOwner = cmp.Or(s.NSGroupOwner, DefaultAppMetadataNSGroupOwnerLabel)
@@ -65,20 +62,20 @@ func (s AppMetadataSource) OrDefault() AppMetadataSource {
 // Validate checks the value after OrDefault: Metric is a legal metric name,
 // every label a legal label name, no two fields share a label, and no field
 // uses "cluster" or the az / env key of keys. Each error names the field by
-// its configuration name (app, user, ns_owner, namespace, pod,
-// deploy_time, ns_group, ns_group_owner, ns_alias). The four added fields
-// are checked after the original five, so a collision names the earlier field
-// first.
+// its configuration name (app, user, ns_owner, namespace,
+// deploy_time, ns_group, ns_group_owner, ns_alias), checked in that order, so
+// a collision names the earlier field first. The label "pod" is not reserved:
+// any field may bind it.
 func (s AppMetadataSource) Validate(keys LabelKeys) error {
 	if !metricNameRe.MatchString(s.Metric) {
 		return fmt.Errorf("metric %q is not a valid Prometheus metric name", s.Metric)
 	}
 	keys = keys.OrDefault()
 	s = s.OrDefault()
-	used := make(map[string]string, 9)
+	used := make(map[string]string, 8)
 	for _, f := range []struct{ field, label string }{
 		{"app", s.App}, {"user", s.User}, {"ns_owner", s.NSOwner},
-		{"namespace", s.Namespace}, {"pod", s.Pod},
+		{"namespace", s.Namespace},
 		{"deploy_time", s.DeployTime}, {"ns_group", s.NSGroup},
 		{"ns_group_owner", s.NSGroupOwner}, {"ns_alias", s.NSAlias},
 	} {
@@ -105,7 +102,7 @@ func (s AppMetadataSource) Validate(keys LabelKeys) error {
 // namespace), with the namespace matcher on src.Namespace. A zero selector
 // renders no braces.
 func RenderAppMetadata(src AppMetadataSource, window time.Duration, keys LabelKeys, sel Selector) string {
-	return renderAppMetadata(src, window, keys, sel, "", nil)
+	return formatAppMetadata(src, window, appMetadataRequestMatchers(src, keys, sel))
 }
 
 // RenderAppMetadataByNamespace renders the metric restricted to one cluster
@@ -127,38 +124,12 @@ func RenderAppMetadataByNamespace(src AppMetadataSource, window time.Duration, k
 	return formatAppMetadata(src, window, appendMatcher(matchers, src.Namespace, namespaces)), true
 }
 
-// RenderAppMetadataByApp renders the metric restricted to Application names
-// on src.App. ok is false when apps holds no non-empty value or the app label
-// is unset. The caller MUST skip the query rather than fall back to an
-// unscoped read.
-func RenderAppMetadataByApp(src AppMetadataSource, window time.Duration, keys LabelKeys, sel Selector, apps []string) (string, bool) {
-	if src.App == "" || len(normaliseValues(apps)) == 0 {
-		return "", false
-	}
-	return renderAppMetadata(src, window, keys, sel, src.App, apps), true
-}
-
-// AppMetadataMatcherCost is the rendered byte length of the request matchers
-// RenderAppMetadataByApp repeats in every chunk of a restricted read. It is
-// the length of that fragment: the joining comma a chunker splices is not
-// added, and a zero selector costs nothing.
-func AppMetadataMatcherCost(src AppMetadataSource, keys LabelKeys, sel Selector) int {
-	return len(strings.Join(appMetadataRequestMatchers(src, keys, sel), ","))
-}
-
-// AppMetadataClusterMatcherCost is AppMetadataMatcherCost for
-// RenderAppMetadataByNamespace: the request matchers plus the cluster
-// restriction every chunk of that cluster repeats. It is never zero.
+// AppMetadataClusterMatcherCost is the rendered byte length of the request
+// matchers plus the cluster restriction that RenderAppMetadataByNamespace
+// repeats in every chunk of one cluster's restricted read. The joining comma a
+// chunker splices is not added. It is never zero.
 func AppMetadataClusterMatcherCost(src AppMetadataSource, keys LabelKeys, sel Selector, cluster string) int {
 	return len(strings.Join(appMetadataClusterMatchers(src, keys, sel, cluster), ","))
-}
-
-func renderAppMetadata(src AppMetadataSource, window time.Duration, keys LabelKeys, sel Selector, restrictKey string, restrict []string) string {
-	matchers := appMetadataRequestMatchers(src, keys, sel)
-	if restrictKey != "" {
-		matchers = appendMatcher(matchers, restrictKey, restrict)
-	}
-	return formatAppMetadata(src, window, matchers)
 }
 
 func formatAppMetadata(src AppMetadataSource, window time.Duration, matchers []string) string {

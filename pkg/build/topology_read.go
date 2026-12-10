@@ -131,13 +131,6 @@ func readTopology(
 	if prepErr != nil {
 		return Topology{}, prepErr
 	}
-	// The metric seed's chunk cap needs the querier (an unserved family does
-	// not count), so prepare cannot apply it. It fails here, before any
-	// goroutine, so no query is issued; classifyReadError passes the
-	// invalid_scope through unchanged.
-	if err := rejectWideAppMetadataSeed(plan, opts, sel, q); err != nil {
-		return Topology{}, err
-	}
 	v.VolumeLabelsRestricted = plan.rootedClaims()
 	v.MaterialiseUnboundClaims = plan.claimSeeded()
 
@@ -253,6 +246,33 @@ func readTopology(
 		})
 	}
 
+	// fetchAppMetadata is the /v1/graph application-metadata leg. It wraps the
+	// raw upstream error with wrapQueryError before the shared classifier sees
+	// it (settleAppMetadataRead degrades only a *QueryError, and a bare
+	// q.Instant error is not one), and judges a done context on the group's ctx.
+	fetchAppMetadata := func(dst *model.Vector) func() error {
+		name := promql.QAppMetadata
+		return func() (err error) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.ErrorContext(ctx, "panic in optional topology query",
+						"query", string(name),
+						"panic", fmt.Sprint(rec),
+						"stack", string(debug.Stack()),
+					)
+					err = fmt.Errorf("panic in %s query: %v", name, rec)
+				}
+			}()
+			out, qerr := q.Instant(ctx, string(name), renderTopologyQuery(name, opts.AppMetadata, window, keys, sel), end)
+			rows, err := settleAppMetadataRead(ctx, out, wrapQueryError(name, qerr))
+			if err != nil {
+				return err
+			}
+			*dst = rows
+			return nil
+		}
+	}
+
 	// Second-wave prerequisites. Each is closed when its leg returns, whatever it
 	// returns (signalWhenDone), so a scoped wave starts as soon as the families
 	// its scope is computed from land instead of behind the slowest
@@ -308,6 +328,9 @@ func readTopology(
 			// request, so it runs beside ALERTS. The done-signal also gates
 			// the claim read and owner completion.
 			run = readRootedVolumeLabels(ctx, q, end, plan.phaseOne, l.dst, &svmRows)
+		case l.query == promql.QAppMetadata:
+			// Degrades on every plan: the metric feeds only the group fields.
+			run = fetchAppMetadata(l.dst)
 		case !l.optional || plan.failsClosed(l.query):
 			run = fetch(l.query, l.dst)
 		case l.query == promql.QAlerts:

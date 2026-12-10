@@ -33,7 +33,7 @@ func ExampleOptions_appMetadata() {
 		return
 	}
 	r := src.OrDefault()
-	fmt.Println(r.Metric, r.App, r.User, r.NSOwner, r.Namespace, r.Pod)
+	fmt.Println(r.Metric, r.App, r.User, r.NSOwner, r.Namespace)
 	fmt.Println(r.DeployTime, r.NSGroup, r.NSGroupOwner, r.NSAlias)
 
 	// A nil AppMetadata keeps the feature off: no query, unchanged body.
@@ -67,14 +67,17 @@ func ExampleOptions_appMetadata() {
 	}
 
 	// Output:
-	// my_app_metadata application user team namespace pod
+	// my_app_metadata application user team namespace
 	// deploy_time namespace_group namespace_group_owner ns_display
 	// zone-a-prod-c1/namespace/shop team-shop commerce bob Shop
 	// zone-a-prod-c1/namespace/shop/application/checkout alice 2025-10-08T13:14:15Z
 }
 
-// appMetadataFixtures is shop/web-0 on worker-1 plus one application-metadata
-// row for it, spelled with the example's label bindings. Its deploy time is in
+// appMetadataFixtures is shop/web-0 on worker-1, owned by Deployment web whose
+// tracking-id resolves the Application checkout, plus one application-metadata
+// row, spelled with the example's label bindings. The metric supplies the
+// namespace and Application group fields; the pod's Application comes from
+// the controller chain. Its deploy time is in
 // the zone-less slash form, which is read as UTC.
 func appMetadataFixtures() map[promql.Query]model.Vector {
 	row := func(pairs ...string) *model.Sample {
@@ -87,6 +90,10 @@ func appMetadataFixtures() map[promql.Query]model.Vector {
 	return map[promql.Query]model.Vector{
 		promql.QPodInfo:  {row("namespace", "shop", "pod", "web-0", "uid", "uid-web", "node", "worker-1")},
 		promql.QNodeInfo: {row("node", "worker-1")},
+		promql.QPodOwner: {row("namespace", "shop", "pod", "web-0",
+			"owner_kind", "Deployment", "owner_name", "web", "owner_is_controller", "true")},
+		promql.QDeploymentAnnotations: {row("namespace", "shop", "deployment", "web",
+			"annotation_argocd_argoproj_io_tracking_id", "checkout:apps/Deployment:shop/web")},
 		promql.QAppMetadata: {row(
 			"namespace", "shop", "pod", "web-0",
 			"application", "checkout", "user", "alice", "deploy_time", "2025/10/08 13:14:15",

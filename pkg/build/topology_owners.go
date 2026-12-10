@@ -260,9 +260,9 @@ func resolveJobCronJobOwners(vec model.Vector, mc *clusterResolver) map[jobKey]s
 }
 
 // resolvePodApplications builds the (cluster, namespace, pod) → ArgoCD
-// Application index. A non-empty metricApps entry wins for that pod and the
-// controller chain is not consulted for it. Every other pod is joined from
-// its already-resolved controller owner to the controller-annotation index.
+// Application index. Each pod is joined from its already-resolved controller
+// owner to the controller-annotation index; the application-metadata metric
+// supplies no pod's Application.
 // ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
 // applies, never on the pods a controller spawns, so the controller is the
 // only annotation source — no pod-level label is read.
@@ -290,23 +290,14 @@ func resolveJobCronJobOwners(vec model.Vector, mc *clusterResolver) map[jobKey]s
 // is strictly better than reporting the wrong one, and it keeps every degrade
 // in this package subtractive.
 func resolvePodApplications(
-	metricApps map[podNameKey]string,
 	owners map[podNameKey]ownerRef,
 	ctrlApps map[controllerKey]string,
 	jobCronJobs map[jobKey]string,
 	jobAnnotationsDegraded bool,
 ) map[podNameKey]string {
-	out := make(map[podNameKey]string, len(owners)+len(metricApps))
-	for pod, app := range metricApps {
-		if app != "" {
-			out[pod] = app
-		}
-	}
+	out := make(map[podNameKey]string, len(owners))
 	src := indexedOwnerApps{ctrlApps: ctrlApps, jobCronJobs: jobCronJobs, jobAnnotationsDegraded: jobAnnotationsDegraded}
 	for pod, owner := range owners {
-		if out[pod] != "" {
-			continue
-		}
 		src.cluster, src.namespace = pod.cluster, pod.namespace
 		// The index source never errors.
 		if app, _ := resolveOwnerApplication(context.Background(), src, owner.kind, owner.name); app != "" {

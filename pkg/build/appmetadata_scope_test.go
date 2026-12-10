@@ -2,8 +2,8 @@ package build
 
 import (
 	"context"
-	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +15,7 @@ import (
 	"github.com/akira-core/kube-state-graph/pkg/cytoscape"
 	"github.com/akira-core/kube-state-graph/pkg/graph"
 	"github.com/akira-core/kube-state-graph/pkg/internal/promqlfake"
+	"github.com/akira-core/kube-state-graph/pkg/internal/testlog"
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
@@ -44,7 +45,7 @@ func appMetaClaimEstate() map[promql.Query]model.Vector {
 	info := slices.Clone(fx[promql.QPVCInfo])
 	fx[promql.QPVCInfo] = append(info, claimInfoRow("archive", "old", "pvc-old"))
 	fx[promql.QAppMetadata] = model.Vector{
-		appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice"),
+		appMetaRow("shop", "orders-0", "shop-orders", "team-a", "alice"),
 		appMetaRow("shop", "ghost", "ghost-app", "team-a", "ghost-user"),
 	}
 	return fx
@@ -74,12 +75,12 @@ func TestBuildStorage_AppMetadataReadsPodAndClaimNamespaces(t *testing.T) {
 	const cluster = "zone-a-prod-c1"
 	pod := g.NodesByID[cluster+"/uid-o0"]
 	require.NotNil(t, pod)
-	assert.Equal(t, "shop-v2", pod.Application())
+	assert.Equal(t, "shop-orders", pod.Application(), "the Application is the controller chain's, not the metric row's")
 	require.NotNil(t, pod.Owner())
 	assert.Equal(t, graph.Owner{Kind: "StatefulSet", Name: "orders"}, *pod.Owner())
 
 	assert.Equal(t, "team-a", g.NamespaceMetadata[graph.NamespaceRef{Cluster: cluster, Namespace: "shop"}].Owner)
-	assert.Equal(t, "alice", g.ApplicationMetadata[graph.ApplicationRef{Cluster: cluster, Namespace: "shop", Application: "shop-v2"}].DeployedBy)
+	assert.Equal(t, "alice", g.ApplicationMetadata[graph.ApplicationRef{Cluster: cluster, Namespace: "shop", Application: "shop-orders"}].DeployedBy)
 	assert.Equal(t, "ghost-user", g.ApplicationMetadata[graph.ApplicationRef{Cluster: cluster, Namespace: "shop", Application: "ghost-app"}].DeployedBy)
 	for _, n := range g.NodesByID {
 		assert.NotEqual(t, "ghost-app", n.Application())
@@ -95,7 +96,7 @@ func TestBuildStorage_AppMetadataReadsPodAndClaimNamespaces(t *testing.T) {
 		}
 	}
 	assert.Equal(t, "team-a", byID[cluster+"/namespace/shop"].NamespaceOwner)
-	assert.Equal(t, "alice", byID[cluster+"/namespace/shop/application/shop-v2"].DeployedBy)
+	assert.Equal(t, "alice", byID[cluster+"/namespace/shop/application/shop-orders"].DeployedBy)
 }
 
 func TestBuildStorage_AppMetadataNamespaceScopeChunks(t *testing.T) {
@@ -138,7 +139,10 @@ func TestBuildStorage_UnservedAppMetadataIssuesNoRead(t *testing.T) {
 	assert.Nil(t, g.ApplicationMetadata)
 }
 
-func TestBuildStorage_AppMetadataChunkErrorFailsClosed(t *testing.T) {
+// Spec: "Storage graph degrades instead of failing" — a chunk error discards
+// the application-metadata vector and the build carries on without group fields.
+func TestBuildStorage_AppMetadataChunkErrorDegrades(t *testing.T) {
+	buf := testlog.Capture(t)
 	src := defaultAppMetadata()
 	q := promqlfake.New(appMetaClaimEstate())
 	q.Fail = func(name, _ string) error {
@@ -149,14 +153,14 @@ func TestBuildStorage_AppMetadataChunkErrorFailsClosed(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	_, err := New(q, Options{AppMetadata: &src}, nil, nil).BuildStorage(
+	g, err := New(q, Options{AppMetadata: &src}, nil, nil).BuildStorage(
 		ctx, time.Minute, vlrEnd, vlrSel, appMetaClaimScope(t).Roots)
-	require.Error(t, err)
-	require.NoError(t, ctx.Err(), "the build returned on the chunk error instead of running into the deadline")
-	be, ok := errors.AsType[*Error](err)
-	require.True(t, ok)
-	assert.Equal(t, ReasonUpstream, be.Reason)
-	assert.Equal(t, string(promql.QAppMetadata), be.Query)
+	require.NoError(t, err)
+	assert.Nil(t, g.NamespaceMetadata)
+	assert.Nil(t, g.ApplicationMetadata)
+	assert.Equal(t, 1, strings.Count(buf.String(), "optional topology query failed; continuing with empty vector"))
+	assert.Contains(t, buf.String(), "query=app_metadata")
+	assert.NotContains(t, buf.String(), assert.AnError.Error(), "the Warn carries no error chain")
 }
 
 func appMetaScopeSample(cluster, ns string) *model.Sample {
