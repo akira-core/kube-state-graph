@@ -19,7 +19,7 @@ The query layer SHALL offer a range query to Go consumers. It returns a series o
 
 ### Requirement: Range queries accept only the node usage queries
 
-A range query SHALL be accepted only for the eight cAdvisor usage queries of the `node-pod-usage` capability, and SHALL name exactly one non-empty node. A range query for any other query, or with an empty node, SHALL fail before any upstream call.
+A range query SHALL be accepted only for the eight cAdvisor usage queries of the `node-pod-usage` capability, SHALL name exactly one non-empty node, and SHALL carry a lookback that is a whole number of seconds and at least one second. A range query for any other query, with an empty node, or with another lookback SHALL fail before any upstream call, so the lookback rendered upstream is never truncated.
 
 #### Scenario: Other query refused
 
@@ -29,6 +29,11 @@ A range query SHALL be accepted only for the eight cAdvisor usage queries of the
 #### Scenario: Empty node refused
 
 - **WHEN** a range query for a cAdvisor usage query names no node
+- **THEN** it fails without any upstream request
+
+#### Scenario: Fractional lookback refused
+
+- **WHEN** a range query for a cAdvisor usage query carries a lookback of 2 minutes and 500 ms
 - **THEN** it fails without any upstream request
 
 ### Requirement: Range query parameters are passed through

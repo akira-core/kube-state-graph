@@ -481,7 +481,8 @@ rather than a quiet fallback.
 
 `Router.QueryRange` is the routed range path (`/api/v1/query_range`). It accepts
 only the eight node usage queries; any other query, an empty node, a lookback
-under one second or an invalid range is refused before any upstream call. A
+that is not a whole number of seconds (at least 1s) or an invalid range is
+refused before any upstream call. A
 `promql.RangeQuery` carries the query, its lookback (`Window`), the label keys,
 the `Selector` (whose `az` picks the backends), the node and a
 `promql.Range{Start, End, Step}`, all passed through unchanged. Backend

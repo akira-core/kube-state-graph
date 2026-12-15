@@ -52,19 +52,35 @@ func AlignRange(start, end time.Time, step time.Duration) (time.Time, time.Time)
 }
 
 // floorToGrid floors t to a multiple of grid from the Unix epoch, also for a
-// pre-epoch instant (floor, not truncation toward zero).
+// pre-epoch instant (floor, not truncation toward zero). A whole-second grid
+// is floored in Unix seconds, which hold every instant; UnixNano would wrap
+// outside the years 1678 to 2262. The result carries no monotonic reading.
 func floorToGrid(t time.Time, grid time.Duration) time.Time {
+	if grid%time.Second == 0 {
+		g := int64(grid / time.Second)
+		secs := t.Unix() // floors: Nanosecond() is never negative
+		rem := secs % g
+		if rem < 0 {
+			rem += g
+		}
+		return time.Unix(secs-rem, 0).In(t.Location())
+	}
 	rem := t.UnixNano() % int64(grid)
 	if rem < 0 {
 		rem += int64(grid)
 	}
-	return t.Add(-time.Duration(rem))
+	return t.Round(0).Add(-time.Duration(rem))
 }
 
 // RangeQuerier is the OPTIONAL capability a client offers to issue a range
-// query. *Client and the per-store guard implement it. It is a separate
-// interface rather than a widening of Querier, so every existing mock and
-// embedder implementation keeps compiling and keeps serving instant queries.
+// query. *Client implements it. The per-store guard does not: the router sends
+// a range leg to the guard's unexported range path, which needs the client the
+// guard wraps to be a RangeQuerier, so a ClientFactory must return a client
+// with range support (not a Guard of one) for range queries to work.
+//
+// It is a separate interface rather than a widening of Querier, so every
+// existing mock and embedder implementation keeps compiling and keeps serving
+// instant queries.
 type RangeQuerier interface {
 	QueryRange(ctx context.Context, name, query string, r Range) (model.Matrix, error)
 }
@@ -77,7 +93,8 @@ var (
 type RangeQuery struct {
 	// Query is one of the eight node-usage queries (IsNodeUsageQuery).
 	Query Query
-	// Window is the rollup lookback each point is evaluated over; at least 1 s.
+	// Window is the rollup lookback each point is evaluated over: a whole number
+	// of seconds, at least 1 s.
 	Window time.Duration
 	// LabelKeys names the az / env labels; the zero value means the defaults.
 	LabelKeys LabelKeys
@@ -106,8 +123,8 @@ func (r *Router) QueryRange(ctx context.Context, req RangeQuery) (model.Matrix, 
 	if req.Node == "" {
 		return nil, fmt.Errorf("prom range query %s: node is required", name)
 	}
-	if req.Window < time.Second {
-		return nil, fmt.Errorf("prom range query %s: window %s is below 1s", name, req.Window)
+	if req.Window < time.Second || req.Window%time.Second != 0 {
+		return nil, fmt.Errorf("prom range query %s: window %s must be a whole number of seconds, at least 1s", name, req.Window)
 	}
 	if err := req.Range.validate(); err != nil {
 		return nil, fmt.Errorf("prom range query %s: %w", name, err)
@@ -248,10 +265,8 @@ func withoutMetricName(m model.Metric) model.Metric {
 // samePoints reports whether two streams carry identical float and histogram
 // points. NaN equals NaN here, so a store's NaN never reads as a disagreement.
 func samePoints(a, b *model.SampleStream) bool {
-	if len(a.Histograms) != len(b.Histograms) {
-		return false
-	}
-	return slices.EqualFunc(a.Values, b.Values, func(x, y model.SamplePair) bool { return x.Equal(&y) })
+	return slices.EqualFunc(a.Values, b.Values, func(x, y model.SamplePair) bool { return x.Equal(&y) }) &&
+		slices.EqualFunc(a.Histograms, b.Histograms, func(x, y model.SampleHistogramPair) bool { return x.Equal(&y) })
 }
 
 // withoutNilStreams returns m unchanged when it holds no nil stream, and

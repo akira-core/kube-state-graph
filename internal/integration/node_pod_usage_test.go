@@ -218,6 +218,34 @@ func (s *nodePodUsageSuite) TestStopAndRestart() {
 	s.Positive(overlap, "VictoriaMetrics overlaps the two incarnations within one lookback")
 }
 
+// A pod whose last samples, 30 s apart, fall 1 minute before start is still
+// discovered with its UIDs and host-network flag, and its rate has a point at
+// start: the default 2 m lookback reaches back over both samples.
+func (s *nodePodUsageSuite) TestPodThatLeftJustBeforeStart() {
+	from, last := usageStart.Add(-10*time.Minute), usageStart.Add(-time.Minute)
+	var b strings.Builder
+	node := `node="worker-c"`
+	gauge(&b, "kube_pod_info", node+`,namespace="ns",pod="leaver",uid="u-l",host_network="false"`, 1, from, last)
+	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="leaver",container="app",id="/l/app"`, 0.5, 0, from, last)
+	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="leaver",container="",id="/l",interface="eth0"`, 100, 0, from, last)
+	s.ingest(&b,
+		`last_over_time(kube_pod_info{node="worker-c",pod="leaver"}[1h])`,
+		`last_over_time(container_network_receive_bytes_total{node="worker-c",pod="leaver"}[1h])`,
+	)
+
+	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-c"))
+	s.Require().NoError(err)
+	s.Require().Len(got.Pods, 1)
+	p := got.Pods[0]
+	s.Equal("leaver", p.Pod)
+	s.Equal([]string{"u-l"}, p.UIDs)
+	s.False(p.HostNetwork)
+	s.Require().NotEmpty(p.NetworkReceiveBytesPerSecond, "the network series reaches start")
+	s.Equal(usageStart, p.NetworkReceiveBytesPerSecond[0].At)
+	approxAll(s, p.NetworkReceiveBytesPerSecond, 100, "leaver receive")
+	approxAll(s, p.CPUCores, 0.5, "leaver cpu")
+}
+
 func (s *nodePodUsageSuite) TestUnobservedNode() {
 	_, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-nowhere"))
 	s.Require().ErrorIs(err, build.ErrNodeNotObserved)

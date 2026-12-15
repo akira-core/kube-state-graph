@@ -3,6 +3,7 @@ package promql
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -17,22 +18,28 @@ import (
 // fakeRangeBackend answers range queries with a fixed matrix (or error) and
 // records what it was asked. Instant is answered empty so it satisfies Querier.
 type fakeRangeBackend struct {
-	mu      sync.Mutex
-	mat     model.Matrix
-	err     error
-	block   chan struct{} // when set, each call waits for it or ctx
-	calls   int
-	queries []string
-	ranges  []Range
+	mu       sync.Mutex
+	mat      model.Matrix
+	err      error
+	block    chan struct{} // when set, each call waits for it or ctx
+	calls    int
+	instants int
+	names    []string
+	queries  []string
+	ranges   []Range
 }
 
 func (f *fakeRangeBackend) Instant(context.Context, string, string, time.Time) (model.Vector, error) {
+	f.mu.Lock()
+	f.instants++
+	f.mu.Unlock()
 	return model.Vector{}, nil
 }
 
-func (f *fakeRangeBackend) QueryRange(ctx context.Context, _, query string, r Range) (model.Matrix, error) {
+func (f *fakeRangeBackend) QueryRange(ctx context.Context, name, query string, r Range) (model.Matrix, error) {
 	f.mu.Lock()
 	f.calls++
+	f.names = append(f.names, name)
 	f.queries = append(f.queries, query)
 	f.ranges = append(f.ranges, r)
 	block := f.block
@@ -113,6 +120,18 @@ func TestAlignRange(t *testing.T) {
 
 	s, _ = AlignRange(time.Unix(100, 0), time.Unix(200, 0), 7*time.Second)
 	assert.Equal(t, time.Unix(98, 0), s, "the grid is anchored at the Unix epoch")
+
+	s, _ = AlignRange(time.Unix(-50, 0), time.Unix(0, 0), time.Minute)
+	assert.Equal(t, time.Unix(-60, 0), s, "a pre-epoch instant is floored, not truncated toward zero")
+
+	// Outside 1678..2262 UnixNano wraps; the whole-second grid must not.
+	early := time.Date(1600, 1, 1, 0, 0, 10, 0, time.UTC)
+	s, e = AlignRange(early, early.Add(time.Hour), time.Minute)
+	assert.Equal(t, time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC), s)
+	assert.Equal(t, time.Date(1600, 1, 1, 1, 0, 0, 0, time.UTC), e)
+
+	s, _ = AlignRange(time.Now(), time.Now(), time.Minute)
+	assert.NotContains(t, s.String(), "m=", "the floored instant carries no monotonic reading")
 }
 
 // --- mergeMatrices ---------------------------------------------------------
@@ -145,6 +164,19 @@ func TestMergeMatrices_IgnoresMetricName(t *testing.T) {
 	assert.Same(t, a[0], got[0])
 	assert.Zero(t, conflicts, "identical points are not a disagreement")
 	assert.Contains(t, b[0].Metric, model.LabelName("__name__"), "the input metric is not written to")
+}
+
+func TestMergeMatrices_HistogramDisagreementCounts(t *testing.T) {
+	hist := func(count float64) *model.SampleStream {
+		return &model.SampleStream{
+			Metric:     model.Metric{"pod": "p"},
+			Histograms: []model.SampleHistogramPair{{Timestamp: 0, Histogram: &model.SampleHistogram{Count: model.FloatString(count)}}},
+		}
+	}
+	_, conflicts := mergeMatrices([]model.Matrix{{hist(1)}, {hist(2)}})
+	assert.Equal(t, 1, conflicts, "histogram points are compared, not only counted")
+	_, conflicts = mergeMatrices([]model.Matrix{{hist(1)}, {hist(1)}})
+	assert.Zero(t, conflicts)
 }
 
 func TestMergeMatrices_SinglePartAsIs(t *testing.T) {
@@ -229,6 +261,7 @@ func TestQueryRange_RefusesBeforeAnyUpstreamCall(t *testing.T) {
 		"zero end":      func(q *RangeQuery) { q.Range.End = time.Time{} },
 		"end not after": func(q *RangeQuery) { q.Range.End = q.Range.Start },
 		"sub-second":    func(q *RangeQuery) { q.Range.Step = 500 * time.Millisecond },
+		"frac window":   func(q *RangeQuery) { q.Window = 2*time.Minute + 500*time.Millisecond },
 	} {
 		t.Run(name, func(t *testing.T) {
 			q := cpuRangeQuery()
@@ -239,6 +272,47 @@ func TestQueryRange_RefusesBeforeAnyUpstreamCall(t *testing.T) {
 	}
 	calls, _, _ := fa.seen()
 	assert.Zero(t, calls)
+}
+
+// The routed merge: one label set from two backends keeps the
+// lexically-smallest backend's stream, distinct streams follow backend order,
+// and a duplicate whose points differ is counted in one Debug line.
+func TestQueryRange_MergeAcrossBackends(t *testing.T) {
+	buf := testlog.CaptureLevel(t, slog.LevelDebug)
+	kept := stream(map[string]string{"namespace": "ns", "pod": "p"}, 1, 2)
+	fa := &fakeRangeBackend{mat: model.Matrix{kept, stream(map[string]string{"namespace": "ns", "pod": "a"}, 1)}}
+	fb := &fakeRangeBackend{mat: model.Matrix{
+		stream(map[string]string{"namespace": "ns", "pod": "p", "__name__": "container_cpu_usage_seconds_total"}, 1, 3),
+		stream(map[string]string{"namespace": "ns", "pod": "b"}, 1),
+	}}
+	r := routerWithQueriers(t, twoZoneTable(t), map[string]Querier{"zone-a": fa, "zone-b": fb}, nil)
+
+	got, err := r.QueryRange(t.Context(), cpuRangeQuery())
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	assert.Same(t, kept, got[0], "zone-a's copy wins whole")
+	assert.Equal(t, model.LabelValue("a"), got[1].Metric["pod"])
+	assert.Equal(t, model.LabelValue("b"), got[2].Metric["pod"], "distinct streams follow backend order")
+	out := buf.String()
+	assert.Contains(t, out, "level=DEBUG")
+	assert.Contains(t, out, "disagreed about a series' points")
+	assert.Contains(t, out, "conflicts=1")
+}
+
+// Every leg reaches its client under the query's fixed name, never the
+// rendered statement (which carries the node and cluster).
+func TestQueryRange_ClientSeesTheFixedName(t *testing.T) {
+	fa := &fakeRangeBackend{}
+	r := routerWithQueriers(t, singleTable(t, "a", "http://vm-a:8428"), map[string]Querier{"a": fa}, nil)
+	for _, q := range []Query{QContainerCPUUsage, QNodeRootCPUUsage, QNodeRootNetworkTransmit} {
+		req := cpuRangeQuery()
+		req.Query = q
+		_, err := r.QueryRange(t.Context(), req)
+		require.NoError(t, err)
+	}
+	fa.mu.Lock()
+	defer fa.mu.Unlock()
+	assert.Equal(t, []string{"container_cpu_usage_seconds_total", "node_root_cpu_usage", "node_root_network_transmit"}, fa.names)
 }
 
 func TestQueryRange_ClientWithoutRangeSupport(t *testing.T) {
@@ -305,6 +379,29 @@ func TestGuard_RangeQueryTakesSlotAndBypassesCache(t *testing.T) {
 	assert.Zero(t, m.series)
 	assert.Equal(t, 2, m.waits[""])
 	assert.Equal(t, 1, m.maxInflight[""])
+}
+
+// A range query leaves the instant cache as if it never ran: the next instant
+// query of the same statement misses, and the one after hits.
+func TestGuard_InstantCacheUnaffectedByRange(t *testing.T) {
+	inner := &fakeRangeBackend{mat: model.Matrix{stream(map[string]string{"pod": "p"}, 1)}}
+	m := newRecordingMetrics()
+	g := Guard(inner, WithGuardMetrics(m)).(*guard)
+
+	_, err := g.queryRange(t.Context(), "", string(QContainerCPUUsage), "q", testRange)
+	require.NoError(t, err)
+	for range 2 {
+		_, err = g.Instant(t.Context(), string(QContainerCPUUsage), "q", testRange.End)
+		require.NoError(t, err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	assert.Equal(t, 1, m.misses)
+	assert.Equal(t, 1, m.hits)
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	assert.Equal(t, 1, inner.instants, "only the first instant query reached upstream")
+	assert.Equal(t, 1, inner.calls)
 }
 
 func TestGuard_RangeSlotWaitEndsWithContext(t *testing.T) {

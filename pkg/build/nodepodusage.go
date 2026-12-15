@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -193,6 +194,9 @@ type nodeUsageReads struct {
 // query); a query failure or an exceeded series bound; ErrNodeNotObserved;
 // ErrNoUsageSeries; success.
 func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequest) (NodePodUsage, error) {
+	// Wall clock only: a monotonic reading would make the validated length and
+	// the discovery window disagree with the range actually queried.
+	req.Start, req.End = req.Start.Round(0), req.End.Round(0)
 	p, err := req.validate()
 	if err != nil {
 		return NodePodUsage{}, err
@@ -310,6 +314,9 @@ type nodeUsageParams struct {
 
 // validate checks the whole request before any query, so a bad value can
 // never reach one leg after another leg has already been sent.
+//
+// The order is the design's: identity, label keys, range and step, minimum
+// lookback, series bound, then the point count and the span.
 func (r NodePodUsageRequest) validate() (nodeUsageParams, error) {
 	checks := []func() error{r.validateIdentity, r.validateLabelKeys, r.validateRange}
 	for _, check := range checks {
@@ -318,6 +325,9 @@ func (r NodePodUsageRequest) validate() (nodeUsageParams, error) {
 		}
 	}
 	p, err := r.params()
+	if err == nil {
+		err = r.validateSpan(p.lookback)
+	}
 	if err != nil {
 		return nodeUsageParams{}, fmt.Errorf("%w: %w", ErrInvalidNodePodUsageRequest, err)
 	}
@@ -367,13 +377,35 @@ func (r NodePodUsageRequest) validateRange() error {
 		return errors.New("end must be after start")
 	case r.Step < time.Second || r.Step%time.Second != 0:
 		return fmt.Errorf("step %s must be a whole number of seconds, at least 1s", r.Step)
-	case r.Start.UnixNano()%int64(r.Step) != 0:
+	case !onGrid(r.Start, r.Step):
 		return fmt.Errorf("start %s is not aligned to the %s step; see promql.AlignRange", r.Start.UTC().Format(time.RFC3339Nano), r.Step)
-	case r.End.UnixNano()%int64(r.Step) != 0:
+	case !onGrid(r.End, r.Step):
 		return fmt.Errorf("end %s is not aligned to the %s step; see promql.AlignRange", r.End.UTC().Format(time.RFC3339Nano), r.Step)
 	}
-	if points := int64(r.End.Sub(r.Start)/r.Step) + 1; points > MaxNodeUsagePoints {
+	return nil
+}
+
+// onGrid reports whether t is a whole multiple of the whole-second step from
+// the Unix epoch. It works in Unix seconds, which hold every instant, where
+// UnixNano would wrap outside the years 1678 to 2262.
+func onGrid(t time.Time, step time.Duration) bool {
+	return t.Nanosecond() == 0 && t.Unix()%int64(step/time.Second) == 0
+}
+
+// maxSpanSeconds is the longest span, in seconds, a time.Duration holds.
+const maxSpanSeconds = math.MaxInt64 / int64(time.Second)
+
+// validateSpan bounds the points per series and keeps the range plus the
+// lookback (the discovery window) inside a time.Duration. It counts in Unix
+// seconds, so a span past the ~292 years a Duration holds cannot saturate
+// into a smaller count.
+func (r NodePodUsageRequest) validateSpan(lookback time.Duration) error {
+	span := r.End.Unix() - r.Start.Unix()
+	if points := span/int64(r.Step/time.Second) + 1; points > MaxNodeUsagePoints {
 		return fmt.Errorf("range spans %d points per series, above the %d bound", points, MaxNodeUsagePoints)
+	}
+	if span > maxSpanSeconds-int64(lookback/time.Second) {
+		return fmt.Errorf("range of %d s plus the %s lookback exceeds the %d s a time.Duration holds", span, lookback, maxSpanSeconds)
 	}
 	return nil
 }

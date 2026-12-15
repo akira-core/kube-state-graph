@@ -257,9 +257,9 @@ Validation runs before any query, in this order:
 3. The range: start and end non-zero, end after start, step a whole number of seconds and at least 1 s, and start and end each a multiple of the step from the epoch.
 4. `MinLookback`: zero means the default; otherwise a whole number of seconds from 1 s to `MaxNodeUsageMinLookback` (1 h). Negative values fail.
 5. `MaxSeries`: zero means the default; otherwise from 1 to `promql.DefaultLabelQueryLimit` (10000). Negative values fail. The ceiling keeps the usage bound no larger than discovery's own.
-6. The point count, at most `MaxNodeUsagePoints = 11000`. That value is Prometheus' per-series limit, below VictoriaMetrics' default of 30 000, so the request is portable across both.
+6. The point count, at most `MaxNodeUsagePoints = 11000`. That value is Prometheus' per-series limit, below VictoriaMetrics' default of 30 000, so the request is portable across both. The count, and a check that the range plus the lookback fits a `time.Duration`, are computed in Unix seconds, so a span past ~292 years cannot saturate `Time.Sub` into a smaller count or a negative discovery window. Alignment (step 3) is likewise judged in Unix seconds, valid outside the years 1678–2262 where `UnixNano` wraps, and `ResolveNodePodUsage` strips monotonic readings first so every comparison is on the wall clock.
 
-`promql.AlignRange(start, end, step)` floors both instants for callers. For a step below 1 s it returns its inputs unchanged. It never rejects: a pair that flooring makes equal is returned as-is, and the resolver then rejects it as "end not after start".
+`promql.AlignRange(start, end, step)` floors both instants for callers, in Unix seconds for a whole-second step. For a step below 1 s it returns its inputs unchanged. It never rejects: a pair that flooring makes equal is returned as-is, and the resolver then rejects it as "end not after start".
 
 The number of series is bounded after each leg returns:
 

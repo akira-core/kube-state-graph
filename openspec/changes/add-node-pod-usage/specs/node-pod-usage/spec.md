@@ -92,12 +92,17 @@ A request SHALL carry a non-zero start, a non-zero end and a step that is a whol
 
 ### Requirement: Range must be aligned to the step
 
-Start and end SHALL each be an exact multiple of the step, counted from the Unix epoch; an unaligned instant SHALL fail the request before any upstream query is issued and SHALL NOT be silently moved. The engine SHALL export a helper that floors a start and an end to a step's grid. The helper SHALL return its inputs unchanged for a step below one second, and SHALL NOT itself reject a pair that flooring makes equal.
+Start and end SHALL each be an exact multiple of the step, counted in whole seconds from the Unix epoch for any representable instant; an unaligned instant SHALL fail the request before any upstream query is issued and SHALL NOT be silently moved. The engine SHALL export a helper that floors a start and an end to a step's grid. The helper SHALL return its inputs unchanged for a step below one second, and SHALL NOT itself reject a pair that flooring makes equal.
 
 #### Scenario: Unaligned end is rejected
 
 - **WHEN** a request's step is 60 s and its end is 12:00:30
 - **THEN** the request fails and no upstream query is issued
+
+#### Scenario: Monotonic readings are ignored
+
+- **WHEN** a request's start and end come from `time.Now` and the wall clock stepped between the two readings
+- **THEN** alignment, the point count and the discovery window are all judged on the wall-clock instants that are sent upstream
 
 #### Scenario: Helper floors both instants
 
@@ -124,6 +129,11 @@ The number of points per series, `(end - start) / step + 1`, SHALL NOT exceed 11
 
 - **WHEN** a request spans exactly 10999 steps
 - **THEN** the request is accepted
+
+#### Scenario: Range longer than a duration holds
+
+- **WHEN** a request at a 240-hour step spans 10675 steps, about 292 years, so that the range plus the lookback exceeds what a Go `time.Duration` holds
+- **THEN** the request fails before any upstream query is issued, rather than computing a shorter range
 
 ### Requirement: Usage lookback window
 
@@ -202,10 +212,10 @@ A discovery row with an empty `uid`, `namespace` or `pod` SHALL be ignored. A po
 - **WHEN** discovery returns only rows with an empty `uid` and every usage query returns no series
 - **THEN** discovery lists no pod and the request fails with the unobserved-node error
 
-#### Scenario: End close to now on VictoriaMetrics
+#### Scenario: Discovery misses a pod that usage names
 
-- **WHEN** the range's end is within `-search.latencyOffset` of now and a pod first appeared inside that offset
-- **THEN** VictoriaMetrics moves the discovery instant back by up to that offset, discovery misses the pod, and the pod is listed only through its usage series
+- **WHEN** discovery misses a pod that a usage series names, for example because VictoriaMetrics moved an end within `-search.latencyOffset` of now back by up to that offset and the pod first appeared inside it
+- **THEN** the pod is listed only through its usage series, with no UIDs and empty network series
 
 ### Requirement: CPU usage is attributed per pod
 

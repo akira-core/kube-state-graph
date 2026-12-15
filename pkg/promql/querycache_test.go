@@ -40,21 +40,34 @@ type recordingMetrics struct {
 	maxInflight                             map[string]int
 	waits                                   map[string]int
 	durations, failures, seriesObservations int
+	// By query name: which names reached the client, and each series count.
+	durationNames, failureNames map[string]int
+	seriesByName                map[string][]int
 }
 
 func newRecordingMetrics() *recordingMetrics {
-	return &recordingMetrics{inflight: map[string]int{}, maxInflight: map[string]int{}, waits: map[string]int{}}
+	return &recordingMetrics{
+		inflight: map[string]int{}, maxInflight: map[string]int{}, waits: map[string]int{},
+		durationNames: map[string]int{}, failureNames: map[string]int{}, seriesByName: map[string][]int{},
+	}
 }
 
-func (m *recordingMetrics) ObserveQueryDuration(string, float64) {
+func (m *recordingMetrics) ObserveQueryDuration(name string, _ float64) {
 	m.mu.Lock()
 	m.durations++
+	m.durationNames[name]++
 	m.mu.Unlock()
 }
-func (m *recordingMetrics) IncQueryFailure(string) { m.mu.Lock(); m.failures++; m.mu.Unlock() }
-func (m *recordingMetrics) ObserveQuerySeries(string, int) {
+func (m *recordingMetrics) IncQueryFailure(name string) {
+	m.mu.Lock()
+	m.failures++
+	m.failureNames[name]++
+	m.mu.Unlock()
+}
+func (m *recordingMetrics) ObserveQuerySeries(name string, n int) {
 	m.mu.Lock()
 	m.seriesObservations++
+	m.seriesByName[name] = append(m.seriesByName[name], n)
 	m.mu.Unlock()
 }
 func (m *recordingMetrics) IncCacheHit()       { m.mu.Lock(); m.hits++; m.mu.Unlock() }

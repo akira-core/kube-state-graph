@@ -264,6 +264,56 @@ func TestResolveNodePodUsage_ValidationIssuesNoQuery(t *testing.T) {
 	}
 }
 
+// Validation works in Unix seconds: a span past what a time.Duration holds
+// cannot saturate into a small point count or a negative discovery window,
+// and alignment holds outside the years UnixNano covers.
+func TestResolveNodePodUsage_ValidationOutsideDurationRange(t *testing.T) {
+	step := 240 * time.Hour
+	start, _ := promql.AlignRange(time.Date(1700, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{}, step)
+
+	req := usageRequest()
+	req.Start, req.End, req.Step = start, start.Add(10000*step).Add(10000*step), step
+	_, err := build.ResolveNodePodUsage(t.Context(), mocks.NewMockNodeUsageQuerier(t), req)
+	require.ErrorIs(t, err, build.ErrInvalidNodePodUsageRequest)
+	assert.Contains(t, err.Error(), "20001 points per series")
+
+	req.End = start.Add(5000 * step).Add(5675 * step) // 10676 points, but ~292 years
+	_, err = build.ResolveNodePodUsage(t.Context(), mocks.NewMockNodeUsageQuerier(t), req)
+	require.ErrorIs(t, err, build.ErrInvalidNodePodUsageRequest)
+	assert.Contains(t, err.Error(), "exceeds")
+
+	u := fullUpstream()
+	early := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)
+	req = usageRequest()
+	req.Start, req.End = early, early.Add(time.Hour)
+	_, err = build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
+	require.NoError(t, err, "1600-01-01T00:00Z is on the minute grid")
+}
+
+// The point count is checked after the optional knobs, as the design orders.
+func TestResolveNodePodUsage_ValidationOrder(t *testing.T) {
+	req := usageRequest()
+	req.Step = 30 * time.Second
+	req.End = req.Start.Add(7 * 24 * time.Hour)
+	req.MinLookback = -time.Minute
+	_, err := build.ResolveNodePodUsage(t.Context(), mocks.NewMockNodeUsageQuerier(t), req)
+	require.ErrorIs(t, err, build.ErrInvalidNodePodUsageRequest)
+	assert.Contains(t, err.Error(), "minimum lookback")
+}
+
+// Instants with a monotonic reading are compared on the wall clock.
+func TestResolveNodePodUsage_MonotonicReadingIsDropped(t *testing.T) {
+	u := fullUpstream()
+	now := time.Now()
+	start, end := promql.AlignRange(now.Add(-time.Hour), now, time.Minute)
+	req := usageRequest()
+	req.Start, req.End = start.Add(0), end.Add(0)
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
+	require.NoError(t, err)
+	assert.NotContains(t, got.Start.String(), "m=")
+	assert.True(t, got.End.Equal(end))
+}
+
 func TestResolveNodePodUsage_PointBoundIsInclusive(t *testing.T) {
 	u := fullUpstream()
 	req := usageRequest()
@@ -440,9 +490,22 @@ func TestResolveNodePodUsage_SeriesBound(t *testing.T) {
 		}
 		return m
 	}
+	// Pod churn: each stream has a single point at its own step, so no step
+	// has more than about 17 streams alive; every distinct stream still counts.
+	churn := func(n int) model.Matrix {
+		m := make(model.Matrix, n)
+		for i := range m {
+			at := usageStart.Add(time.Duration(i%61) * time.Minute)
+			m[i] = &model.SampleStream{
+				Metric: model.Metric{"namespace": "ns", "pod": model.LabelValue("job-" + strconv.Itoa(i))},
+				Values: []model.SamplePair{{Timestamp: model.TimeFromUnixNano(at.UnixNano()), Value: 1}},
+			}
+		}
+		return m
+	}
 	u := &usageUpstream{
 		rows: []map[string]string{podRow("ns", "p", "u1", false)},
-		mats: map[promql.Query]model.Matrix{promql.QContainerCPUUsage: many(1001)},
+		mats: map[promql.Query]model.Matrix{promql.QContainerCPUUsage: churn(1001)},
 	}
 	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
 	require.Error(t, err)
@@ -554,4 +617,54 @@ func TestResolveNodePodUsage_UsageOnlyPodObservesTheNode(t *testing.T) {
 	require.Len(t, got.Pods, 1)
 	assert.Equal(t, "seen-only", got.Pods[0].Pod)
 	assert.Empty(t, got.NodeUsage.CPUCores)
+}
+
+// namingClient is an upstream client that records the query name each call
+// carries: the name is the self-metric label, so it must be a fixed name.
+type namingClient struct {
+	mu    sync.Mutex
+	names map[string]int
+}
+
+func (c *namingClient) record(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.names[name]++
+}
+
+func (c *namingClient) Instant(_ context.Context, name, _ string, _ time.Time) (model.Vector, error) {
+	c.record(name)
+	return model.Vector{}, nil
+}
+
+func (c *namingClient) QueryRange(_ context.Context, name, _ string, _ promql.Range) (model.Matrix, error) {
+	c.record(name)
+	return model.Matrix{nodeSeries(1)}, nil
+}
+
+// Through a real Router, a request reaches the upstream under the eight
+// fixed usage names and the label query's name only: never a rendered
+// statement, so no node or cluster value becomes a metric label.
+func TestResolveNodePodUsage_SelfMetricNamesAreFixed(t *testing.T) {
+	tbl, err := promql.SingleBackendTable("http://vm:8428", "", "")
+	require.NoError(t, err)
+	c := &namingClient{names: map[string]int{}}
+	router, err := promql.NewRouter(tbl, nil, func(promql.Backend) (promql.Querier, error) { return c, nil })
+	require.NoError(t, err)
+
+	_, err = build.ResolveNodePodUsage(t.Context(), router, usageRequest())
+	require.NoError(t, err)
+
+	want := map[string]int{promql.QueryNameLabelQuery: 1}
+	for _, q := range []promql.Query{
+		promql.QContainerCPUUsage, promql.QContainerMemoryWorkingSet,
+		promql.QContainerNetworkReceive, promql.QContainerNetworkTransmit,
+		promql.QNodeRootCPUUsage, promql.QNodeRootMemoryWorkingSet,
+		promql.QNodeRootNetworkReceive, promql.QNodeRootNetworkTransmit,
+	} {
+		want[string(q)] = 1
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	assert.Equal(t, want, c.names)
 }

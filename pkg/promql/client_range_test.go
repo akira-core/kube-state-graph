@@ -24,10 +24,12 @@ func (f fakeAPI) QueryRange(_ context.Context, _ string, _ v1.Range, _ ...v1.Opt
 
 func TestClientQueryRange_ReturnsMatrixAndObservesSeries(t *testing.T) {
 	m := newRecordingMetrics()
+	// Several points per stream, so a point count (12) cannot pass for the
+	// series count (3).
 	mat := model.Matrix{
-		stream(map[string]string{"pod": "a"}, 1),
-		stream(map[string]string{"pod": "b"}, 1),
-		stream(map[string]string{"pod": "c"}, 1),
+		stream(map[string]string{"pod": "a"}, 1, 2, 3, 4),
+		stream(map[string]string{"pod": "b"}, 1, 2, 3, 4),
+		stream(map[string]string{"pod": "c"}, 1, 2, 3, 4),
 	}
 	c := &Client{api: fakeAPI{val: mat}, metrics: m}
 
@@ -36,8 +38,8 @@ func TestClientQueryRange_ReturnsMatrixAndObservesSeries(t *testing.T) {
 	assert.Equal(t, mat, got)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	assert.Equal(t, 1, m.durations)
-	assert.Equal(t, 1, m.seriesObservations)
+	assert.Equal(t, map[string]int{string(QContainerCPUUsage): 1}, m.durationNames, "recorded under the fixed query name, never the statement")
+	assert.Equal(t, map[string][]int{string(QContainerCPUUsage): {3}}, m.seriesByName, "the series count, not the point count")
 	assert.Zero(t, m.failures)
 }
 
@@ -63,7 +65,8 @@ func TestClientQueryRange_UpstreamErrorCounted(t *testing.T) {
 	assert.Contains(t, err.Error(), "prom range query "+string(QContainerCPUUsage))
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	assert.Equal(t, 1, m.failures)
+	assert.Equal(t, map[string]int{string(QContainerCPUUsage): 1}, m.failureNames)
+	assert.Empty(t, m.seriesByName, "a failed query observes no series count")
 }
 
 func TestClientQueryRange_WarningsLogged(t *testing.T) {

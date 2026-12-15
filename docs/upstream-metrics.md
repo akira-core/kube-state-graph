@@ -794,8 +794,10 @@ a missed scrape: scrape every 30 s or less, or raise the minimum lookback.
   VictoriaMetrics a step whose lookback spans the recreation can read up to the
   sum of both incarnations' rates, for at most one lookback.
 
-**Labelling prerequisites.** Every cAdvisor series must carry `cluster`, the
-configured `az` / `env` labels, `node`, `namespace` and `pod`. The kubelet's
+**Labelling prerequisites.** The per-pod series (CPU, memory, network) must
+carry `cluster`, the configured `az` / `env` labels, `node`, `namespace` and
+`pod`. The root-cgroup series (`id="/"`) carry no `namespace` or `pod` and need
+`cluster`, `az` / `env` and `node` only. The kubelet's
 `/metrics/cadvisor` endpoint emits `namespace`, `pod`, `container`, `id` and
 `interface` itself; `node` comes from the scrape job's relabelling (for
 example `__meta_kubernetes_node_name` to `node`), and `cluster` / `az` / `env`
