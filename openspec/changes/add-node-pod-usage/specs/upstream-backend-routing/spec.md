@@ -118,7 +118,7 @@ A range query's upstream duration and failure observations SHALL be recorded on 
 
 ### Requirement: Range queries record series counts and backend failures
 
-A successful range query SHALL observe the number of series in each backend's matrix on `kube_state_graph_upstream_query_result_series` under its fixed query name, once per backend, and a failed one SHALL observe nothing. A range leg's backend error, other than a cancellation caused by a sibling leg's failure, SHALL increment `kube_state_graph_backend_query_failures_total` for that backend.
+Each backend request of a range query that succeeds SHALL observe the number of series in that backend's matrix on `kube_state_graph_upstream_query_result_series` under the query's fixed name, and a backend request that fails SHALL observe nothing, whatever the other backends of the fan-out returned. A range leg's backend error, other than a cancellation caused by a sibling leg's failure, SHALL increment `kube_state_graph_backend_query_failures_total` for that backend.
 
 #### Scenario: Series count observed per backend
 

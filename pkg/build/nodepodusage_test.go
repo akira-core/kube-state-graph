@@ -448,6 +448,29 @@ func TestResolveNodePodUsage_SeriesBound(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "1001 series, above the 1000 bound")
 
+	// Calico: the node network legs count one cali* interface per pod plus
+	// the host's own. The pod CPU leg is checked first whichever leg returned
+	// first, so the error is the same every time.
+	ifaces := make(model.Matrix, 0, 1002)
+	for i := range 999 {
+		ifaces = append(ifaces, ifaceSeries("cali"+strconv.Itoa(i), 1))
+	}
+	ifaces = append(ifaces, ifaceSeries("eth0", 1), ifaceSeries("tunl0", 1), ifaceSeries("vxlan.calico", 1))
+	u.mats[promql.QNodeRootNetworkReceive] = ifaces
+	u.mats[promql.QNodeRootNetworkTransmit] = ifaces
+	for range 20 {
+		_, err = build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), string(promql.QContainerCPUUsage)+" returned 1001 series, above the 1000 bound")
+	}
+
+	u.mats[promql.QContainerCPUUsage] = many(999)
+	_, err = build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), string(promql.QNodeRootNetworkReceive)+" returned 1002 series", "interfaces count toward the bound")
+
+	delete(u.mats, promql.QNodeRootNetworkReceive)
+	delete(u.mats, promql.QNodeRootNetworkTransmit)
 	u.mats[promql.QContainerCPUUsage] = many(1500)
 	req := usageRequest()
 	req.MaxSeries = 2000
@@ -507,4 +530,28 @@ func TestResolveNodePodUsage_CallerCancels(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("request did not return after cancellation")
 	}
+}
+
+// Rows that lose their uid, namespace or pod list no pod, so an otherwise
+// silent node is unobserved rather than missing usage.
+func TestResolveNodePodUsage_IncompleteRowsListNoPod(t *testing.T) {
+	u := &usageUpstream{rows: []map[string]string{
+		podRow("ns", "p", "", false),
+		podRow("", "q", "u1", false),
+	}}
+	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.ErrorIs(t, err, build.ErrNodeNotObserved)
+}
+
+// A node with no discovered pod and no root-cgroup series is still observed
+// when a pod usage series names it.
+func TestResolveNodePodUsage_UsageOnlyPodObservesTheNode(t *testing.T) {
+	u := &usageUpstream{mats: map[promql.Query]model.Matrix{
+		promql.QContainerCPUUsage: {podSeries("ns", "seen-only", 1)},
+	}}
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	require.Len(t, got.Pods, 1)
+	assert.Equal(t, "seen-only", got.Pods[0].Pod)
+	assert.Empty(t, got.NodeUsage.CPUCores)
 }

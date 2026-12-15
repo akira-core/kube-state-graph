@@ -30,8 +30,10 @@ const (
 	// DefaultNodeUsageMaxSeries is the series bound when a request sets none.
 	DefaultNodeUsageMaxSeries = 1000
 	// DefaultNodeUsageMinLookback is the minimum lookback when a request sets
-	// none. With it, a cAdvisor scrape interval of up to one minute leaves two
-	// samples in every lookback.
+	// none. On VictoriaMetrics rate also uses the last sample before the
+	// lookback, so a cAdvisor scrape interval up to one minute does not by
+	// itself leave gaps. Prometheus needs two samples inside the lookback,
+	// which a one-minute interval meets only without jitter or a missed scrape.
 	DefaultNodeUsageMinLookback = 2 * time.Minute
 	// MaxNodeUsageMinLookback is the largest minimum lookback a request may set.
 	MaxNodeUsageMinLookback = time.Hour
@@ -216,7 +218,11 @@ func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsa
 }
 
 // readNodeUsage runs the nine legs in one errgroup: the first error cancels the
-// rest. Each range leg enforces the series bound as it returns.
+// rest. The series bound is checked after every leg returned, in the fixed leg
+// order, so the error names the same leg whichever finished first. The node
+// network legs count interfaces, and a CNI that gives each pod its own
+// host-side interface (Calico cali*, Cilium lxc*) makes that count grow with
+// the pods seen over the range.
 func readNodeUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequest, p nodeUsageParams) (nodeUsageReads, error) {
 	var reads nodeUsageReads
 	g, gctx := errgroup.WithContext(ctx)
@@ -242,16 +248,18 @@ func readNodeUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequ
 			if err != nil {
 				return fmt.Errorf("node pod usage: %s: %w", query, err)
 			}
-			if len(mat) > p.maxSeries {
-				return fmt.Errorf("node pod usage: %s returned %d series, above the %d bound; every pod name seen over the range counts, so shorten the range or raise MaxSeries",
-					query, len(mat), p.maxSeries)
-			}
 			reads.mats[i] = mat
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
 		return nodeUsageReads{}, err
+	}
+	for i, query := range nodeUsageLegs {
+		if n := len(reads.mats[i]); n > p.maxSeries {
+			return nodeUsageReads{}, fmt.Errorf("node pod usage: %s returned %d series, above the %d bound; every pod name (and per-pod CNI interface) seen over the range counts, so shorten the range or raise MaxSeries",
+				query, n, p.maxSeries)
+		}
 	}
 	return reads, nil
 }

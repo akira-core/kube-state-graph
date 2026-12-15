@@ -127,12 +127,23 @@ The number of points per series, `(end - start) / step + 1`, SHALL NOT exceed 11
 
 ### Requirement: Usage lookback window
 
-Every usage series SHALL be evaluated over a lookback window equal to the larger of the step and a minimum lookback. The minimum lookback SHALL default to 2 minutes and SHALL be settable per request. With the default, a cAdvisor scrape interval of up to 1 minute leaves at least two samples in every lookback, so a step smaller than the scrape interval does not by itself produce gaps.
+Every usage series SHALL be evaluated over a lookback window equal to the larger of the step and a minimum lookback. The minimum lookback SHALL default to 2 minutes and SHALL be settable per request. A step smaller than the scrape interval SHALL NOT shorten the lookback.
 
 #### Scenario: Small step uses the minimum lookback
 
 - **WHEN** a request's step is 15 s and it sets no minimum lookback
 - **THEN** every usage series is evaluated over a 2-minute lookback
+
+#### Scenario: One-minute scrape on VictoriaMetrics
+
+- **WHEN** cAdvisor is scraped every 60 s into VictoriaMetrics and the default lookback applies
+- **THEN** a steadily running pod has a CPU point at every step, because VictoriaMetrics' `rate` also uses the last sample before the lookback
+
+#### Scenario: One-minute scrape on Prometheus
+
+- **WHEN** cAdvisor is scraped every 60 s into Prometheus and a late scrape leaves one sample in some step's 2-minute lookback
+- **THEN** that step has no CPU or network point
+- **AND** a scrape interval of 30 s or less, or a larger minimum lookback, avoids the gap
 
 #### Scenario: Large step uses the step
 
@@ -165,7 +176,7 @@ A minimum lookback of zero SHALL mean the 2-minute default. A set minimum lookba
 
 ### Requirement: Pods are discovered over the whole range
 
-The pod set SHALL be every pod that kube-state-metrics reports on the node within `(start - lookback, end]`, where lookback is the usage lookback window, read from the routed `ksm` store, not only the pods on the node at `end`. Pods SHALL be keyed by `(namespace, pod)`. Each pod SHALL list the distinct non-empty UIDs seen, and a row with an empty UID SHALL be ignored.
+Discovery SHALL find every pod that kube-state-metrics reports on the node within `(start - lookback, end]`, where lookback is the usage lookback window, read from the routed `ksm` store, not only the pods on the node at `end`. Pods SHALL be keyed by `(namespace, pod)`. Each pod SHALL list the distinct non-empty UIDs seen. The result's pod set is defined by the union requirement below.
 
 #### Scenario: Pod that left mid-range is listed
 
@@ -179,8 +190,22 @@ The pod set SHALL be every pod that kube-state-metrics reports on the node withi
 
 #### Scenario: Pod that left just before start
 
-- **WHEN** the default 2-minute lookback applies and pod `ns/p`'s last `kube_pod_info` and cAdvisor samples fall 1 minute before start
+- **WHEN** the default 2-minute lookback applies and pod `ns/p`'s `kube_pod_info` and cAdvisor series are sampled every 30 s, the last sample falling 1 minute before start
 - **THEN** the result lists `ns/p` with its UIDs, its host-network flag and its network series
+
+### Requirement: Discovery ignores incomplete rows
+
+A discovery row with an empty `uid`, `namespace` or `pod` SHALL be ignored. A pod "discovered" or "listed by discovery" means a pod that remains after those rows are ignored, and both empty-data errors count only such pods.
+
+#### Scenario: Rows without a UID only
+
+- **WHEN** discovery returns only rows with an empty `uid` and every usage query returns no series
+- **THEN** discovery lists no pod and the request fails with the unobserved-node error
+
+#### Scenario: End close to now on VictoriaMetrics
+
+- **WHEN** the range's end is within `-search.latencyOffset` of now and a pod first appeared inside that offset
+- **THEN** VictoriaMetrics moves the discovery instant back by up to that offset, discovery misses the pod, and the pod is listed only through its usage series
 
 ### Requirement: CPU usage is attributed per pod
 
@@ -314,7 +339,7 @@ The result SHALL list every pod found by discovery and every `(namespace, pod)` 
 
 ### Requirement: Points are returned as the upstream computed them
 
-For every pod and node series, the result SHALL carry exactly the points the upstream range query returned, except that a non-finite value SHALL be dropped as a gap. The engine SHALL NOT add, interpolate, zero-fill or carry forward any point.
+For every pod and node series, the result SHALL carry exactly the points the upstream range query returned, except that a non-finite value SHALL be dropped as a gap and the network series withheld by the host-network and usage-only rules SHALL be empty. The engine SHALL NOT add, interpolate, zero-fill or carry forward any point.
 
 #### Scenario: Pod that starts mid-range
 
@@ -323,8 +348,9 @@ For every pod and node series, the result SHALL carry exactly the points the ups
 
 #### Scenario: Pod that stops mid-range
 
-- **WHEN** a pod's samples stop halfway through the range and never resume
+- **WHEN** a pod's samples stop halfway through the range and never resume, and the range's end is at least `-search.latencyOffset` before now or its step is at least `-search.maxStepForPointsAdjustment`
 - **THEN** its points continue for at most one lookback past its last sample, and none after
+- **AND** otherwise VictoriaMetrics may copy the last value onto the points within `-search.latencyOffset` of now, and those points are returned as received
 
 #### Scenario: Non-finite point
 
@@ -387,7 +413,7 @@ When discovery lists no pod and none of the eight pod and node usage queries mat
 
 #### Scenario: Idle node without root-cgroup series
 
-- **WHEN** discovery lists no pod and the node's cAdvisor endpoint exports no root-cgroup series
+- **WHEN** discovery lists no pod, no pod usage query returns a series, and the node's cAdvisor endpoint exports no root-cgroup series
 - **THEN** the request fails with the unobserved-node error
 
 ### Requirement: Outcomes are checked in a fixed order
@@ -431,8 +457,9 @@ Each usage query, pod or node, SHALL return at most the request's series bound, 
 
 #### Scenario: Pod churn counts toward the bound
 
-- **WHEN** a CronJob created 1001 short-lived pods on the node over the range, never more than ten at a time
+- **WHEN** a CronJob created 1001 short-lived pods on the node over the range, never more than ten at a time,
 - **THEN** the request fails naming the 1000 bound and the count 1001
+
 
 #### Scenario: Raised bound
 
@@ -453,9 +480,23 @@ A request SHALL be able to set its series bound. Zero SHALL mean the default of 
 - **WHEN** a request sets a series bound of -1
 - **THEN** the request fails and no upstream query is issued
 
+### Requirement: The series bound is checked in a fixed order
+
+The bound SHALL be checked after every query returned, in the order pod CPU, pod memory, pod receive, pod transmit, node CPU, node memory, node receive, node transmit, and the error SHALL name the first query over it, whichever query returned first. The node network queries count one stream per interface, and a CNI that gives each pod its own host-side interface (Calico `cali*`, Cilium `lxc*`) adds one per pod name.
+
+#### Scenario: Two queries over the bound
+
+- **WHEN** the pod CPU query returns 1001 series and the node receive query returns 1002
+- **THEN** the request fails naming the pod CPU query and the count 1001, on every run
+
+#### Scenario: Per-pod CNI interfaces count toward the bound
+
+- **WHEN** a Calico node ran 999 pod names over the range and the node receive query returns their 999 `cali*` interfaces plus `eth0`, `tunl0` and `vxlan.calico`
+- **THEN** the request fails naming the node receive query, the 1000 bound and the count 1002
+
 ### Requirement: Usage queries are fixed and request-scoped
 
-Every usage query SHALL match the requested `cluster`, the configured `az` and `env` label keys, and `node`, using exact matching with escaped values. It SHALL NOT match on namespace and SHALL accept no caller-supplied PromQL or metric name. The same request SHALL always render the same query strings.
+Every usage query SHALL match the requested `cluster`, the configured `az` and `env` label keys, and `node`, using exact matching with escaped values. It SHALL NOT restrict the namespace to any value (the fixed `namespace!="",pod!=""` matchers of the pod queries are allowed) and SHALL accept no caller-supplied PromQL or metric name. The same request SHALL always render the same query strings.
 
 #### Scenario: No caller PromQL
 

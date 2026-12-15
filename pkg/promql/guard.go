@@ -233,11 +233,6 @@ func (g *guard) acquire(ctx context.Context, backend, name string) (context.Cont
 	}, nil
 }
 
-// QueryRange satisfies RangeQuerier for a guard used outside a Router.
-func (g *guard) QueryRange(ctx context.Context, name, query string, r Range) (model.Matrix, error) {
-	return g.queryRange(ctx, "", name, query, r)
-}
-
 // queryRange issues a range query under the store's slot. It never reads or
 // fills the result cache and never coalesces: the cache key holds one
 // evaluation instant and its cost counts series, not points, so a range

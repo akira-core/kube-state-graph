@@ -281,12 +281,12 @@ func TestGuard_RangeQueryTakesSlotAndBypassesCache(t *testing.T) {
 	block := make(chan struct{})
 	inner := &fakeRangeBackend{block: block, mat: model.Matrix{stream(map[string]string{"pod": "p"}, 1)}}
 	m := newRecordingMetrics()
-	g := Guard(inner, WithGuardMetrics(m), WithMaxConcurrency(1)).(RangeQuerier)
+	g := Guard(inner, WithGuardMetrics(m), WithMaxConcurrency(1)).(*guard)
 
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() {
-			_, err := g.QueryRange(t.Context(), string(QContainerCPUUsage), "q", testRange)
+			_, err := g.queryRange(t.Context(), "", string(QContainerCPUUsage), "q", testRange)
 			assert.NoError(t, err)
 		})
 	}
@@ -311,19 +311,19 @@ func TestGuard_RangeSlotWaitEndsWithContext(t *testing.T) {
 	block := make(chan struct{})
 	t.Cleanup(func() { close(block) })
 	inner := &fakeRangeBackend{block: block}
-	g := Guard(inner, WithMaxConcurrency(1)).(RangeQuerier)
+	g := Guard(inner, WithMaxConcurrency(1)).(*guard)
 
-	go func() { _, _ = g.QueryRange(t.Context(), "q", "q", testRange) }()
+	go func() { _, _ = g.queryRange(t.Context(), "", "q", "q", testRange) }()
 	require.Eventually(t, func() bool { c, _, _ := inner.seen(); return c == 1 }, time.Second, time.Millisecond)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	_, err := g.QueryRange(ctx, "q", "q", testRange)
+	_, err := g.queryRange(ctx, "", "q", "q", testRange)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestGuard_RangeUnsupportedInner(t *testing.T) {
-	g := Guard(&fakeBackend{}).(RangeQuerier)
-	_, err := g.QueryRange(t.Context(), "q", "q", testRange)
+	g := Guard(&fakeBackend{}).(*guard)
+	_, err := g.queryRange(t.Context(), "", "q", "q", testRange)
 	require.ErrorIs(t, err, ErrRangeUnsupported)
 }

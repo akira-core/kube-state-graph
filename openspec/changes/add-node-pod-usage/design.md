@@ -7,7 +7,7 @@ See `proposal.md` (Why) for motivation, and `specs/node-pod-usage/spec.md` toget
 - **Instant reads only.** `promql.Querier` has the single method `Instant(ctx, name, query, ts) (model.Vector, error)` (`pkg/promql/querier.go:17`). Every layer in the dispatch chain is typed to `model.Vector`:
   - `Client.Instant` asserts the result type (`client.go:240`);
   - `fanoutQuerier.issue` and `mergeVectors` work on vectors (`fanout.go:114-162`, `:268-350`);
-  - the guard's cache entry, flight map and cost model all count series (`querycache.go:65-80`, `:145-147`; `flight.go:33`).
+  - the guard's cache entry, flight map and cost model all count series (`querycache.go:65-87`, `:145-147`; `flight.go:33`).
 
   `ClientFactory` returns a plain `Querier` (`router.go:18`).
 - **Precedent for a Go-only routed API.** `Router.QueryLabels` (`labelquery.go:78`) reaches the dispatch core through `r.querier(st, az).issue(...)`. Its embedder consumer `build.ResolvePodApplication` takes a small `build.LabelQuerier` interface (`pkg/build/podapplication.go:21-23`, registered in `.mockery.yaml`) and has no `kubegraph.Engine` method.
@@ -104,11 +104,11 @@ type RangeQuerier interface {
 }
 ```
 
-`*Client` and the guard implement it. The guard's implementation:
+`*Client` implements it. The guard does not. `issueRange` dispatches each leg through `rangeVia(ctx, q, backend, name, query, r)`, which mirrors `instantVia`: a `*guard` goes to its unexported `queryRange(ctx, backend, name, query, r)`, another `RangeQuerier` is called directly, and anything else fails with `ErrRangeUnsupported`. Carrying the backend name matters: the guard's inflight and slot-wait metrics are labelled with it, and the recorder drops a name the live table does not hold, so a `""` label would discard every range observation. The guard's range path:
 
-- asserts its inner client implements `RangeQuerier`, else returns an error wrapping `ErrRangeUnsupported` and naming the backend;
-- holds one slot through the existing slot logic, extracted from `fetch` so instant and range share it;
-- records the inflight and slot-wait metrics;
+- asserts its inner client implements `RangeQuerier`, else returns an error wrapping `ErrRangeUnsupported` (the fan-out wraps it with the backend name);
+- holds one slot through the existing slot logic, extracted from `fetch` into `acquire` so instant and range share it;
+- records the inflight and slot-wait metrics under the routed backend name;
 - skips the cache and the flight map.
 
 `Client.QueryRange` reuses, from `Client.Instant`:
@@ -199,7 +199,7 @@ The pod queries already exclude the root cgroup through `pod!=""`, so no series 
 - **A fixed interface exclusion regex.** Rejected: it guesses the CNI.
 - **A caller-supplied interface filter.** Rejected: it is a request knob, and the caller can filter the returned slice itself.
 
-Grouping `by (node, interface)` keeps the series count at the number of interfaces, well within the series bound.
+Grouping `by (node, interface)` keeps the series count at the number of interfaces. That number is not small on every CNI: Calico `cali*` and Cilium `lxc*` give each pod its own host-side interface, so the node network queries grow with the pod names seen over the range and count toward the same series bound as the pod queries (D8).
 
 The node-level reading of pid 1's network namespace is inferred from cAdvisor's raw handler and is not yet verified on this estate. The integration fixture pins the shape, and the docs state the prerequisite.
 
@@ -237,11 +237,11 @@ promql.LabelQuery{
 }
 ```
 
-This renders `last_over_time(kube_pod_info{…}[End-Start+W])` at `End`, which covers `(Start-W, End]`: every pod any usage point's lookback can see. It returns every label set seen on the node in that span, `uid` and `host_network` included. The limit is the label query's default, `DefaultLabelQueryLimit` (10000).
+This renders `last_over_time(kube_pod_info{…}[End-Start+W])` at `End`, which covers `(Start-W, End]`: every pod any usage point's lookback can see. On VictoriaMetrics an `End` within `-search.latencyOffset` of now moves the instant back by up to that offset; the pods that misses are still listed through the union rule (D9), as usage-only pods. It returns every label set seen on the node in that span, `uid` and `host_network` included. The limit is the label query's default, `DefaultLabelQueryLimit` (10000).
 
 The cluster label key is the literal `cluster`, as in the topology reader (`clusterResolver`) and `ResolvePodApplication`. Only the az / env keys come from `LabelKeys`. The `az` value travels in the `AZ` field and is not duplicated as a filter (spec rule in `metrics-label-query`).
 
-Rows are grouped by `(namespace, pod)`. A row with an empty `uid` is dropped. `host_network="true"` on any row of a pod sets `HostNetwork`.
+Rows are grouped by `(namespace, pod)`. A row with an empty `uid`, `namespace` or `pod` is dropped, and "discovery is empty" below means no pod remains after that drop. `host_network="true"` on any row of a pod sets `HostNetwork`.
 
 **Alternatives:**
 
@@ -253,7 +253,7 @@ Rows are grouped by `(namespace, pod)`. A row with an empty `uid` is dropped. `h
 Validation runs before any query, in this order:
 
 1. The identity fields (`cluster`, `az`, `env`, `node`): non-empty, at most `promql.MaxLabelQueryValueLen` (1024) bytes, valid UTF-8, no control characters. This reuses `validateLabelQueryValue`'s rules through an exported `promql` helper. The cluster must not be `promql.ClusterUnknownValue`.
-2. `LabelKeys.OrDefault()`: `AZ` and `Env` each match the label-name grammar `LabelQuery.validate` applies, differ from each other, and are neither `cluster` nor `node`. Without this, discovery would reject a bad key inside its own leg after the range legs had already been sent.
+2. `LabelKeys.OrDefault()`: `AZ` and `Env` each match the label-name grammar `LabelQuery.validate` applies (exported as `promql.IsLabelName`) and do not start with `__` (so `__name__`, which discovery rejects as a filter key, never reaches it), differ from each other, and are neither `cluster` nor `node`. Without this, discovery would reject a bad key inside its own leg after the range legs had already been sent.
 3. The range: start and end non-zero, end after start, step a whole number of seconds and at least 1 s, and start and end each a multiple of the step from the epoch.
 4. `MinLookback`: zero means the default; otherwise a whole number of seconds from 1 s to `MaxNodeUsageMinLookback` (1 h). Negative values fail.
 5. `MaxSeries`: zero means the default; otherwise from 1 to `promql.DefaultLabelQueryLimit` (10000). Negative values fail. The ceiling keeps the usage bound no larger than discovery's own.
@@ -284,9 +284,10 @@ The nine legs run in one errgroup:
 
 Rules:
 
-- Any leg's error cancels the others and fails the request. This includes a node leg (a query error is not "no series") and an exceeded series bound, which each leg checks as it returns.
-- After all nine return, the outcome checks run in the spec's order. First, `ErrNodeNotObserved`: discovery is empty and all eight usage matrices hold no series. Then `ErrNoUsageSeries`: discovery is non-empty and both pod CPU and pod memory hold no series. Both count matched series, before non-finite points are dropped.
-- Each leg holds one slot per selected backend, on that backend's store guard. Backends that name the same store each take a slot there, because range queries are not coalesced. With the implicit single backend, all nine legs share one store, against its default limit of 32.
+- Any leg's error cancels the others and fails the request. This includes a node leg (a query error is not "no series").
+- After all nine return, the series bound is checked over the eight usage matrices in the fixed leg order (pod CPU, memory, RX, TX, then node CPU, memory, RX, TX), and the first one over it fails the request. Checking after the wait, not as each leg returns, makes the error name the same query whichever leg finished first.
+- After all nine return, the outcome checks run in the spec's order. First, `ErrNodeNotObserved`: no pod remains from discovery (after the empty-field drop) and all eight usage matrices hold no series. Then `ErrNoUsageSeries`: discovery is non-empty and both pod CPU and pod memory hold no series. Both count matched series, before non-finite points are dropped.
+- Each range leg holds one slot per selected backend, on that backend's store guard. Backends that name the same store each take a slot there, because range queries are not coalesced. Discovery is an instant label query and follows the instant guard order (cache, then coalescing, then slot), so a cache hit or a coalesced wait holds no slot. With the implicit single backend, all nine legs share one store, against its default limit of 32.
 - Each leg loads the live routing state itself. A table reload in the middle of a request can send discovery and usage through different tables. This is a known limitation: binding one snapshot would need a different querier interface, and a reload is rare and operator-driven.
 
 ### D9. Assembly and determinism
@@ -365,13 +366,13 @@ Cross-backend duplicates are covered by the `issueRange` unit tests, since the i
 - **`PodAndContainerStatsFromCRI` is enabled, so `/metrics/cadvisor` comes from the runtime with unverified names and labels.** → Documented as an unsupported configuration. CPU and memory misses still surface through `ErrNoUsageSeries`, but network silently goes empty. This is accepted because network is a secondary signal.
 - **VictoriaMetrics `rate` overlaps a recreated container's two incarnations for up to one lookback**, so a restart can read up to double for that span. → Stated in the spec, pinned by the integration test, and bounded by the lookback. `increase(W)/W` was rejected: VictoriaMetrics' `rollupDelta` has its own boundary rule for series that start inside the window.
 - **VictoriaMetrics emits a zero `rate` over an empty window when the series resumes later, and copies the previous value onto points inside `-search.latencyOffset` of now.** → The resolver returns the upstream's points as-is, so these appear in the result. The field docs name both.
-- **Pod churn over a long range exceeds the series bound.** → The bound counts distinct pod names over the range. The error names the bound and the count, the caller can raise `MaxSeries` up to 10000, or shorten the range.
+- **Pod churn over a long range exceeds the series bound.** → The bound counts distinct pod names over the range, and on a per-pod-interface CNI the node network interfaces too. The error names the bound and the count, the caller can raise `MaxSeries` up to 10000, or shorten the range.
 - **Uncached range reads load the store under repeated dashboards.** → Each request is bounded by points and series, and the per-store slot caps concurrency. A range cache stays possible later without changing this API.
 - **The first-wins merge hides gaps in the lexically-first store when two stores hold the same series.** → This matches the instant merge's documented rule. Duplicated kubelet stores are already an anomaly the routing docs warn about.
-- **A large bound over a long range multiplies points.** → At most four pod queries × `MaxSeries` streams × 11 000 points, plus a few node series per interface, still stops at `--upstream-max-response-bytes`. The caller picks the step, and the error names the bound.
+- **A large bound over a long range multiplies points.** → At most eight queries × `MaxSeries` streams × 11 000 points (the node network queries carry one stream per interface, per-pod CNI interfaces included) still stops at `--upstream-max-response-bytes`. The caller picks the step, and the error names the bound.
 - **`max_over_time` memory reports the peak within each lookback, not the instantaneous value.** → This is intentional (a peak is what predicts OOM), and it is documented on the field.
 - **Host-network pods lose network data entirely.** → They are flagged, and the node's per-interface series carry the host-namespace traffic they share.
-- **The root-cgroup series are absent, or differ on some cgroup v2 hosts.** → Node series degrade to empty without failing the request, and the prerequisite is documented. Pod series are unaffected. A pod-less node on such a host now fails with `ErrNodeNotObserved`, since nothing names it.
+- **The root-cgroup series are absent, or differ on some cgroup v2 hosts.** → An absent series is returned empty without failing the request; if only the memory series is absent, node memory is empty and the CPU and network series still answer. A differing figure is returned as reported. The prerequisite is documented, and pod series are unaffected. Only when every root-cgroup series is absent does a pod-less node fail with `ErrNodeNotObserved`, since nothing names it.
 - **A caller sums node interfaces naively and double counts CNI traffic.** → The API deliberately offers no sum. The field doc names the CNI interface prefixes that carry duplicate pod traffic.
 - **Up to nine concurrent legs per request.** → This is within the per-store limit, and each leg is individually bounded by points and series.
 - **A routing reload mid-request can split legs across two tables.** → Accepted (D8); reloads are rare and operator-driven.

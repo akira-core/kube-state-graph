@@ -71,7 +71,6 @@ type RangeQuerier interface {
 
 var (
 	_ RangeQuerier = (*Client)(nil)
-	_ RangeQuerier = (*guard)(nil)
 )
 
 // RangeQuery is one routed range read of a node-usage query.

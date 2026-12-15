@@ -19,7 +19,7 @@ A Go embedder of the graph engine that is looking at one Kubernetes node has no 
   - A host-network pod returns empty network series and is flagged instead. It shares the node's network namespace, so cAdvisor attributes the whole node's NIC traffic to each such pod; a misattributed figure is worse than none.
   - A pod with no network series yields empty network series, not an error.
 - On VictoriaMetrics, a recreated container or sandbox can read up to both incarnations' rates for up to one lookback. This is stated in the spec and pinned by a test, not hidden.
-- Node usage comes from the cAdvisor root-cgroup series (`id="/"`) of the same four metrics. This is whole-machine use, including the kubelet and system daemons, and the same figure `kubectl top node` reports.
+- Node usage comes from the cAdvisor root-cgroup series (`id="/"`) of the same four metrics. This is whole-machine use, including the kubelet and system daemons, read from the same root-cgroup source `kubectl top node` reads. Memory is reported as the peak working set within each lookback, not the instantaneous value.
   - Node network is returned **per interface**, never summed. The root cgroup reads the host network namespace, where CNI virtual interfaces (for example `cali*`, `lxc*`, `cni0`, `flannel.1`) carry the same pod traffic a physical NIC does. A sum over all interfaces would double count, and the right exclusion set depends on the CNI, which only the caller knows.
   - Missing node series yield empty node series and do not by themselves fail the request.
 - Node capacity and allocatable, node-exporter series, packet-drop and error counters are out of scope for this change.
@@ -40,10 +40,10 @@ A Go embedder of the graph engine that is looking at one Kubernetes node has no 
   - a maximum point count per series;
   - a series bound settable from 1 to 10000, default 1000.
 
-  After the queries return, the series bound is enforced per merged result, counting every pod name seen over the range. Exceeding it is an error rather than a truncation.
+  After the queries return, the series bound is enforced per merged result in a fixed query order, counting every pod name seen over the range and, on a CNI with a host-side interface per pod, every node interface. Exceeding it is an error rather than a truncation.
 - Two distinct errors make empty data loud:
-  - when the node has pods in `kube_pod_info` but neither the pod CPU nor the pod memory query matched any series (a store or label mismatch);
-  - when no discovery row and no pod or node usage series names the node at all (a mistyped identity or an unrouted zone).
+  - when discovery lists pods on the node (rows with an empty `uid`, `namespace` or `pod` ignored) but neither the pod CPU nor the pod memory query matched any series (a store or label mismatch);
+  - when discovery lists no pod and no pod or node usage series names the node at all (a mistyped identity or an unrouted zone).
 - No change to any HTTP route, response body, graph build, existing `Querier` / `QuerierSource` signature, or existing self-metric label set. Not breaking.
 
 ## Capabilities
@@ -72,7 +72,7 @@ A Go embedder of the graph engine that is looking at one Kubernetes node has no 
   - A deployment whose series carry no `cluster` label cannot use this query: the `unknown` bucket is not addressable.
   - The series names assume the kubelet's built-in cAdvisor collector. With the `PodAndContainerStatsFromCRI` feature gate enabled (Beta, default off as of Kubernetes 1.37), `/metrics/cadvisor` is served from the container runtime, and the series and labels are unverified.
   - `kube_pod_info` must carry its stock `host_network` label.
-  - Node series need the kubelet's cAdvisor endpoint to export the root cgroup (`id="/"`) with the same `cluster` / `az` / `env` / `node` relabelling. On some cgroup v2 hosts the root-cgroup memory figure may be absent or differ from the v1 figure; node series then degrade to empty, and a pod-less node on such a host is reported as unobserved.
+  - Node series need the kubelet's cAdvisor endpoint to export the root cgroup (`id="/"`) with the same `cluster` / `az` / `env` / `node` relabelling. On some cgroup v2 hosts the root-cgroup memory figure may be absent or differ from the v1 figure. An absent memory series leaves node memory empty while the CPU and network series still answer; a differing figure is returned as reported. Only when every root-cgroup series is absent is a pod-less node reported as unobserved.
 - **Docs:**
   - `docs/upstream-metrics.md`: cAdvisor prerequisites, outside the graph inventory;
   - `docs/upstream-backend-routing.md`: `kubelet` family contents and range dispatch;

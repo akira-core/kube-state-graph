@@ -768,7 +768,11 @@ after its fixed selector. The pod set is discovered by one
 
 The four `node_root_*` names are logical: every self-metric, span and error
 carries them, and the issued metric is the cAdvisor series shown. `W` is the
-larger of the step and the request's minimum lookback (default 2m).
+larger of the step and the request's minimum lookback (default 2m). On
+VictoriaMetrics `rate` also uses the last sample before the lookback, so a
+one-minute cAdvisor scrape leaves no gaps under the default. Prometheus needs
+two samples inside it, which a one-minute scrape meets only without jitter or
+a missed scrape: scrape every 30 s or less, or raise the minimum lookback.
 
 - **CPU** sums each application container's rate. The pause container
   (`container="POD"`) and the pod-level cgroup (`container=""`) are excluded,
@@ -805,8 +809,10 @@ one matches no query. The lookup then reports:
 
 A missing root cgroup or missing network series alone is not an error: those
 series are returned empty. Any query failure fails the lookup, as does a usage
-query returning more series than the request's bound (default 1000, every pod
-name seen over the range counting).
+query returning more series than the request's bound (default 1000). Every pod
+name seen over the range counts, and so does every node interface: Calico and
+Cilium give each pod its own host-side interface. The bound is checked in a
+fixed query order, so the error always names the same query.
 
 To check a store, every name should appear with a `node` label:
 
