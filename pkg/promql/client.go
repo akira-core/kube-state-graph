@@ -165,6 +165,106 @@ func (c *Client) CloseIdleConnections() {
 // span carrying the rendered statement.
 func (c *Client) Instant(ctx context.Context, name, query string, ts time.Time) (model.Vector, error) {
 	stmt := boundStatement(query)
+	ctx, span := c.startQuerySpan(ctx, name, stmt)
+	defer span.End()
+
+	slog.DebugContext(ctx, "promql query",
+		"name", name,
+		"query", stmt.text,
+		"query_bytes", stmt.bytes,
+		"query_sha256", stmt.sha256,
+		"ts", ts.UTC().Format(time.RFC3339),
+	)
+
+	start := time.Now()
+	defer c.observeDuration(name, start)
+	// The third return is Infos (client_golang v1.25+): advisory notes such as
+	// "metric might not be a counter", not data loss. Warnings stay the signal
+	// for truncation, so Infos are deliberately dropped.
+	val, warns, _, err := c.api.Query(ctx, query, ts, queryOptions(ctx)...)
+	logWarnings(ctx, name, warns)
+	if err != nil {
+		c.recordFailure(span, name, err)
+		slog.ErrorContext(ctx, "promql query failed",
+			"name", name,
+			"query", stmt.text,
+			"query_bytes", stmt.bytes,
+			"query_sha256", stmt.sha256,
+			"ts", ts.UTC().Format(time.RFC3339),
+			"err", err,
+		)
+		return nil, fmt.Errorf("prom query %s: %w", name, err)
+	}
+	vec, ok := val.(model.Vector)
+	if !ok {
+		err := fmt.Errorf("unexpected result type %T", val)
+		c.recordFailure(span, name, err)
+		return nil, fmt.Errorf("prom query %s: %w", name, err)
+	}
+	c.recordSeries(span, name, len(vec))
+	slog.DebugContext(ctx, "promql result",
+		"name", name,
+		"series", len(vec),
+		"ts", ts.UTC().Format(time.RFC3339),
+	)
+	return vec, nil
+}
+
+// QueryRange runs a range PromQL query over r and returns its matrix. It is
+// Instant's range counterpart and records the same signals under the same
+// query name: the `prometheus.query` span and its attributes, the duration and
+// failure metrics, the upstream `timeout` derived from the context deadline,
+// the warnings log, and the result's SERIES count (never its point count).
+func (c *Client) QueryRange(ctx context.Context, name, query string, r Range) (model.Matrix, error) {
+	stmt := boundStatement(query)
+	ctx, span := c.startQuerySpan(ctx, name, stmt)
+	defer span.End()
+
+	slog.DebugContext(ctx, "promql range query",
+		"name", name,
+		"query", stmt.text,
+		"query_bytes", stmt.bytes,
+		"query_sha256", stmt.sha256,
+		"start", r.Start.UTC().Format(time.RFC3339),
+		"end", r.End.UTC().Format(time.RFC3339),
+		"step", r.Step.String(),
+	)
+
+	start := time.Now()
+	defer c.observeDuration(name, start)
+	val, warns, _, err := c.api.QueryRange(ctx, query, v1.Range{Start: r.Start, End: r.End, Step: r.Step}, queryOptions(ctx)...)
+	logWarnings(ctx, name, warns)
+	if err != nil {
+		c.recordFailure(span, name, err)
+		slog.ErrorContext(ctx, "promql range query failed",
+			"name", name,
+			"query", stmt.text,
+			"query_bytes", stmt.bytes,
+			"query_sha256", stmt.sha256,
+			"start", r.Start.UTC().Format(time.RFC3339),
+			"end", r.End.UTC().Format(time.RFC3339),
+			"step", r.Step.String(),
+			"err", err,
+		)
+		return nil, fmt.Errorf("prom range query %s: %w", name, err)
+	}
+	mat, ok := val.(model.Matrix)
+	if !ok {
+		err := fmt.Errorf("unexpected result type %T", val)
+		c.recordFailure(span, name, err)
+		return nil, fmt.Errorf("prom range query %s: %w", name, err)
+	}
+	c.recordSeries(span, name, len(mat))
+	slog.DebugContext(ctx, "promql range result",
+		"name", name,
+		"series", len(mat),
+	)
+	return mat, nil
+}
+
+// startQuerySpan opens the `prometheus.query` client span every upstream
+// query carries, with the bounded statement and, when routed, the backend.
+func (c *Client) startQuerySpan(ctx context.Context, name string, stmt statement) (context.Context, trace.Span) {
 	attrs := []attribute.KeyValue{
 		semconv.DBSystemKey.String("prometheus"),
 		attribute.String("db.statement", stmt.text),
@@ -180,84 +280,58 @@ func (c *Client) Instant(ctx context.Context, name, query string, ts time.Time) 
 		// (see guard), so an unqueued query's span is unchanged.
 		attrs = append(attrs, attribute.Int64("kube_state_graph.slot_wait_ms", wait.Milliseconds()))
 	}
-	ctx, span := tracer.Start(ctx, "prometheus.query",
+	return tracer.Start(ctx, "prometheus.query",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(attrs...),
 	)
-	defer span.End()
+}
 
-	slog.DebugContext(ctx, "promql query",
-		"name", name,
-		"query", stmt.text,
-		"query_bytes", stmt.bytes,
-		"query_sha256", stmt.sha256,
-		"ts", ts.UTC().Format(time.RFC3339),
-	)
-
-	start := time.Now()
-	defer func() {
-		if c.metrics != nil {
-			c.metrics.ObserveQueryDuration(name, time.Since(start).Seconds())
-		}
-	}()
-	var qopts []v1.Option
+// queryOptions carries the upstream evaluation timeout derived from ctx's
+// deadline, when one applies.
+func queryOptions(ctx context.Context) []v1.Option {
 	deadline, bounded := ctx.Deadline()
 	if t, ok := evaluationTimeout(deadline, bounded, time.Now()); ok {
-		qopts = append(qopts, v1.WithTimeout(t))
+		return []v1.Option{v1.WithTimeout(t)}
 	}
-	// The third return is Infos (client_golang v1.25+): advisory notes such as
-	// "metric might not be a counter", not data loss. Warnings stay the signal
-	// for truncation, so Infos are deliberately dropped.
-	val, warns, _, err := c.api.Query(ctx, query, ts, qopts...)
-	if len(warns) > 0 {
-		// VictoriaMetrics signals truncated / partial responses (e.g. a
-		// -search.* limit hit) via the warnings return; dropping them hides
-		// silent data truncation. Logged regardless of err so a partial
-		// response that still errors keeps both signals. Only the query name
-		// and upstream warning text are logged — never credentials or the
-		// upstream URL.
-		slog.WarnContext(ctx, "upstream query returned warnings",
-			"query_name", name,
-			"warnings", warns,
-		)
+	return nil
+}
+
+// logWarnings reports upstream warnings. VictoriaMetrics signals truncated /
+// partial responses (e.g. a -search.* limit hit) via the warnings return;
+// dropping them hides silent data truncation. Logged regardless of the query's
+// error so a partial response that still errors keeps both signals. Only the
+// query name and upstream warning text are logged — never credentials or the
+// upstream URL.
+func logWarnings(ctx context.Context, name string, warns v1.Warnings) {
+	if len(warns) == 0 {
+		return
 	}
-	if err != nil {
-		if c.metrics != nil {
-			c.metrics.IncQueryFailure(name)
-		}
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		slog.ErrorContext(ctx, "promql query failed",
-			"name", name,
-			"query", stmt.text,
-			"query_bytes", stmt.bytes,
-			"query_sha256", stmt.sha256,
-			"ts", ts.UTC().Format(time.RFC3339),
-			"err", err,
-		)
-		return nil, fmt.Errorf("prom query %s: %w", name, err)
-	}
-	vec, ok := val.(model.Vector)
-	if !ok {
-		if c.metrics != nil {
-			c.metrics.IncQueryFailure(name)
-		}
-		err := fmt.Errorf("unexpected result type %T", val)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return nil, fmt.Errorf("prom query %s: %w", name, err)
-	}
-	span.SetAttributes(attribute.Int("kube_state_graph.result_series_count", len(vec)))
-	// Recorded beside the span attribute, from the same len(vec), so the two
-	// signals cannot disagree. A failed query returned above and contributes
-	// no observation.
-	seriesMetricsOf(c.metrics).ObserveQuerySeries(name, len(vec))
-	slog.DebugContext(ctx, "promql result",
-		"name", name,
-		"series", len(vec),
-		"ts", ts.UTC().Format(time.RFC3339),
+	slog.WarnContext(ctx, "upstream query returned warnings",
+		"query_name", name,
+		"warnings", warns,
 	)
-	return vec, nil
+}
+
+func (c *Client) observeDuration(name string, start time.Time) {
+	if c.metrics != nil {
+		c.metrics.ObserveQueryDuration(name, time.Since(start).Seconds())
+	}
+}
+
+func (c *Client) recordFailure(span trace.Span, name string, err error) {
+	if c.metrics != nil {
+		c.metrics.IncQueryFailure(name)
+	}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+}
+
+// recordSeries sets the span's series count and records the same number on
+// the result-series histogram, so the two signals cannot disagree. A failed
+// query contributes no observation.
+func (c *Client) recordSeries(span trace.Span, name string, n int) {
+	span.SetAttributes(attribute.Int("kube_state_graph.result_series_count", n))
+	seriesMetricsOf(c.metrics).ObserveQuerySeries(name, n)
 }
 
 // maxStatementBytes bounds the rendered query a span or log record carries. A

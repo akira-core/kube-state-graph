@@ -202,19 +202,57 @@ func cloneVector(v model.Vector) model.Vector {
 
 // fetch acquires the store's slot and issues the real query.
 func (g *guard) fetch(ctx context.Context, backend, name, query string, ts time.Time) (model.Vector, error) {
+	ctx, release, err := g.acquire(ctx, backend, name)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return g.inner.Instant(ctx, name, query, ts)
+}
+
+// acquire takes the store's concurrency slot (when bounded), records the wait
+// and the in-flight gauge, and returns the context to issue under plus the
+// release to defer. Instant misses and range queries share it, so both obey
+// one limit, one wait order and one set of slot metrics.
+func (g *guard) acquire(ctx context.Context, backend, name string) (context.Context, func(), error) {
+	release := func() {}
 	if g.sem != nil {
 		start := time.Now()
 		if err := g.sem.Acquire(ctx, 1); err != nil {
-			return nil, fmt.Errorf("prom query %s: waiting for upstream slot: %w", name, err)
+			return ctx, nil, fmt.Errorf("prom query %s: waiting for upstream slot: %w", name, err)
 		}
-		defer g.sem.Release(1)
+		release = func() { g.sem.Release(1) }
 		wait := time.Since(start)
 		g.limiter.ObserveSlotWait(backend, wait.Seconds())
 		ctx = withSlotWait(ctx, wait)
 	}
 	g.limiter.AddInflight(backend, 1)
-	defer g.limiter.AddInflight(backend, -1)
-	return g.inner.Instant(ctx, name, query, ts)
+	return ctx, func() {
+		g.limiter.AddInflight(backend, -1)
+		release()
+	}, nil
+}
+
+// QueryRange satisfies RangeQuerier for a guard used outside a Router.
+func (g *guard) QueryRange(ctx context.Context, name, query string, r Range) (model.Matrix, error) {
+	return g.queryRange(ctx, "", name, query, r)
+}
+
+// queryRange issues a range query under the store's slot. It never reads or
+// fills the result cache and never coalesces: the cache key holds one
+// evaluation instant and its cost counts series, not points, so a range
+// result could be neither keyed nor charged correctly.
+func (g *guard) queryRange(ctx context.Context, backend, name, query string, r Range) (model.Matrix, error) {
+	rq, ok := g.inner.(RangeQuerier)
+	if !ok {
+		return nil, fmt.Errorf("prom range query %s: %w", name, ErrRangeUnsupported)
+	}
+	ctx, release, err := g.acquire(ctx, backend, name)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return rq.QueryRange(ctx, name, query, r)
 }
 
 type slotWaitKey struct{}

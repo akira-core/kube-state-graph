@@ -238,6 +238,26 @@ const (
 	QKubeletVolumeUsedBytes     Query = "kubelet_volume_stats_used_bytes"
 	QKubeletVolumeCapacityBytes Query = "kubelet_volume_stats_capacity_bytes"
 
+	// cAdvisor pod usage, read only by the node-pod-usage range path
+	// (build.ResolveNodePodUsage), never by a graph build. Each value is the
+	// bare metric name; RenderNodeUsage renders the per-pod aggregation and
+	// Render returns "" for them. The kubelet serves /metrics/cadvisor beside
+	// its volume stats, so they ride the kubelet family's stores.
+	QContainerCPUUsage         Query = "container_cpu_usage_seconds_total"
+	QContainerMemoryWorkingSet Query = "container_memory_working_set_bytes"
+	QContainerNetworkReceive   Query = "container_network_receive_bytes_total"
+	QContainerNetworkTransmit  Query = "container_network_transmit_bytes_total"
+
+	// cAdvisor root-cgroup (`id="/"`) usage: the node's whole-machine figures.
+	// These are LOGICAL names, like QAppMetadata: a Query value is also the
+	// self-metric `query` label and must be unique, and the four metrics above
+	// already carry their own names. RenderNodeUsage maps each to its metric;
+	// the logical name is never sent upstream.
+	QNodeRootCPUUsage         Query = "node_root_cpu_usage"
+	QNodeRootMemoryWorkingSet Query = "node_root_memory_working_set"
+	QNodeRootNetworkReceive   Query = "node_root_network_receive"
+	QNodeRootNetworkTransmit  Query = "node_root_network_transmit"
+
 	// QAlerts is the Prometheus / vmalert ALERTS series — the alert overlay's
 	// single leg (the alert-overlay capability). It is the sole member of the
 	// FamilyAlerts family. FamilyAlerts is one of the two OPTIONAL families a
@@ -320,6 +340,16 @@ var queryDims = map[Query]dims{
 	// kubelet — namespaced.
 	QKubeletVolumeUsedBytes:     dimsNamespaced,
 	QKubeletVolumeCapacityBytes: dimsNamespaced,
+	QContainerCPUUsage:          dimsNamespaced,
+	QContainerMemoryWorkingSet:  dimsNamespaced,
+	QContainerNetworkReceive:    dimsNamespaced,
+	QContainerNetworkTransmit:   dimsNamespaced,
+
+	// kubelet — the root cgroup carries no namespace.
+	QNodeRootCPUUsage:         dimsClusterScoped,
+	QNodeRootMemoryWorkingSet: dimsClusterScoped,
+	QNodeRootNetworkReceive:   dimsClusterScoped,
+	QNodeRootNetworkTransmit:  dimsClusterScoped,
 
 	// kube-state-metrics — cluster-scoped (node objects have no namespace).
 	QNodeInfo:            dimsClusterScoped,
@@ -493,6 +523,14 @@ var queryFamily = map[Query]Family{
 	// kubelet.
 	QKubeletVolumeUsedBytes:     FamilyKubelet,
 	QKubeletVolumeCapacityBytes: FamilyKubelet,
+	QContainerCPUUsage:          FamilyKubelet,
+	QContainerMemoryWorkingSet:  FamilyKubelet,
+	QContainerNetworkReceive:    FamilyKubelet,
+	QContainerNetworkTransmit:   FamilyKubelet,
+	QNodeRootCPUUsage:           FamilyKubelet,
+	QNodeRootMemoryWorkingSet:   FamilyKubelet,
+	QNodeRootNetworkReceive:     FamilyKubelet,
+	QNodeRootNetworkTransmit:    FamilyKubelet,
 
 	// NetApp Harvest.
 	QVolumeLabels:           FamilyHarvest,
@@ -919,6 +957,11 @@ func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string 
 	case QAppMetadata:
 		// Logical name only: the issued query names the configured metric
 		// and goes through RenderAppMetadata, never through Render.
+		return ""
+	case QContainerCPUUsage, QContainerMemoryWorkingSet, QContainerNetworkReceive, QContainerNetworkTransmit,
+		QNodeRootCPUUsage, QNodeRootMemoryWorkingSet, QNodeRootNetworkReceive, QNodeRootNetworkTransmit:
+		// Range-only: each needs a node and a per-pod or per-node aggregation,
+		// so it goes through RenderNodeUsage, never through Render.
 		return ""
 	case QUpProbe:
 		// count(up), not the bare up: every consumer tests only success and

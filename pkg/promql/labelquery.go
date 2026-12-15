@@ -174,19 +174,34 @@ func (q LabelQuery) validate() (Family, error) {
 }
 
 func validateLabelQueryValue(what, val string) error {
+	if err := ValidateLabelValue(what, val); err != nil {
+		return fmt.Errorf("prom label query: %w", err)
+	}
+	return nil
+}
+
+// ValidateLabelValue applies the label query's rules for a caller-supplied
+// matcher value: at most MaxLabelQueryValueLen bytes, valid UTF-8, and no
+// control character. what names the value in the error.
+func ValidateLabelValue(what, val string) error {
 	if len(val) > MaxLabelQueryValueLen {
-		return fmt.Errorf("prom label query: %s exceeds %d bytes", what, MaxLabelQueryValueLen)
+		return fmt.Errorf("%s exceeds %d bytes", what, MaxLabelQueryValueLen)
 	}
 	if !utf8.ValidString(val) {
-		return fmt.Errorf("prom label query: %s is not valid UTF-8", what)
+		return fmt.Errorf("%s is not valid UTF-8", what)
 	}
 	for _, r := range val {
 		if unicode.IsControl(r) {
-			return fmt.Errorf("prom label query: %s contains a control character", what)
+			return fmt.Errorf("%s contains a control character", what)
 		}
 	}
 	return nil
 }
+
+// IsLabelName reports whether s is a label name the query layer renders into
+// a matcher: the classic PromQL grammar `[a-zA-Z_][a-zA-Z0-9_]*`, the same
+// rule the label query applies to its az key and filter keys.
+func IsLabelName(s string) bool { return labelNameRe.MatchString(s) }
 
 // render builds the PromQL selector. Matcher order is the family-derived az
 // matcher (when rendered) then filters sorted by key, so two requests that
