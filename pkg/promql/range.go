@@ -266,7 +266,35 @@ func withoutMetricName(m model.Metric) model.Metric {
 // points. NaN equals NaN here, so a store's NaN never reads as a disagreement.
 func samePoints(a, b *model.SampleStream) bool {
 	return slices.EqualFunc(a.Values, b.Values, func(x, y model.SamplePair) bool { return x.Equal(&y) }) &&
-		slices.EqualFunc(a.Histograms, b.Histograms, func(x, y model.SampleHistogramPair) bool { return x.Equal(&y) })
+		slices.EqualFunc(a.Histograms, b.Histograms, sameHistogramPoint)
+}
+
+// sameHistogramPoint compares two histogram points. Unlike
+// model.SampleHistogram.Equal it is nil-safe (a body's `"buckets":[null]`
+// decodes to a nil bucket) and treats NaN as equal to NaN, like the float
+// points above.
+func sameHistogramPoint(x, y model.SampleHistogramPair) bool {
+	if !x.Timestamp.Equal(y.Timestamp) {
+		return false
+	}
+	a, b := x.Histogram, y.Histogram
+	if a == nil || b == nil {
+		return a == b
+	}
+	return sameFloat(a.Count, b.Count) && sameFloat(a.Sum, b.Sum) &&
+		slices.EqualFunc(a.Buckets, b.Buckets, sameBucket)
+}
+
+func sameBucket(a, b *model.HistogramBucket) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Boundaries == b.Boundaries && sameFloat(a.Lower, b.Lower) &&
+		sameFloat(a.Upper, b.Upper) && sameFloat(a.Count, b.Count)
+}
+
+func sameFloat(a, b model.FloatString) bool {
+	return model.SampleValue(a).Equal(model.SampleValue(b))
 }
 
 // withoutNilStreams returns m unchanged when it holds no nil stream, and

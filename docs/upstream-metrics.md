@@ -600,7 +600,7 @@ degrade as in the last column.
 
 | Metric | Graph role | Labels read | Empty vector |
 |---|---|---|---|
-| `kube_pod_info` | `type="pod"` nodes; `pod-to-node` via `node`; `data.ipaddress` from `pod_ip` (`host_ip` is not exported) | `cluster`, `namespace`, `pod`, `uid`, `node`, `pod_ip` | No pods |
+| `kube_pod_info` | `type="pod"` nodes; `pod-to-node` via `node`; `data.ipaddress` from `pod_ip` (`host_ip` is not exported) | `cluster`, `namespace`, `pod`, `uid`, `node`, `pod_ip`; `host_network` only by the [node pod usage lookup](#cadvisor-node-pod-usage-lookup-only) | No pods |
 | `kube_node_info` | `type="node"` nodes | `cluster`, `node` | No K8s nodes |
 | `kube_node_status_addresses{type=~"ExternalIP\|InternalIP"}` | Node `data.ipaddress` — ExternalIP preferred, InternalIP fallback; other address types ignored; duplicate `(cluster, node)` within a type keeps the lexically-smallest address | `cluster`, `node`, `type`, `address` | Node has no `ipaddress` |
 | `kube_node_labels` | Node `labels` (KSM `label_*` keys) | `cluster`, `node`, `label_*` | Node `labels` empty of those keys |
@@ -802,7 +802,23 @@ carry `cluster`, the configured `az` / `env` labels, `node`, `namespace` and
 `interface` itself; `node` comes from the scrape job's relabelling (for
 example `__meta_kubernetes_node_name` to `node`), and `cluster` / `az` / `env`
 from the same external labels the other kubelet series carry. A series missing
-one matches no query. The lookup then reports:
+one matches no query. Three further prerequisites:
+
+- `kube_pod_info` must carry its stock `host_network` label. Without it a
+  host-network pod is not recognised, and the node's interfaces are reported
+  as that pod's network.
+- The series names assume the kubelet's built-in cAdvisor collector. With the
+  `PodAndContainerStatsFromCRI` feature gate on, `/metrics/cadvisor` is served
+  from the container runtime, whose series and labels are unverified: this is
+  an unsupported configuration. CPU and memory misses still surface as
+  `build.ErrNoUsageSeries`, but pod network can go silently empty.
+- The node figures need the root cgroup (`id="/"`) exported with the same
+  relabelling. On some cgroup v2 hosts the root-cgroup memory series is absent
+  or differs from the cgroup v1 figure: an absent one leaves node memory empty
+  while CPU and network still answer, and a differing one is returned as
+  reported.
+
+The lookup then reports:
 
 | Outcome | When |
 |---|---|

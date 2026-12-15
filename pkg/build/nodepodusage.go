@@ -76,7 +76,9 @@ type NodePodUsageRequest struct {
 	// 1 s to MaxNodeUsageMinLookback.
 	MinLookback time.Duration
 	// MaxSeries bounds each usage query's merged result. It counts every pod
-	// name seen over the range, pod churn included. Zero means
+	// name seen over the range, pod churn included, and for the node network
+	// queries every host interface, which on a CNI with one interface per pod
+	// (Calico cali*, Cilium lxc*) is about one per pod name too. Zero means
 	// DefaultNodeUsageMaxSeries; otherwise 1 to promql.DefaultLabelQueryLimit.
 	MaxSeries int
 	// LabelKeys names the az / env labels; the zero value means the defaults.
@@ -400,7 +402,12 @@ const maxSpanSeconds = math.MaxInt64 / int64(time.Second)
 // seconds, so a span past the ~292 years a Duration holds cannot saturate
 // into a smaller count.
 func (r NodePodUsageRequest) validateSpan(lookback time.Duration) error {
+	// End is after Start on a whole-second grid, so the true span is at least
+	// 1 s: a non-positive difference is the subtraction overflowing int64.
 	span := r.End.Unix() - r.Start.Unix()
+	if span <= 0 {
+		return fmt.Errorf("range from %d s to %d s overflows a span in seconds", r.Start.Unix(), r.End.Unix())
+	}
 	if points := span/int64(r.Step/time.Second) + 1; points > MaxNodeUsagePoints {
 		return fmt.Errorf("range spans %d points per series, above the %d bound", points, MaxNodeUsagePoints)
 	}

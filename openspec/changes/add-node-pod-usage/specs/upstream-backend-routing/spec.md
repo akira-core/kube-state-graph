@@ -178,6 +178,36 @@ Every upstream query the server issues SHALL belong to exactly one of seven fixe
 - **WHEN** the table declares one backend serving `ksm` at one URL and another serving `kubelet` at a different URL
 - **THEN** every cAdvisor `container_*` query is sent only to the second URL and never to the first
 
+### Requirement: Concurrency slots are per store and only for upstream calls
+
+The limit SHALL apply per backend: a fan-out instant query SHALL acquire one slot on each store it reaches, independently, and a range query SHALL acquire one slot per selected backend, as "Range queries take a concurrency slot" states. A saturated store SHALL NOT delay queries to a different store. A cache hit or a coalesced wait SHALL NOT hold a slot, and the readiness probe and the outside-retention `up{}` probe SHALL bypass the limit.
+
+#### Scenario: One saturated store does not stall another
+
+- **WHEN** store `zone-a` is saturated and a build issues a query routed only to `zone-b`
+- **THEN** the `zone-b` query is issued without waiting on `zone-a`
+
+#### Scenario: Fan-out acquires one slot per store
+
+- **WHEN** an instant query fans out to two stores
+- **THEN** it acquires one slot on each store, independently of the other
+
+#### Scenario: Range fan-out acquires one slot per backend
+
+- **WHEN** a range query is routed to two backends that name the same store
+- **THEN** it acquires two slots on that store, one per backend
+
+#### Scenario: Cache hits hold no slot
+
+- **WHEN** a query is answered from the query-result cache or by waiting on a coalesced identical miss
+- **THEN** it holds no concurrency slot
+
+#### Scenario: Readiness is not queued behind builds
+
+- **WHEN** a store is saturated by builds
+- **THEN** the readiness probe to that store is issued immediately
+- **AND** the outside-retention `up{}` probe likewise bypasses the limit
+
 ### Requirement: Upstream evaluation timeout follows the caller's deadline
 
 Every upstream instant or range query issued under a context that carries a deadline SHALL send the upstream API's `timeout` parameter, set to the time remaining before that deadline less a 500 ms margin, truncated to whole seconds. When less than one whole second would remain the parameter SHALL be omitted and the context deadline alone SHALL bound the query. A coalesced shared query SHALL derive it from the shared query's own deadline. No per-request share of a store's concurrency slots SHALL be imposed.

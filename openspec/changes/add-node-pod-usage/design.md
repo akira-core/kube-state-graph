@@ -79,7 +79,7 @@ The function has the same shape as `ResolvePodApplication`. `NodePodUsageRequest
 type Range struct { Start, End time.Time; Step time.Duration }
 type RangeQuery struct {
     Query     Query
-    Window    time.Duration // the rollup lookback, at least 1 s
+    Window    time.Duration // the rollup lookback, a whole number of seconds, at least 1 s
     LabelKeys LabelKeys
     Selector  Selector      // az / env / cluster; AZ also selects backends
     Node      string        // required, exactly one node
@@ -89,7 +89,7 @@ type RangeQuery struct {
 
 `Router.QueryRange` works as follows:
 
-1. Validate the request: the query is one of the eight node usage queries, `Node` is non-empty, `Window` is at least 1 s, and the range has a non-zero start and end, end after start and a step of at least 1 s. A failure returns before any upstream call.
+1. Validate the request: the query is one of the eight node usage queries, `Node` is non-empty, `Window` is a whole number of seconds and at least 1 s, and the range has a non-zero start and end, end after start and a step of at least 1 s. A failure returns before any upstream call.
 2. Look the family up with `FamilyOf(Query)`. All eight are `kubelet`, which every valid table serves.
 3. Render the query with `RenderNodeUsage` (D3).
 4. Dispatch through `r.querier(st, az)` into a new `issueRange`, with `az` taken from `Selector.AZ`.
@@ -261,7 +261,7 @@ Validation runs before any query, in this order:
 
 `promql.AlignRange(start, end, step)` floors both instants for callers, in Unix seconds for a whole-second step. For a step below 1 s it returns its inputs unchanged. It never rejects: a pair that flooring makes equal is returned as-is, and the resolver then rejects it as "end not after start".
 
-The number of series is bounded after each leg returns:
+The number of series is bounded after all legs return, in the fixed leg order (D8):
 
 - each usage matrix, after the cross-backend merge, is checked against `MaxSeries`. After `sum by (namespace, pod)` this counts distinct pod names over the whole range, pod churn included;
 - discovery uses `QueryLabels`' own default limit.

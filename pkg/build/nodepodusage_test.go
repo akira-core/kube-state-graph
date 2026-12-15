@@ -18,6 +18,7 @@ import (
 
 	"github.com/akira-core/kube-state-graph/pkg/build"
 	"github.com/akira-core/kube-state-graph/pkg/build/mocks"
+	"github.com/akira-core/kube-state-graph/pkg/internal/testlog"
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
@@ -38,6 +39,8 @@ type usageUpstream struct {
 	rows []map[string]string
 	mats map[promql.Query]model.Matrix
 	errs map[promql.Query]error
+	// labelErr fails the discovery query.
+	labelErr error
 	// block makes every range query wait for its context to end.
 	block bool
 
@@ -53,6 +56,9 @@ func (u *usageUpstream) querier(t *testing.T) *mocks.MockNodeUsageQuerier {
 			u.mu.Lock()
 			u.labels = append(u.labels, req)
 			u.mu.Unlock()
+			if u.labelErr != nil {
+				return nil, u.labelErr
+			}
 			return u.rows, nil
 		}).Maybe()
 	m.EXPECT().QueryRange(mock.Anything, mock.Anything).RunAndReturn(
@@ -193,6 +199,7 @@ func TestResolveNodePodUsage_IssuedQueries(t *testing.T) {
 	assert.Equal(t, usageEnd, lq.At)
 	assert.Equal(t, time.Hour+5*time.Minute, lq.Window, "the range plus one lookback")
 	assert.Equal(t, req.LabelKeys, lq.LabelKeys)
+	assert.Zero(t, lq.Limit, "discovery keeps the label query's default limit")
 
 	require.Len(t, u.ranges, 8)
 	seen := make([]promql.Query, 0, 8)
@@ -282,6 +289,13 @@ func TestResolveNodePodUsage_ValidationOutsideDurationRange(t *testing.T) {
 	require.ErrorIs(t, err, build.ErrInvalidNodePodUsageRequest)
 	assert.Contains(t, err.Error(), "exceeds")
 
+	// A span past int64 seconds wraps negative; it must not pass as short.
+	req = usageRequest()
+	req.Start, req.End = time.Unix(-4_800_000_000_000_000_000, 0), time.Unix(4_800_000_000_000_000_000, 0)
+	_, err = build.ResolveNodePodUsage(t.Context(), mocks.NewMockNodeUsageQuerier(t), req)
+	require.ErrorIs(t, err, build.ErrInvalidNodePodUsageRequest)
+	assert.Contains(t, err.Error(), "overflows")
+
 	u := fullUpstream()
 	early := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)
 	req = usageRequest()
@@ -301,17 +315,30 @@ func TestResolveNodePodUsage_ValidationOrder(t *testing.T) {
 	assert.Contains(t, err.Error(), "minimum lookback")
 }
 
-// Instants with a monotonic reading are compared on the wall clock.
+// Instants with a monotonic reading are compared on the wall clock, and no
+// reading reaches the result or the issued queries.
 func TestResolveNodePodUsage_MonotonicReadingIsDropped(t *testing.T) {
 	u := fullUpstream()
+	// Add keeps the monotonic reading; AlignRange or In would strip it.
 	now := time.Now()
-	start, end := promql.AlignRange(now.Add(-time.Hour), now, time.Minute)
+	end := now.Add(-time.Duration(now.UnixNano() % int64(time.Minute)))
+	start := end.Add(-time.Hour)
+	require.Contains(t, start.String(), "m=", "precondition: the input carries a monotonic reading")
+	require.Contains(t, end.String(), "m=")
+
 	req := usageRequest()
-	req.Start, req.End = start.Add(0), end.Add(0)
+	req.Start, req.End = start, end
 	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
 	require.NoError(t, err)
 	assert.NotContains(t, got.Start.String(), "m=")
+	assert.NotContains(t, got.End.String(), "m=")
+	assert.True(t, got.Start.Equal(start))
 	assert.True(t, got.End.Equal(end))
+	require.Len(t, u.labels, 1)
+	assert.NotContains(t, u.labels[0].At.String(), "m=")
+	require.NotEmpty(t, u.ranges)
+	assert.NotContains(t, u.ranges[0].Range.Start.String(), "m=")
+	assert.NotContains(t, u.ranges[0].Range.End.String(), "m=")
 }
 
 func TestResolveNodePodUsage_PointBoundIsInclusive(t *testing.T) {
@@ -356,26 +383,39 @@ func TestResolveNodePodUsage_UnionOfDiscoveryAndUsage(t *testing.T) {
 	assert.Equal(t, []float64{10}, values(web.MemoryWorkingSetBytes))
 }
 
+// Incarnations that disagree on the host network flag the pod whichever row
+// comes first: the flag is "any row", never "the last row".
 func TestResolveNodePodUsage_DiscoveryRows(t *testing.T) {
-	u := &usageUpstream{
-		rows: []map[string]string{
-			podRow("ns", "p", "u2", false),
-			podRow("ns", "p", "u1", true), // a later incarnation on the host network
-			podRow("ns", "p", "u1", true),
-			podRow("ns", "q", "", false), // no uid: ignored
-		},
-		mats: map[promql.Query]model.Matrix{
-			promql.QContainerCPUUsage:       {podSeries("ns", "p", 1)},
-			promql.QContainerNetworkReceive: {podSeries("ns", "p", 9)},
-		},
+	hostFirst := []map[string]string{
+		podRow("ns", "p", "u1", true),
+		podRow("ns", "p", "u1", true),
+		podRow("ns", "p", "u2", false),
+		podRow("ns", "q", "", false), // no uid: ignored
 	}
-	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
-	require.NoError(t, err)
-	require.Len(t, got.Pods, 1, "a row without a uid creates no pod")
-	p := got.Pods[0]
-	assert.Equal(t, []string{"u1", "u2"}, p.UIDs, "distinct, ascending")
-	assert.True(t, p.HostNetwork, "any incarnation on the host network flags the pod")
-	assert.Empty(t, p.NetworkReceiveBytesPerSecond)
+	hostLast := []map[string]string{
+		podRow("ns", "p", "u2", false),
+		podRow("ns", "q", "", false),
+		podRow("ns", "p", "u1", true),
+		podRow("ns", "p", "u1", true),
+	}
+	for name, rows := range map[string][]map[string]string{"host network first": hostFirst, "host network last": hostLast} {
+		t.Run(name, func(t *testing.T) {
+			u := &usageUpstream{
+				rows: rows,
+				mats: map[promql.Query]model.Matrix{
+					promql.QContainerCPUUsage:       {podSeries("ns", "p", 1)},
+					promql.QContainerNetworkReceive: {podSeries("ns", "p", 9)},
+				},
+			}
+			got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+			require.NoError(t, err)
+			require.Len(t, got.Pods, 1, "a row without a uid creates no pod")
+			p := got.Pods[0]
+			assert.Equal(t, []string{"u1", "u2"}, p.UIDs, "distinct, ascending")
+			assert.True(t, p.HostNetwork, "any incarnation on the host network flags the pod")
+			assert.Empty(t, p.NetworkReceiveBytesPerSecond)
+		})
+	}
 }
 
 func TestResolveNodePodUsage_StreamWithoutPodIsDropped(t *testing.T) {
@@ -466,6 +506,32 @@ func TestResolveNodePodUsage_RootCgroupAbsentDegrades(t *testing.T) {
 	assert.Empty(t, got.NodeUsage.MemoryWorkingSetBytes)
 	assert.Empty(t, got.NodeUsage.Interfaces)
 	assert.Len(t, got.Pods, 2)
+}
+
+// A failed usage leg wins over ErrNoUsageSeries too: the pod is discovered,
+// CPU fails and memory is empty.
+func TestResolveNodePodUsage_QueryFailureWinsOverNoUsageSeries(t *testing.T) {
+	u := &usageUpstream{
+		rows: []map[string]string{podRow("ns", "p", "u1", false)},
+		errs: map[promql.Query]error{promql.QContainerCPUUsage: errors.New("boom")},
+	}
+	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.Error(t, err)
+	require.NotErrorIs(t, err, build.ErrNoUsageSeries)
+	require.NotErrorIs(t, err, build.ErrNodeNotObserved)
+	assert.Contains(t, err.Error(), string(promql.QContainerCPUUsage))
+}
+
+// A failed discovery query fails the request and says it was discovery.
+func TestResolveNodePodUsage_DiscoveryFailureFailsTheRequest(t *testing.T) {
+	u := fullUpstream()
+	u.labelErr = errors.New("boom")
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.Error(t, err)
+	require.NotErrorIs(t, err, build.ErrNodeNotObserved)
+	assert.Contains(t, err.Error(), "pod discovery")
+	assert.Contains(t, err.Error(), "boom")
+	assert.Empty(t, got.Pods)
 }
 
 // A query error wins over every empty-data outcome and names the query.
@@ -667,4 +733,28 @@ func TestResolveNodePodUsage_SelfMetricNamesAreFixed(t *testing.T) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	assert.Equal(t, want, c.names)
+}
+
+// A zone no backend declares reads nothing: through a real Router every leg
+// is empty with a Warn, so the request ends as ErrNodeNotObserved.
+func TestResolveNodePodUsage_UndeclaredZoneIsNotObserved(t *testing.T) {
+	buf := testlog.Capture(t)
+	tbl, err := promql.NewTable([]promql.Backend{
+		promql.NewBackend("zone-a", "http://vm-a:8428", promql.Families, []string{"zone-a"}, "", ""),
+	})
+	require.NoError(t, err)
+	c := &namingClient{names: map[string]int{}}
+	router, err := promql.NewRouter(tbl, nil, func(promql.Backend) (promql.Querier, error) { return c, nil })
+	require.NoError(t, err)
+
+	req := usageRequest()
+	req.AZ = "zone-z"
+	_, err = build.ResolveNodePodUsage(t.Context(), router, req)
+	require.ErrorIs(t, err, build.ErrNodeNotObserved)
+	c.mu.Lock()
+	assert.Empty(t, c.names, "no backend was asked")
+	c.mu.Unlock()
+	out := buf.String()
+	assert.Contains(t, out, "level=WARN")
+	assert.Contains(t, out, "zone-z")
 }

@@ -406,9 +406,10 @@ const (
 	// FamilyKSM is every kube-state-metrics `kube_*` series — pod, node,
 	// claim, Service, EndpointSlice, owner and controller-annotation.
 	FamilyKSM Family = "ksm"
-	// FamilyKubelet is the kubelet volume-stats pair. Separate from KSM
-	// because it is a different exporter with its own scrape job, which a
-	// deployment may route elsewhere.
+	// FamilyKubelet is the kubelet volume-stats pair plus the eight cAdvisor
+	// queries of the node pod usage range path (four per pod, four on the
+	// root cgroup). Separate from KSM because it is a different exporter with
+	// its own scrape jobs, which a deployment may route elsewhere.
 	FamilyKubelet Family = "kubelet"
 	// FamilyHarvest is every NetApp Harvest series. This is the split the
 	// routing capability exists for: ONTAP metrics commonly land in their own

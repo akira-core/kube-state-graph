@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -179,6 +180,40 @@ func TestMergeMatrices_HistogramDisagreementCounts(t *testing.T) {
 	assert.Zero(t, conflicts)
 }
 
+// A histogram point is compared nil-safely (a body's "buckets":[null] decodes
+// to a nil bucket) and with NaN equal to NaN, as float points are.
+func TestMergeMatrices_HistogramCompareIsNilSafeAndNaNEqual(t *testing.T) {
+	withBuckets := func(b ...*model.HistogramBucket) *model.SampleStream {
+		return &model.SampleStream{
+			Metric:     model.Metric{"pod": "p"},
+			Histograms: []model.SampleHistogramPair{{Timestamp: 0, Histogram: &model.SampleHistogram{Count: 1, Buckets: b}}},
+		}
+	}
+	bucket := &model.HistogramBucket{Boundaries: 0, Lower: 0, Upper: 1, Count: 1}
+	var conflicts int
+	require.NotPanics(t, func() {
+		_, conflicts = mergeMatrices([]model.Matrix{{withBuckets(nil)}, {withBuckets(bucket)}})
+	})
+	assert.Equal(t, 1, conflicts, "a nil bucket differs from a real one")
+	_, conflicts = mergeMatrices([]model.Matrix{{withBuckets(nil)}, {withBuckets(nil)}})
+	assert.Zero(t, conflicts)
+
+	nilHist := &model.SampleStream{Metric: model.Metric{"pod": "p"}, Histograms: []model.SampleHistogramPair{{Timestamp: 0}}}
+	require.NotPanics(t, func() {
+		_, conflicts = mergeMatrices([]model.Matrix{{nilHist}, {withBuckets(bucket)}})
+	})
+	assert.Equal(t, 1, conflicts)
+
+	nan := func() *model.SampleStream {
+		return &model.SampleStream{
+			Metric:     model.Metric{"pod": "p"},
+			Histograms: []model.SampleHistogramPair{{Timestamp: 0, Histogram: &model.SampleHistogram{Count: 1, Sum: model.FloatString(math.NaN())}}},
+		}
+	}
+	_, conflicts = mergeMatrices([]model.Matrix{{nan()}, {nan()}})
+	assert.Zero(t, conflicts, "NaN equals NaN in a histogram too")
+}
+
 func TestMergeMatrices_SinglePartAsIs(t *testing.T) {
 	a := model.Matrix{stream(map[string]string{"pod": "p"}, 1)}
 	got, _ := mergeMatrices([]model.Matrix{nil, a, {}})
@@ -313,6 +348,35 @@ func TestQueryRange_ClientSeesTheFixedName(t *testing.T) {
 	fa.mu.Lock()
 	defer fa.mu.Unlock()
 	assert.Equal(t, []string{"container_cpu_usage_seconds_total", "node_root_cpu_usage", "node_root_network_transmit"}, fa.names)
+}
+
+// With ksm and kubelet on separate stores, every cAdvisor range query reaches
+// the kubelet store only.
+func TestQueryRange_FollowsTheKubeletFamily(t *testing.T) {
+	tbl, err := NewTable([]Backend{
+		be("ksm", "http://vm-ksm:8428", []Family{FamilyKSM, FamilyHarvest, FamilyServiceGraph, FamilyProbe, FamilyAlerts, FamilyAppMeta}),
+		be("kubelet", "http://vm-kubelet:8428", []Family{FamilyKubelet}),
+	})
+	require.NoError(t, err)
+	ksm, kubelet := &fakeRangeBackend{}, &fakeRangeBackend{}
+	r := routerWithQueriers(t, tbl, map[string]Querier{"ksm": ksm, "kubelet": kubelet}, nil)
+	queries := []Query{
+		QContainerCPUUsage, QContainerMemoryWorkingSet, QContainerNetworkReceive, QContainerNetworkTransmit,
+		QNodeRootCPUUsage, QNodeRootMemoryWorkingSet, QNodeRootNetworkReceive, QNodeRootNetworkTransmit,
+	}
+	for _, q := range queries {
+		req := cpuRangeQuery()
+		req.Query = q
+		req.Selector = Selector{}
+		_, err := r.QueryRange(t.Context(), req)
+		require.NoError(t, err, q)
+	}
+	ksm.mu.Lock()
+	defer ksm.mu.Unlock()
+	kubelet.mu.Lock()
+	defer kubelet.mu.Unlock()
+	assert.Zero(t, ksm.calls, "no cAdvisor query reaches the ksm store")
+	assert.Equal(t, len(queries), kubelet.calls)
 }
 
 func TestQueryRange_ClientWithoutRangeSupport(t *testing.T) {

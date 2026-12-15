@@ -3,6 +3,7 @@ package integration
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,10 +52,19 @@ const usageLabels = `cluster="c1",az="zone-a",env="prod"`
 // counter writes one counter series rising by perSecond, sampled every scrape
 // from from to to inclusive, starting at base.
 func counter(b *strings.Builder, metric, labels string, perSecond, base float64, from, to time.Time) {
+	counterEvery(b, metric, labels, perSecond, base, from, to, scrape)
+}
+
+// counterEvery is counter at another scrape interval; a sample at any of
+// missed is left out, as a failed scrape would be, while the counter keeps
+// rising.
+func counterEvery(b *strings.Builder, metric, labels string, perSecond, base float64, from, to time.Time, every time.Duration, missed ...time.Time) {
 	v := base
-	for t := from; !t.After(to); t = t.Add(scrape) {
-		fmt.Fprintf(b, "%s{%s,%s} %g %d\n", metric, usageLabels, labels, v, t.UnixMilli())
-		v += perSecond * scrape.Seconds()
+	for t := from; !t.After(to); t = t.Add(every) {
+		if !slices.ContainsFunc(missed, t.Equal) {
+			fmt.Fprintf(b, "%s{%s,%s} %g %d\n", metric, usageLabels, labels, v, t.UnixMilli())
+		}
+		v += perSecond * every.Seconds()
 	}
 }
 
@@ -189,8 +199,14 @@ func (s *nodePodUsageSuite) TestStopAndRestart() {
 	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="stopper",container="app",id="/s/app"`, 0.5, 0, from, stopAt)
 	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="restarter",container="app",id="/r/app-1"`, 0.5, 5000, from, restartAt)
 	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="restarter",container="app",id="/r/app-2"`, 0.5, 0, restartAt.Add(scrape), to)
+	// Memory of the same restart: 100 B before, 80 B after, beside a 10 B
+	// sidecar. The larger incarnation counts once, never both summed.
+	gauge(&b, "container_memory_working_set_bytes", node+`,namespace="ns",pod="restarter",container="app",id="/r/app-1"`, 100, from, restartAt)
+	gauge(&b, "container_memory_working_set_bytes", node+`,namespace="ns",pod="restarter",container="app",id="/r/app-2"`, 80, restartAt.Add(scrape), to)
+	gauge(&b, "container_memory_working_set_bytes", node+`,namespace="ns",pod="restarter",container="side",id="/r/side"`, 10, from, to)
 	s.ingest(&b,
 		`container_cpu_usage_seconds_total{node="worker-b",id="/r/app-2"}`,
+		`container_memory_working_set_bytes{node="worker-b",id="/r/app-2"}`,
 		`last_over_time(kube_pod_info{node="worker-b",pod="stopper"}[1h])`,
 	)
 
@@ -216,11 +232,76 @@ func (s *nodePodUsageSuite) TestStopAndRestart() {
 		}
 	}
 	s.Positive(overlap, "VictoriaMetrics overlaps the two incarnations within one lookback")
+
+	s.Require().NotEmpty(restarter.MemoryWorkingSetBytes)
+	peak := 0.0
+	for _, p := range restarter.MemoryWorkingSetBytes {
+		s.LessOrEqual(p.Value, 110.0, "the larger incarnation plus the sidecar at %s, never both incarnations", p.At)
+		s.GreaterOrEqual(p.Value, 90.0, "the later incarnation plus the sidecar at %s", p.At)
+		peak = max(peak, p.Value)
+	}
+	s.InDelta(110.0, peak, 1e-6, "before the restart the pod reads 100 B + 10 B")
+}
+
+// Two application containers of one pod are summed, and a recreated sandbox
+// (a new cgroup id whose counter starts again from 0) adds no counter jump:
+// at most both sandboxes' rates for one lookback.
+func (s *nodePodUsageSuite) TestContainersAndSandboxRecreation() {
+	from, to := usageStart.Add(-5*time.Minute), usageEnd
+	recreateAt := usageStart.Add(15 * time.Minute)
+	var b strings.Builder
+	node := `node="worker-d"`
+	gauge(&b, "kube_pod_info", node+`,namespace="ns",pod="duo",uid="u-d",host_network="false"`, 1, from, to)
+	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="duo",container="app",id="/d/app"`, 0.25, 0, from, to)
+	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="duo",container="side",id="/d/side"`, 0.5, 0, from, to)
+	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="duo",container="",id="/d/sb-1",interface="eth0"`, 100, 1e9, from, recreateAt)
+	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="duo",container="",id="/d/sb-2",interface="eth0"`, 100, 0, recreateAt.Add(scrape), to)
+	s.ingest(&b,
+		`container_cpu_usage_seconds_total{node="worker-d",id="/d/side"}`,
+		`container_network_receive_bytes_total{node="worker-d",id="/d/sb-2"}`,
+	)
+
+	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-d"))
+	s.Require().NoError(err)
+	s.Require().Len(got.Pods, 1)
+	duo := got.Pods[0]
+	approxAll(s, duo.CPUCores, 0.75, "two containers summed")
+	s.Len(duo.CPUCores, 31)
+
+	s.Require().NotEmpty(duo.NetworkReceiveBytesPerSecond)
+	for _, p := range duo.NetworkReceiveBytesPerSecond {
+		s.LessOrEqual(p.Value, 200.0+1e-6, "at most both sandboxes' rates at %s, never a counter jump", p.At)
+		if !p.At.After(recreateAt) || p.At.After(recreateAt.Add(2*time.Minute)) {
+			s.InDelta(100.0, p.Value, 1e-6, "one sandbox at %s", p.At)
+		}
+	}
+}
+
+// Under a one-minute cAdvisor scrape, one scrape missed, the default 2 m
+// lookback still gives a point at every step: VictoriaMetrics' rate reads the
+// last sample before each window.
+func (s *nodePodUsageSuite) TestOneMinuteScrape() {
+	from, to := usageStart.Add(-5*time.Minute), usageEnd
+	var b strings.Builder
+	node := `node="worker-e"`
+	gauge(&b, "kube_pod_info", node+`,namespace="ns",pod="slow",uid="u-e",host_network="false"`, 1, from, to)
+	counterEvery(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="slow",container="app",id="/e/app"`,
+		0.5, 0, from, to, time.Minute, usageStart.Add(10*time.Minute))
+	s.ingest(&b, `container_cpu_usage_seconds_total{node="worker-e",id="/e/app"}`)
+
+	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-e"))
+	s.Require().NoError(err)
+	s.Require().Len(got.Pods, 1)
+	slow := got.Pods[0]
+	s.Len(slow.CPUCores, 31, "a point at every step of [start, end]")
+	approxAll(s, slow.CPUCores, 0.5, "one-minute scrape")
 }
 
 // A pod whose last samples, 30 s apart, fall 1 minute before start is still
 // discovered with its UIDs and host-network flag, and its rate has a point at
-// start: the default 2 m lookback reaches back over both samples.
+// start: the default 2 m lookback reaches back over both samples. A
+// host-network pod that left the same way keeps its flag, so its network
+// (the node's NIC) is withheld.
 func (s *nodePodUsageSuite) TestPodThatLeftJustBeforeStart() {
 	from, last := usageStart.Add(-10*time.Minute), usageStart.Add(-time.Minute)
 	var b strings.Builder
@@ -228,15 +309,26 @@ func (s *nodePodUsageSuite) TestPodThatLeftJustBeforeStart() {
 	gauge(&b, "kube_pod_info", node+`,namespace="ns",pod="leaver",uid="u-l",host_network="false"`, 1, from, last)
 	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="leaver",container="app",id="/l/app"`, 0.5, 0, from, last)
 	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="leaver",container="",id="/l",interface="eth0"`, 100, 0, from, last)
+	gauge(&b, "kube_pod_info", node+`,namespace="ns",pod="host-leaver",uid="u-h",host_network="true"`, 1, from, last)
+	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="host-leaver",container="app",id="/h/app"`, 0.25, 0, from, last)
+	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="host-leaver",container="",id="/h",interface="eth0"`, 5000, 0, from, last)
 	s.ingest(&b,
 		`last_over_time(kube_pod_info{node="worker-c",pod="leaver"}[1h])`,
+		`last_over_time(kube_pod_info{node="worker-c",pod="host-leaver"}[1h])`,
 		`last_over_time(container_network_receive_bytes_total{node="worker-c",pod="leaver"}[1h])`,
+		`last_over_time(container_network_receive_bytes_total{node="worker-c",pod="host-leaver"}[1h])`,
 	)
 
 	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-c"))
 	s.Require().NoError(err)
-	s.Require().Len(got.Pods, 1)
-	p := got.Pods[0]
+	s.Require().Len(got.Pods, 2)
+	h, p := got.Pods[0], got.Pods[1]
+	s.Equal("host-leaver", h.Pod)
+	s.Equal([]string{"u-h"}, h.UIDs)
+	s.True(h.HostNetwork, "the flag of a row that ended before start is kept")
+	s.Empty(h.NetworkReceiveBytesPerSecond, "host network withheld")
+	approxAll(s, h.CPUCores, 0.25, "host-leaver cpu")
+
 	s.Equal("leaver", p.Pod)
 	s.Equal([]string{"u-l"}, p.UIDs)
 	s.False(p.HostNetwork)
