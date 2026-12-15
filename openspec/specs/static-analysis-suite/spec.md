@@ -250,7 +250,7 @@ Every `uses:` in `.github/workflows/` that names an action SHALL reference a ful
 
 #### Scenario: A re-pushed tag does not change the build
 
-- **WHEN** an upstream re-pushes `golang:1.27.4-alpine` or `gcr.io/distroless/cc:nonroot`
+- **WHEN** an upstream re-pushes `golang:1.27.5-alpine` or `gcr.io/distroless/cc:nonroot`
 - **THEN** the server image build still resolves the pinned digest
 
 #### Scenario: A base-image bump is built before merge

@@ -26,7 +26,7 @@
 
 - [x] 5.1 Add a VictoriaMetrics integration test with timestamped cAdvisor and `kube_pod_info` fixtures: rate values, a series that stops, a container restart (pinning the overlap value), a sandbox-only network series, a host-network pod and root-cgroup series on `eth0` and a `cali*` interface; verify `go test ./internal/integration/ -run NodePodUsage` passes with Docker
 - [x] 5.2 Update `docs/upstream-metrics.md`, `docs/upstream-backend-routing.md`, `README.md`, `README.zh-tw.md`, `docs/BREAKING.md`, `CLAUDE.md` and `.claude/rules/upstream-queries.md` per the design's Migration Plan; verify `make check-docs` passes and each file names the range path where the guard order is stated
-- [ ] 5.3 Run `make ci`; verify lint, vuln, tests, docs drift and mocks drift all pass
+- [x] 5.3 Run `make ci`; verify lint, vuln, tests, docs drift and mocks drift all pass
 
 ## Workflow follow-up
 

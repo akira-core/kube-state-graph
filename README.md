@@ -507,9 +507,12 @@ inside a build. The parser bounds — at most 100 distinct values of each
 selector parameter, the root chunk caps — apply in-process too.
 
 Importing the module raises your own requirements to its `go.mod` floors
-(`prometheus/client_golang` v1.25, `go.opentelemetry.io/otel` v1.47,
-`istio.io/api` v1.32). The `go` directive stays at 1.26.0 and `pkg/` is built
-and tested on Go 1.27.1. If your code calls the Prometheus `v1.API` itself,
+(`go 1.27.1`, `prometheus/client_golang` v1.25, `go.opentelemetry.io/otel`
+v1.47, `k8s.io/*` v0.37), and `pkg/` is built and tested on Go 1.27.1. If you
+link `pkg/route`, downgrade `istio.io/api` explicitly to the pseudo-version
+`istio.io/istio` is built against (`go get istio.io/api@v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80`):
+minimum-version selection keeps the v1.32.x your module already requires, and
+`istio.io/istio` does not compile with it. If your code calls the Prometheus `v1.API` itself,
 note that `client_golang` v1.25 added an `Infos` return to `Query`,
 `QueryRange`, `LabelNames`, `LabelValues` and `Series` — see
 [`docs/BREAKING.md`](docs/BREAKING.md).
@@ -554,7 +557,7 @@ make doctor         # verify toolchain (go, golangci-lint, govulncheck, mockery,
 make init-hooks     # (optional) install the pre-commit (gofmt + golangci-lint + quick tests) and pre-push (make ci) hooks
 ```
 
-Required: Go 1.26+. The toolchain pinned in `go.mod` (currently `go1.27.4`)
+Required: Go 1.27.1+. The toolchain pinned in `go.mod` (currently `go1.27.5`)
 will be auto-fetched by Go on first build.
 
 ### Day-to-day commands
