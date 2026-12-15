@@ -233,19 +233,24 @@ func (s *nodePodUsageSuite) TestStopAndRestart() {
 	}
 	s.Positive(overlap, "VictoriaMetrics overlaps the two incarnations within one lookback")
 
+	// While a lookback still holds the first incarnation's last sample the
+	// container reads its larger value (100 B); afterwards the later one (80 B).
+	// Never both summed (190 B), never the smaller during the overlap.
 	s.Require().NotEmpty(restarter.MemoryWorkingSetBytes)
-	peak := 0.0
 	for _, p := range restarter.MemoryWorkingSetBytes {
-		s.LessOrEqual(p.Value, 110.0, "the larger incarnation plus the sidecar at %s, never both incarnations", p.At)
-		s.GreaterOrEqual(p.Value, 90.0, "the later incarnation plus the sidecar at %s", p.At)
-		peak = max(peak, p.Value)
+		if p.At.After(restartAt.Add(time.Minute)) {
+			s.InDelta(90.0, p.Value, 1e-6, "the later incarnation plus the sidecar at %s", p.At)
+		} else {
+			s.InDelta(110.0, p.Value, 1e-6, "the larger incarnation plus the sidecar at %s", p.At)
+		}
 	}
-	s.InDelta(110.0, peak, 1e-6, "before the restart the pod reads 100 B + 10 B")
 }
 
 // Two application containers of one pod are summed, and a recreated sandbox
-// (a new cgroup id whose counter starts again from 0) adds no counter jump:
-// at most both sandboxes' rates for one lookback.
+// (a new cgroup id with its own counter) adds no counter jump: at most both
+// sandboxes' rates for one lookback, never less than the live one's. The
+// later sandbox's counter starts higher, so summing the counters before
+// taking a rate would read the jump.
 func (s *nodePodUsageSuite) TestContainersAndSandboxRecreation() {
 	from, to := usageStart.Add(-5*time.Minute), usageEnd
 	recreateAt := usageStart.Add(15 * time.Minute)
@@ -254,8 +259,8 @@ func (s *nodePodUsageSuite) TestContainersAndSandboxRecreation() {
 	gauge(&b, "kube_pod_info", node+`,namespace="ns",pod="duo",uid="u-d",host_network="false"`, 1, from, to)
 	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="duo",container="app",id="/d/app"`, 0.25, 0, from, to)
 	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="duo",container="side",id="/d/side"`, 0.5, 0, from, to)
-	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="duo",container="",id="/d/sb-1",interface="eth0"`, 100, 1e9, from, recreateAt)
-	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="duo",container="",id="/d/sb-2",interface="eth0"`, 100, 0, recreateAt.Add(scrape), to)
+	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="duo",container="",id="/d/sb-1",interface="eth0"`, 100, 0, from, recreateAt)
+	counter(&b, "container_network_receive_bytes_total", node+`,namespace="ns",pod="duo",container="",id="/d/sb-2",interface="eth0"`, 100, 1e9, recreateAt.Add(scrape), to)
 	s.ingest(&b,
 		`container_cpu_usage_seconds_total{node="worker-d",id="/d/side"}`,
 		`container_network_receive_bytes_total{node="worker-d",id="/d/sb-2"}`,
@@ -271,6 +276,7 @@ func (s *nodePodUsageSuite) TestContainersAndSandboxRecreation() {
 	s.Require().NotEmpty(duo.NetworkReceiveBytesPerSecond)
 	for _, p := range duo.NetworkReceiveBytesPerSecond {
 		s.LessOrEqual(p.Value, 200.0+1e-6, "at most both sandboxes' rates at %s, never a counter jump", p.At)
+		s.GreaterOrEqual(p.Value, 100.0-1e-6, "at least the live sandbox's rate at %s", p.At)
 		if !p.At.After(recreateAt) || p.At.After(recreateAt.Add(2*time.Minute)) {
 			s.InDelta(100.0, p.Value, 1e-6, "one sandbox at %s", p.At)
 		}

@@ -402,11 +402,17 @@ const maxSpanSeconds = math.MaxInt64 / int64(time.Second)
 // seconds, so a span past the ~292 years a Duration holds cannot saturate
 // into a smaller count.
 func (r NodePodUsageRequest) validateSpan(lookback time.Duration) error {
-	// End is after Start on a whole-second grid, so the true span is at least
-	// 1 s: a non-positive difference is the subtraction overflowing int64.
-	span := r.End.Unix() - r.Start.Unix()
+	// time.Time.After counts from year 1 and can disagree with Unix seconds
+	// near the int64 extremes, so order the Unix seconds themselves. Once
+	// end is after start, a non-positive difference is the subtraction
+	// overflowing int64.
+	s, e := r.Start.Unix(), r.End.Unix()
+	if e <= s {
+		return fmt.Errorf("end %d s is not after start %d s in Unix seconds", e, s)
+	}
+	span := e - s
 	if span <= 0 {
-		return fmt.Errorf("range from %d s to %d s overflows a span in seconds", r.Start.Unix(), r.End.Unix())
+		return fmt.Errorf("range from %d s to %d s overflows a span in seconds", s, e)
 	}
 	if points := span/int64(r.Step/time.Second) + 1; points > MaxNodeUsagePoints {
 		return fmt.Errorf("range spans %d points per series, above the %d bound", points, MaxNodeUsagePoints)

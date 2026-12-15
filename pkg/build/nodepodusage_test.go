@@ -296,6 +296,18 @@ func TestResolveNodePodUsage_ValidationOutsideDurationRange(t *testing.T) {
 	require.ErrorIs(t, err, build.ErrInvalidNodePodUsageRequest)
 	assert.Contains(t, err.Error(), "overflows")
 
+	// Past the year-1 offset Go's own ordering wraps: End.After(Start) holds
+	// while the Unix seconds run backwards. Neither may reach a query.
+	for _, end := range []int64{math.MinInt64, math.MinInt64 + 60} {
+		req = usageRequest()
+		req.Step = time.Second
+		req.Start, req.End = time.Unix(math.MaxInt64, 0), time.Unix(end, 0)
+		require.True(t, req.End.After(req.Start), "precondition: Go orders these the wrong way round")
+		_, err = build.ResolveNodePodUsage(t.Context(), mocks.NewMockNodeUsageQuerier(t), req)
+		require.ErrorIs(t, err, build.ErrInvalidNodePodUsageRequest)
+		assert.Contains(t, err.Error(), "not after start")
+	}
+
 	u := fullUpstream()
 	early := time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC)
 	req = usageRequest()
@@ -755,6 +767,7 @@ func TestResolveNodePodUsage_UndeclaredZoneIsNotObserved(t *testing.T) {
 	assert.Empty(t, c.names, "no backend was asked")
 	c.mu.Unlock()
 	out := buf.String()
-	assert.Contains(t, out, "level=WARN")
 	assert.Contains(t, out, "zone-z")
+	assert.Contains(t, out, "family=kubelet", "the range legs warn, not only discovery")
+	assert.Equal(t, 9, strings.Count(out, "level=WARN"), "one Warn for discovery and one per usage leg")
 }

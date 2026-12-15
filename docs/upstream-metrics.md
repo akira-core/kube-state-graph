@@ -810,8 +810,9 @@ one matches no query. Three further prerequisites:
 - The series names assume the kubelet's built-in cAdvisor collector. With the
   `PodAndContainerStatsFromCRI` feature gate on, `/metrics/cadvisor` is served
   from the container runtime, whose series and labels are unverified: this is
-  an unsupported configuration. CPU and memory misses still surface as
-  `build.ErrNoUsageSeries`, but pod network can go silently empty.
+  an unsupported configuration. A miss of both pod CPU and pod memory surfaces
+  as `build.ErrNoUsageSeries`; a miss of only one of them, or of pod network,
+  goes silently empty.
 - The node figures need the root cgroup (`id="/"`) exported with the same
   relabelling. On some cgroup v2 hosts the root-cgroup memory series is absent
   or differs from the cgroup v1 figure: an absent one leaves node memory empty

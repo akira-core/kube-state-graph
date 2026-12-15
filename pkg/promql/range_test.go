@@ -214,6 +214,40 @@ func TestMergeMatrices_HistogramCompareIsNilSafeAndNaNEqual(t *testing.T) {
 	assert.Zero(t, conflicts, "NaN equals NaN in a histogram too")
 }
 
+// Every field of a histogram point takes part in the comparison: a pair that
+// differs in one field alone is a disagreement, and NaN in any float field
+// equals NaN.
+func TestMergeMatrices_HistogramFieldsCompared(t *testing.T) {
+	nan := model.FloatString(math.NaN())
+	point := func(edit func(*model.SampleHistogramPair, *model.HistogramBucket)) *model.SampleStream {
+		b := &model.HistogramBucket{Boundaries: 0, Lower: 0, Upper: 1, Count: 1}
+		p := model.SampleHistogramPair{Timestamp: 0, Histogram: &model.SampleHistogram{Count: 1, Sum: 1, Buckets: model.HistogramBuckets{b}}}
+		if edit != nil {
+			edit(&p, b)
+		}
+		return &model.SampleStream{Metric: model.Metric{"pod": "p"}, Histograms: []model.SampleHistogramPair{p}}
+	}
+	differ := map[string]func(*model.SampleHistogramPair, *model.HistogramBucket){
+		"timestamp":         func(p *model.SampleHistogramPair, _ *model.HistogramBucket) { p.Timestamp = 1 },
+		"count":             func(p *model.SampleHistogramPair, _ *model.HistogramBucket) { p.Histogram.Count = 2 },
+		"sum":               func(p *model.SampleHistogramPair, _ *model.HistogramBucket) { p.Histogram.Sum = 2 },
+		"bucket boundaries": func(_ *model.SampleHistogramPair, b *model.HistogramBucket) { b.Boundaries = 1 },
+		"bucket lower":      func(_ *model.SampleHistogramPair, b *model.HistogramBucket) { b.Lower = 0.5 },
+		"bucket upper":      func(_ *model.SampleHistogramPair, b *model.HistogramBucket) { b.Upper = 2 },
+		"bucket count":      func(_ *model.SampleHistogramPair, b *model.HistogramBucket) { b.Count = 2 },
+	}
+	for name, edit := range differ {
+		_, conflicts := mergeMatrices([]model.Matrix{{point(nil)}, {point(edit)}})
+		assert.Equal(t, 1, conflicts, "a pair differing in %s alone", name)
+	}
+	nanEverywhere := func(p *model.SampleHistogramPair, b *model.HistogramBucket) {
+		p.Histogram.Count, p.Histogram.Sum = nan, nan
+		b.Lower, b.Upper, b.Count = nan, nan, nan
+	}
+	_, conflicts := mergeMatrices([]model.Matrix{{point(nanEverywhere)}, {point(nanEverywhere)}})
+	assert.Zero(t, conflicts, "NaN equals NaN in every float field")
+}
+
 func TestMergeMatrices_SinglePartAsIs(t *testing.T) {
 	a := model.Matrix{stream(map[string]string{"pod": "p"}, 1)}
 	got, _ := mergeMatrices([]model.Matrix{nil, a, {}})
