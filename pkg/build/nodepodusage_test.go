@@ -1,0 +1,510 @@
+package build_test
+
+import (
+	"context"
+	"errors"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/common/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/akira-core/kube-state-graph/pkg/build"
+	"github.com/akira-core/kube-state-graph/pkg/build/mocks"
+	"github.com/akira-core/kube-state-graph/pkg/promql"
+)
+
+var (
+	usageStart = time.Date(2026, 9, 15, 11, 0, 0, 0, time.UTC)
+	usageEnd   = usageStart.Add(time.Hour)
+)
+
+func usageRequest() build.NodePodUsageRequest {
+	return build.NodePodUsageRequest{
+		Cluster: "c1", AZ: "a", Env: "prod", Node: "n1",
+		Start: usageStart, End: usageEnd, Step: time.Minute,
+	}
+}
+
+// usageUpstream is the canned upstream a test drives the generated mock with.
+type usageUpstream struct {
+	rows []map[string]string
+	mats map[promql.Query]model.Matrix
+	errs map[promql.Query]error
+	// block makes every range query wait for its context to end.
+	block bool
+
+	mu     sync.Mutex
+	labels []promql.LabelQuery
+	ranges []promql.RangeQuery
+}
+
+func (u *usageUpstream) querier(t *testing.T) *mocks.MockNodeUsageQuerier {
+	m := mocks.NewMockNodeUsageQuerier(t)
+	m.EXPECT().QueryLabels(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req promql.LabelQuery) ([]map[string]string, error) {
+			u.mu.Lock()
+			u.labels = append(u.labels, req)
+			u.mu.Unlock()
+			return u.rows, nil
+		}).Maybe()
+	m.EXPECT().QueryRange(mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, req promql.RangeQuery) (model.Matrix, error) {
+			u.mu.Lock()
+			u.ranges = append(u.ranges, req)
+			u.mu.Unlock()
+			if u.block {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			if err := u.errs[req.Query]; err != nil {
+				return nil, err
+			}
+			return u.mats[req.Query], nil
+		}).Maybe()
+	return m
+}
+
+func podRow(ns, pod, uid string, hostNetwork bool) map[string]string {
+	hn := "false"
+	if hostNetwork {
+		hn = "true"
+	}
+	return map[string]string{"namespace": ns, "pod": pod, "uid": uid, "host_network": hn, "node": "n1"}
+}
+
+func series(labels map[string]string, values ...float64) *model.SampleStream {
+	s := &model.SampleStream{Metric: model.Metric{}}
+	for k, v := range labels {
+		s.Metric[model.LabelName(k)] = model.LabelValue(v)
+	}
+	for i, v := range values {
+		at := usageStart.Add(time.Duration(i) * time.Minute)
+		s.Values = append(s.Values, model.SamplePair{Timestamp: model.TimeFromUnixNano(at.UnixNano()), Value: model.SampleValue(v)})
+	}
+	return s
+}
+
+func podSeries(ns, pod string, values ...float64) *model.SampleStream {
+	return series(map[string]string{"namespace": ns, "pod": pod}, values...)
+}
+
+func ifaceSeries(iface string, values ...float64) *model.SampleStream {
+	return series(map[string]string{"node": "n1", "interface": iface}, values...)
+}
+
+func nodeSeries(values ...float64) *model.SampleStream {
+	return series(map[string]string{"node": "n1"}, values...)
+}
+
+func values(points []build.UsagePoint) []float64 {
+	out := make([]float64, len(points))
+	for i, p := range points {
+		out[i] = p.Value
+	}
+	return out
+}
+
+// fullUpstream is a node with one ordinary pod, one host-network pod, node
+// series on two interfaces and a transmit series on one of them only.
+func fullUpstream() *usageUpstream {
+	return &usageUpstream{
+		rows: []map[string]string{
+			podRow("shop", "web", "u1", false),
+			podRow("kube-system", "kube-proxy-x", "u2", true),
+		},
+		mats: map[promql.Query]model.Matrix{
+			promql.QContainerCPUUsage:         {podSeries("shop", "web", 0.5, 0.5), podSeries("kube-system", "kube-proxy-x", 0.1)},
+			promql.QContainerMemoryWorkingSet: {podSeries("shop", "web", 100), podSeries("kube-system", "kube-proxy-x", 50)},
+			promql.QContainerNetworkReceive:   {podSeries("shop", "web", 150), podSeries("kube-system", "kube-proxy-x", 9999)},
+			promql.QContainerNetworkTransmit:  {podSeries("shop", "web", 30), podSeries("kube-system", "kube-proxy-x", 9999)},
+			promql.QNodeRootCPUUsage:          {nodeSeries(2.0)},
+			promql.QNodeRootMemoryWorkingSet:  {nodeSeries(4096)},
+			promql.QNodeRootNetworkReceive:    {ifaceSeries("eth0", 1000), ifaceSeries("cali1234", 400)},
+			promql.QNodeRootNetworkTransmit:   {ifaceSeries("eth0", 800)},
+		},
+	}
+}
+
+func TestResolveNodePodUsage_AssemblesPodsAndNode(t *testing.T) {
+	u := fullUpstream()
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+
+	assert.Equal(t, "a-prod-c1", got.Cluster)
+	assert.Equal(t, "n1", got.Node)
+	assert.Equal(t, usageStart, got.Start)
+	assert.Equal(t, usageEnd, got.End)
+	assert.Equal(t, time.Minute, got.Step)
+	assert.Equal(t, 2*time.Minute, got.Lookback)
+
+	require.Len(t, got.Pods, 2)
+	proxy, web := got.Pods[0], got.Pods[1]
+	assert.Equal(t, "kube-system/kube-proxy-x", proxy.Namespace+"/"+proxy.Pod, "ordered by namespace")
+	assert.True(t, proxy.HostNetwork)
+	assert.Empty(t, proxy.NetworkReceiveBytesPerSecond, "host-network traffic is withheld")
+	assert.Empty(t, proxy.NetworkTransmitBytesPerSecond)
+	assert.Equal(t, []float64{0.1}, values(proxy.CPUCores))
+	assert.Equal(t, []float64{50}, values(proxy.MemoryWorkingSetBytes))
+
+	assert.Equal(t, []string{"u1"}, web.UIDs)
+	assert.False(t, web.HostNetwork)
+	assert.Equal(t, []float64{0.5, 0.5}, values(web.CPUCores))
+	assert.Equal(t, []float64{150}, values(web.NetworkReceiveBytesPerSecond))
+	assert.Equal(t, []float64{30}, values(web.NetworkTransmitBytesPerSecond))
+	assert.Equal(t, usageStart.Add(time.Minute), web.CPUCores[1].At)
+
+	assert.Equal(t, []float64{2.0}, values(got.NodeUsage.CPUCores))
+	assert.Equal(t, []float64{4096}, values(got.NodeUsage.MemoryWorkingSetBytes))
+	require.Len(t, got.NodeUsage.Interfaces, 2)
+	cali, eth0 := got.NodeUsage.Interfaces[0], got.NodeUsage.Interfaces[1]
+	assert.Equal(t, "cali1234", cali.Interface, "ordered by name")
+	assert.Equal(t, []float64{400}, values(cali.ReceiveBytesPerSecond))
+	assert.NotNil(t, cali.TransmitBytesPerSecond)
+	assert.Empty(t, cali.TransmitBytesPerSecond, "one direction only leaves the other empty")
+	assert.Equal(t, "eth0", eth0.Interface)
+	assert.Equal(t, []float64{1000}, values(eth0.ReceiveBytesPerSecond))
+	assert.Equal(t, []float64{800}, values(eth0.TransmitBytesPerSecond))
+}
+
+// Discovery covers (Start - lookback, End] and every leg carries the request's
+// identity, range and label keys.
+func TestResolveNodePodUsage_IssuedQueries(t *testing.T) {
+	u := fullUpstream()
+	req := usageRequest()
+	req.LabelKeys = promql.LabelKeys{AZ: "zone", Env: "tier"}
+	req.MinLookback = 5 * time.Minute
+	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
+	require.NoError(t, err)
+
+	require.Len(t, u.labels, 1)
+	lq := u.labels[0]
+	assert.Equal(t, string(promql.QPodInfo), lq.Metric)
+	assert.Equal(t, promql.FamilyKSM, lq.Family)
+	assert.Equal(t, "a", lq.AZ)
+	assert.Equal(t, map[string]string{"tier": "prod", "cluster": "c1", "node": "n1"}, lq.Filters)
+	assert.Equal(t, usageEnd, lq.At)
+	assert.Equal(t, time.Hour+5*time.Minute, lq.Window, "the range plus one lookback")
+	assert.Equal(t, req.LabelKeys, lq.LabelKeys)
+
+	require.Len(t, u.ranges, 8)
+	seen := make([]promql.Query, 0, 8)
+	for _, rq := range u.ranges {
+		seen = append(seen, rq.Query)
+		assert.True(t, promql.IsNodeUsageQuery(rq.Query))
+		assert.Equal(t, "n1", rq.Node)
+		assert.Equal(t, 5*time.Minute, rq.Window)
+		assert.Equal(t, req.LabelKeys, rq.LabelKeys)
+		assert.Equal(t, promql.Selector{AZ: []string{"a"}, Env: []string{"prod"}, Cluster: []string{"c1"}}, rq.Selector)
+		assert.Equal(t, promql.Range{Start: usageStart, End: usageEnd, Step: time.Minute}, rq.Range)
+	}
+	slices.Sort(seen)
+	assert.Len(t, slices.Compact(seen), 8, "eight distinct usage queries")
+}
+
+func TestResolveNodePodUsage_LookbackFollowsLargeStep(t *testing.T) {
+	u := fullUpstream()
+	req := usageRequest()
+	req.Step = 5 * time.Minute
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Minute, got.Lookback)
+}
+
+// Every validation failure is ErrInvalidNodePodUsageRequest and issues no
+// upstream query (the mock carries no expectation, so any call fails).
+func TestResolveNodePodUsage_ValidationIssuesNoQuery(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(*build.NodePodUsageRequest)
+		msg    string
+	}{
+		"missing env":          {func(r *build.NodePodUsageRequest) { r.Env = "" }, "env is required"},
+		"missing cluster":      {func(r *build.NodePodUsageRequest) { r.Cluster = "" }, "cluster is required"},
+		"control char in node": {func(r *build.NodePodUsageRequest) { r.Node = "n\n1" }, "control character"},
+		"oversized az":         {func(r *build.NodePodUsageRequest) { r.AZ = strings.Repeat("a", 1025) }, "exceeds 1024 bytes"},
+		"cluster unknown":      {func(r *build.NodePodUsageRequest) { r.Cluster = "unknown" }, "cannot be queried"},
+		"env key is node":      {func(r *build.NodePodUsageRequest) { r.LabelKeys.Env = "node" }, "collides"},
+		"az key is cluster":    {func(r *build.NodePodUsageRequest) { r.LabelKeys.AZ = "cluster" }, "collides"},
+		"az key injection":     {func(r *build.NodePodUsageRequest) { r.LabelKeys.AZ = `az",x="y` }, "not a valid label name"},
+		"reserved key":         {func(r *build.NodePodUsageRequest) { r.LabelKeys.Env = "__name__" }, "not a valid label name"},
+		"az equals env":        {func(r *build.NodePodUsageRequest) { r.LabelKeys = promql.LabelKeys{AZ: "zone", Env: "zone"} }, "both"},
+		"zero start":           {func(r *build.NodePodUsageRequest) { r.Start = time.Time{} }, "start is required"},
+		"zero end":             {func(r *build.NodePodUsageRequest) { r.End = time.Time{} }, "end is required"},
+		"end equals start":     {func(r *build.NodePodUsageRequest) { r.End = r.Start }, "after start"},
+		"sub-second step":      {func(r *build.NodePodUsageRequest) { r.Step = 500 * time.Millisecond }, "whole number of seconds"},
+		"fractional step":      {func(r *build.NodePodUsageRequest) { r.Step = 1500 * time.Millisecond }, "whole number of seconds"},
+		"unaligned end":        {func(r *build.NodePodUsageRequest) { r.End = r.End.Add(30 * time.Second) }, "not aligned"},
+		"unaligned start":      {func(r *build.NodePodUsageRequest) { r.Start = r.Start.Add(30 * time.Second) }, "not aligned"},
+		"too many points": {func(r *build.NodePodUsageRequest) {
+			r.Step = 30 * time.Second
+			r.End = r.Start.Add(7 * 24 * time.Hour)
+		}, "20161 points per series, above the 11000 bound"},
+		"sub-second lookback": {func(r *build.NodePodUsageRequest) { r.MinLookback = 500 * time.Millisecond }, "minimum lookback"},
+		"negative lookback":   {func(r *build.NodePodUsageRequest) { r.MinLookback = -time.Minute }, "minimum lookback"},
+		"fractional lookback": {func(r *build.NodePodUsageRequest) { r.MinLookback = 1500 * time.Millisecond }, "minimum lookback"},
+		"lookback over cap":   {func(r *build.NodePodUsageRequest) { r.MinLookback = 2 * time.Hour }, "minimum lookback"},
+		"negative bound":      {func(r *build.NodePodUsageRequest) { r.MaxSeries = -1 }, "series bound"},
+		"bound over cap":      {func(r *build.NodePodUsageRequest) { r.MaxSeries = 10001 }, "series bound"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := usageRequest()
+			tc.mutate(&req)
+			_, err := build.ResolveNodePodUsage(t.Context(), mocks.NewMockNodeUsageQuerier(t), req)
+			require.ErrorIs(t, err, build.ErrInvalidNodePodUsageRequest)
+			assert.Contains(t, err.Error(), tc.msg)
+		})
+	}
+}
+
+func TestResolveNodePodUsage_PointBoundIsInclusive(t *testing.T) {
+	u := fullUpstream()
+	req := usageRequest()
+	req.End = req.Start.Add(10999 * time.Minute)
+	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
+	require.NoError(t, err, "10999 steps are 11000 points")
+}
+
+// The pod set is the union of discovery and usage. A discovered pod without
+// samples is listed with empty series; a pod only cAdvisor names gets no UIDs
+// and no network, because its host-network status is unknown.
+func TestResolveNodePodUsage_UnionOfDiscoveryAndUsage(t *testing.T) {
+	u := &usageUpstream{
+		rows: []map[string]string{podRow("ns", "job-1", "u1", false), podRow("ns", "web", "u2", false)},
+		mats: map[promql.Query]model.Matrix{
+			promql.QContainerCPUUsage:         {podSeries("ns", "web", 1), podSeries("ns", "seen-only", 2)},
+			promql.QContainerMemoryWorkingSet: {podSeries("ns", "web", 10)},
+			promql.QContainerNetworkReceive:   {podSeries("ns", "seen-only", 5)},
+		},
+	}
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	require.Len(t, got.Pods, 3)
+
+	job, seenOnly, web := got.Pods[0], got.Pods[1], got.Pods[2]
+	assert.Equal(t, "job-1", job.Pod)
+	assert.Empty(t, job.CPUCores)
+	assert.Empty(t, job.MemoryWorkingSetBytes)
+	assert.Empty(t, job.NetworkReceiveBytesPerSecond)
+	assert.Equal(t, []string{"u1"}, job.UIDs)
+
+	assert.Equal(t, "seen-only", seenOnly.Pod)
+	assert.Equal(t, []float64{2}, values(seenOnly.CPUCores))
+	assert.NotNil(t, seenOnly.UIDs)
+	assert.Empty(t, seenOnly.UIDs)
+	assert.False(t, seenOnly.HostNetwork)
+	assert.Empty(t, seenOnly.NetworkReceiveBytesPerSecond, "network withheld for an unknown host-network status")
+
+	assert.Equal(t, []float64{1}, values(web.CPUCores))
+	assert.Equal(t, []float64{10}, values(web.MemoryWorkingSetBytes))
+}
+
+func TestResolveNodePodUsage_DiscoveryRows(t *testing.T) {
+	u := &usageUpstream{
+		rows: []map[string]string{
+			podRow("ns", "p", "u2", false),
+			podRow("ns", "p", "u1", true), // a later incarnation on the host network
+			podRow("ns", "p", "u1", true),
+			podRow("ns", "q", "", false), // no uid: ignored
+		},
+		mats: map[promql.Query]model.Matrix{
+			promql.QContainerCPUUsage:       {podSeries("ns", "p", 1)},
+			promql.QContainerNetworkReceive: {podSeries("ns", "p", 9)},
+		},
+	}
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	require.Len(t, got.Pods, 1, "a row without a uid creates no pod")
+	p := got.Pods[0]
+	assert.Equal(t, []string{"u1", "u2"}, p.UIDs, "distinct, ascending")
+	assert.True(t, p.HostNetwork, "any incarnation on the host network flags the pod")
+	assert.Empty(t, p.NetworkReceiveBytesPerSecond)
+}
+
+func TestResolveNodePodUsage_StreamWithoutPodIsDropped(t *testing.T) {
+	u := &usageUpstream{
+		rows: []map[string]string{podRow("ns", "p", "u1", false)},
+		mats: map[promql.Query]model.Matrix{
+			promql.QContainerCPUUsage: {podSeries("ns", "p", 1), podSeries("ns", "", 7), podSeries("", "orphan", 7)},
+		},
+	}
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	require.Len(t, got.Pods, 1)
+	assert.Equal(t, "p", got.Pods[0].Pod)
+}
+
+// A non-finite point is a gap. The series still counts as matched, so an
+// all-NaN memory series alone does not trigger the missing-usage error.
+func TestResolveNodePodUsage_NonFinitePointsAreGaps(t *testing.T) {
+	u := &usageUpstream{
+		rows: []map[string]string{podRow("ns", "p", "u1", false)},
+		mats: map[promql.Query]model.Matrix{
+			promql.QContainerMemoryWorkingSet: {podSeries("ns", "p", math.NaN(), 5, math.Inf(1))},
+		},
+	}
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	require.Len(t, got.Pods, 1)
+	pts := got.Pods[0].MemoryWorkingSetBytes
+	require.Len(t, pts, 1)
+	assert.InDelta(t, 5.0, pts[0].Value, 0)
+	assert.Equal(t, usageStart.Add(time.Minute), pts[0].At)
+
+	u.mats[promql.QContainerMemoryWorkingSet] = model.Matrix{podSeries("ns", "p", math.NaN())}
+	_, err = build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err, "a matched series counts even when every point is dropped")
+}
+
+func TestResolveNodePodUsage_NodeNotObserved(t *testing.T) {
+	u := &usageUpstream{}
+	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.ErrorIs(t, err, build.ErrNodeNotObserved)
+	for _, want := range []string{`"c1"`, `"a"`, `"prod"`, `"n1"`} {
+		assert.Contains(t, err.Error(), want)
+	}
+}
+
+func TestResolveNodePodUsage_NoUsageSeries(t *testing.T) {
+	u := &usageUpstream{
+		rows: []map[string]string{podRow("ns", "job-1", "u1", false)},
+		mats: map[promql.Query]model.Matrix{
+			// Network and node series take no part in the check.
+			promql.QContainerNetworkReceive: {podSeries("ns", "job-1", 1)},
+			promql.QNodeRootCPUUsage:        {nodeSeries(1)},
+		},
+	}
+	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.ErrorIs(t, err, build.ErrNoUsageSeries)
+	assert.NotErrorIs(t, err, build.ErrNodeNotObserved)
+}
+
+func TestResolveNodePodUsage_NetworkMissingAloneIsFine(t *testing.T) {
+	u := fullUpstream()
+	delete(u.mats, promql.QContainerNetworkReceive)
+	delete(u.mats, promql.QContainerNetworkTransmit)
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	assert.Empty(t, got.Pods[1].NetworkReceiveBytesPerSecond)
+}
+
+func TestResolveNodePodUsage_IdleNodeWithRootSeries(t *testing.T) {
+	u := &usageUpstream{mats: map[promql.Query]model.Matrix{promql.QNodeRootCPUUsage: {nodeSeries(0.3)}}}
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	assert.NotNil(t, got.Pods)
+	assert.Empty(t, got.Pods)
+	assert.Equal(t, []float64{0.3}, values(got.NodeUsage.CPUCores))
+	assert.Empty(t, got.NodeUsage.Interfaces)
+}
+
+func TestResolveNodePodUsage_RootCgroupAbsentDegrades(t *testing.T) {
+	u := fullUpstream()
+	for _, q := range []promql.Query{promql.QNodeRootCPUUsage, promql.QNodeRootMemoryWorkingSet, promql.QNodeRootNetworkReceive, promql.QNodeRootNetworkTransmit} {
+		delete(u.mats, q)
+	}
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	assert.Empty(t, got.NodeUsage.CPUCores)
+	assert.Empty(t, got.NodeUsage.MemoryWorkingSetBytes)
+	assert.Empty(t, got.NodeUsage.Interfaces)
+	assert.Len(t, got.Pods, 2)
+}
+
+// A query error wins over every empty-data outcome and names the query.
+func TestResolveNodePodUsage_QueryFailureFailsTheRequest(t *testing.T) {
+	for _, q := range []promql.Query{promql.QContainerCPUUsage, promql.QContainerMemoryWorkingSet, promql.QNodeRootCPUUsage} {
+		t.Run(string(q), func(t *testing.T) {
+			u := &usageUpstream{errs: map[promql.Query]error{q: errors.New("boom")}}
+			_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+			require.Error(t, err)
+			require.NotErrorIs(t, err, build.ErrNodeNotObserved)
+			assert.Contains(t, err.Error(), string(q))
+			assert.Contains(t, err.Error(), "boom")
+		})
+	}
+}
+
+func TestResolveNodePodUsage_SeriesBound(t *testing.T) {
+	many := func(n int) model.Matrix {
+		m := make(model.Matrix, n)
+		for i := range m {
+			m[i] = podSeries("ns", "pod-"+strconv.Itoa(i), 1)
+		}
+		return m
+	}
+	u := &usageUpstream{
+		rows: []map[string]string{podRow("ns", "p", "u1", false)},
+		mats: map[promql.Query]model.Matrix{promql.QContainerCPUUsage: many(1001)},
+	}
+	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "1001 series, above the 1000 bound")
+
+	u.mats[promql.QContainerCPUUsage] = many(1500)
+	req := usageRequest()
+	req.MaxSeries = 2000
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
+	require.NoError(t, err)
+	assert.Len(t, got.Pods, 1501)
+}
+
+// The result is a pure function of the upstream data: series order and point
+// order do not change it, and it aliases nothing the querier returned.
+func TestResolveNodePodUsage_Deterministic(t *testing.T) {
+	a, err := build.ResolveNodePodUsage(t.Context(), fullUpstream().querier(t), usageRequest())
+	require.NoError(t, err)
+
+	shuffled := fullUpstream()
+	for q, m := range shuffled.mats {
+		slices.Reverse(m)
+		for _, s := range m {
+			slices.Reverse(s.Values)
+		}
+		shuffled.mats[q] = m
+	}
+	slices.Reverse(shuffled.rows)
+	b, err := build.ResolveNodePodUsage(t.Context(), shuffled.querier(t), usageRequest())
+	require.NoError(t, err)
+	assert.Equal(t, a, b)
+}
+
+func TestResolveNodePodUsage_CallerMutationIsIsolated(t *testing.T) {
+	u := fullUpstream()
+	q := u.querier(t)
+	first, err := build.ResolveNodePodUsage(t.Context(), q, usageRequest())
+	require.NoError(t, err)
+	first.Pods[1].CPUCores[0].Value = 99
+	first.Pods[1].UIDs[0] = "mutated"
+
+	second, err := build.ResolveNodePodUsage(t.Context(), q, usageRequest())
+	require.NoError(t, err)
+	assert.InDelta(t, 0.5, second.Pods[1].CPUCores[0].Value, 0)
+	assert.Equal(t, []string{"u1"}, second.Pods[1].UIDs)
+	assert.InDelta(t, 0.5, float64(u.mats[promql.QContainerCPUUsage][0].Values[0].Value), 0, "the upstream stream is untouched")
+}
+
+func TestResolveNodePodUsage_CallerCancels(t *testing.T) {
+	u := &usageUpstream{block: true}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, err := build.ResolveNodePodUsage(ctx, u.querier(t), usageRequest())
+		done <- err
+	}()
+	require.Eventually(t, func() bool { u.mu.Lock(); defer u.mu.Unlock(); return len(u.ranges) == 8 }, time.Second, time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not return after cancellation")
+	}
+}

@@ -1,0 +1,224 @@
+package integration
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/suite"
+
+	"github.com/akira-core/kube-state-graph/pkg/build"
+	"github.com/akira-core/kube-state-graph/pkg/promql"
+)
+
+// nodePodUsageSuite runs build.ResolveNodePodUsage against a real
+// VictoriaMetrics through the real Router and Client, so the rendered
+// expressions, the range client and the assembly are checked together. It
+// owns its container so its cAdvisor series cannot meet another suite's.
+type nodePodUsageSuite struct {
+	VMSuite
+	router *promql.Router
+}
+
+func TestNodePodUsage(t *testing.T) {
+	t.Parallel()
+	suite.Run(t, new(nodePodUsageSuite))
+}
+
+func (s *nodePodUsageSuite) SetupSuite() {
+	s.VMSuite.SetupSuite()
+	table, err := promql.SingleBackendTable(s.VMURL(), "", "")
+	s.Require().NoError(err)
+	s.router, err = promql.NewRouter(table, nil, nil)
+	s.Require().NoError(err)
+}
+
+func (s *nodePodUsageSuite) TearDownSuite() { s.VMSuite.TearDownSuite() }
+
+// The request range is [usageEnd-30m, usageEnd] at a 60 s step under the
+// default 2 m lookback. Samples are scraped every 30 s from 5 minutes before
+// the start, so every point's lookback is full.
+var (
+	usageEnd   = fixedNow
+	usageStart = fixedNow.Add(-30 * time.Minute)
+	scrape     = 30 * time.Second
+)
+
+const usageLabels = `cluster="c1",az="zone-a",env="prod"`
+
+// counter writes one counter series rising by perSecond, sampled every scrape
+// from from to to inclusive, starting at base.
+func counter(b *strings.Builder, metric, labels string, perSecond, base float64, from, to time.Time) {
+	v := base
+	for t := from; !t.After(to); t = t.Add(scrape) {
+		fmt.Fprintf(b, "%s{%s,%s} %g %d\n", metric, usageLabels, labels, v, t.UnixMilli())
+		v += perSecond * scrape.Seconds()
+	}
+}
+
+// gauge writes one constant gauge series sampled every scrape.
+func gauge(b *strings.Builder, metric, labels string, value float64, from, to time.Time) {
+	for t := from; !t.After(to); t = t.Add(scrape) {
+		fmt.Fprintf(b, "%s{%s,%s} %g %d\n", metric, usageLabels, labels, value, t.UnixMilli())
+	}
+}
+
+func (s *nodePodUsageSuite) request(node string) build.NodePodUsageRequest {
+	return build.NodePodUsageRequest{
+		Cluster: "c1", AZ: "zone-a", Env: "prod", Node: node,
+		Start: usageStart, End: usageEnd, Step: time.Minute,
+	}
+}
+
+func (s *nodePodUsageSuite) ingest(b *strings.Builder, waitFor ...string) {
+	s.IngestExpFmt(b.String())
+	for _, q := range waitFor {
+		s.Require().True(s.WaitForSeries(q, usageEnd, 30*time.Second), "VM did not observe %s", q)
+	}
+}
+
+func approxAll(s *nodePodUsageSuite, points []build.UsagePoint, want float64, what string) {
+	s.T().Helper()
+	s.Require().NotEmpty(points, what)
+	for _, p := range points {
+		s.InDelta(want, p.Value, 1e-6, "%s at %s", what, p.At)
+	}
+}
+
+// One ordinary pod (application, pod-level and pause cgroups, network on the
+// containerd sandbox with two interfaces), a CRI-O pod (network on
+// container="POD"), a host-network pod, and the node's root cgroup on a
+// physical and a CNI interface.
+func (s *nodePodUsageSuite) TestAttributionAndRates() {
+	from, to := usageStart.Add(-5*time.Minute), usageEnd
+	var b strings.Builder
+	node := `node="worker-a"`
+	for _, row := range []string{
+		`namespace="shop",pod="web",uid="u-web",host_network="false"`,
+		`namespace="shop",pod="crio",uid="u-crio",host_network="false"`,
+		`namespace="kube-system",pod="kube-proxy-x",uid="u-kp",host_network="true"`,
+	} {
+		gauge(&b, "kube_pod_info", node+","+row, 1, from, to)
+	}
+
+	web := node + `,namespace="shop",pod="web"`
+	counter(&b, "container_cpu_usage_seconds_total", web+`,container="app",id="/kubepods/pod-web/app"`, 0.5, 100, from, to)
+	counter(&b, "container_cpu_usage_seconds_total", web+`,container="",id="/kubepods/pod-web"`, 0.5, 100, from, to)
+	counter(&b, "container_cpu_usage_seconds_total", web+`,container="POD",id="/kubepods/pod-web/pause"`, 0.01, 1, from, to)
+	gauge(&b, "container_memory_working_set_bytes", web+`,container="app",id="/kubepods/pod-web/app"`, 100, from, to)
+	gauge(&b, "container_memory_working_set_bytes", web+`,container="",id="/kubepods/pod-web"`, 150, from, to)
+	counter(&b, "container_network_receive_bytes_total", web+`,container="",id="/kubepods/pod-web",interface="eth0"`, 100, 0, from, to)
+	counter(&b, "container_network_receive_bytes_total", web+`,container="",id="/kubepods/pod-web",interface="net1"`, 50, 0, from, to)
+	counter(&b, "container_network_transmit_bytes_total", web+`,container="",id="/kubepods/pod-web",interface="eth0"`, 30, 0, from, to)
+
+	crio := node + `,namespace="shop",pod="crio"`
+	counter(&b, "container_cpu_usage_seconds_total", crio+`,container="app",id="/kubepods/pod-crio/app"`, 0.25, 0, from, to)
+	gauge(&b, "container_memory_working_set_bytes", crio+`,container="app",id="/kubepods/pod-crio/app"`, 64, from, to)
+	counter(&b, "container_network_receive_bytes_total", crio+`,container="POD",id="/kubepods/pod-crio/pause",interface="eth0"`, 20, 0, from, to)
+
+	kp := node + `,namespace="kube-system",pod="kube-proxy-x"`
+	counter(&b, "container_cpu_usage_seconds_total", kp+`,container="kube-proxy",id="/kubepods/pod-kp/kp"`, 0.1, 0, from, to)
+	gauge(&b, "container_memory_working_set_bytes", kp+`,container="kube-proxy",id="/kubepods/pod-kp/kp"`, 50, from, to)
+	counter(&b, "container_network_receive_bytes_total", kp+`,container="",id="/kubepods/pod-kp",interface="eth0"`, 1000, 0, from, to)
+
+	root := node + `,id="/"`
+	counter(&b, "container_cpu_usage_seconds_total", root, 2.0, 1e6, from, to)
+	gauge(&b, "container_memory_working_set_bytes", root, 4096, from, to)
+	counter(&b, "container_network_receive_bytes_total", root+`,interface="eth0"`, 1000, 0, from, to)
+	counter(&b, "container_network_receive_bytes_total", root+`,interface="cali1234"`, 400, 0, from, to)
+	counter(&b, "container_network_transmit_bytes_total", root+`,interface="eth0"`, 800, 0, from, to)
+
+	s.ingest(&b,
+		`kube_pod_info{node="worker-a",pod="kube-proxy-x"}`,
+		`container_cpu_usage_seconds_total{node="worker-a",id="/"}`,
+		`container_network_transmit_bytes_total{node="worker-a",id="/"}`,
+		`container_network_receive_bytes_total{node="worker-a",pod="crio"}`,
+	)
+
+	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-a"))
+	s.Require().NoError(err)
+	s.Equal("zone-a-prod-c1", got.Cluster)
+	s.Require().Len(got.Pods, 3)
+	kpu, crioU, webU := got.Pods[0], got.Pods[1], got.Pods[2]
+
+	s.Equal("kube-proxy-x", kpu.Pod)
+	s.True(kpu.HostNetwork)
+	s.Empty(kpu.NetworkReceiveBytesPerSecond, "host-network traffic is withheld")
+	approxAll(s, kpu.CPUCores, 0.1, "kube-proxy cpu")
+
+	s.Equal("crio", crioU.Pod)
+	approxAll(s, crioU.CPUCores, 0.25, "crio cpu")
+	approxAll(s, crioU.NetworkReceiveBytesPerSecond, 20, "network on the CRI-O sandbox series")
+
+	s.Equal("web", webU.Pod)
+	s.Equal([]string{"u-web"}, webU.UIDs)
+	s.Len(webU.CPUCores, 31, "a point at every step of [start, end]")
+	approxAll(s, webU.CPUCores, 0.5, "web cpu excludes the pod-level and pause cgroups")
+	approxAll(s, webU.MemoryWorkingSetBytes, 100, "web memory excludes the pod-level cgroup")
+	approxAll(s, webU.NetworkReceiveBytesPerSecond, 150, "web receive sums eth0 and net1")
+	approxAll(s, webU.NetworkTransmitBytesPerSecond, 30, "web transmit")
+	s.Equal(usageStart, webU.CPUCores[0].At)
+	s.Equal(usageEnd, webU.CPUCores[30].At)
+
+	approxAll(s, got.NodeUsage.CPUCores, 2.0, "node cpu")
+	approxAll(s, got.NodeUsage.MemoryWorkingSetBytes, 4096, "node memory")
+	s.Require().Len(got.NodeUsage.Interfaces, 2)
+	cali, eth0 := got.NodeUsage.Interfaces[0], got.NodeUsage.Interfaces[1]
+	s.Equal("cali1234", cali.Interface)
+	approxAll(s, cali.ReceiveBytesPerSecond, 400, "cali1234 receive")
+	s.Empty(cali.TransmitBytesPerSecond)
+	s.Equal("eth0", eth0.Interface)
+	approxAll(s, eth0.ReceiveBytesPerSecond, 1000, "eth0 receive")
+	approxAll(s, eth0.TransmitBytesPerSecond, 800, "eth0 transmit")
+}
+
+// A pod that stops keeps points for at most one lookback past its last
+// sample. A restarted container never reads a counter jump; on
+// VictoriaMetrics its two incarnations may overlap for up to one lookback.
+func (s *nodePodUsageSuite) TestStopAndRestart() {
+	from, to := usageStart.Add(-5*time.Minute), usageEnd
+	stopAt := usageStart.Add(10 * time.Minute)
+	restartAt := usageStart.Add(15 * time.Minute)
+	var b strings.Builder
+	node := `node="worker-b"`
+	gauge(&b, "kube_pod_info", node+`,namespace="ns",pod="stopper",uid="u-s",host_network="false"`, 1, from, stopAt)
+	gauge(&b, "kube_pod_info", node+`,namespace="ns",pod="restarter",uid="u-r",host_network="false"`, 1, from, to)
+
+	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="stopper",container="app",id="/s/app"`, 0.5, 0, from, stopAt)
+	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="restarter",container="app",id="/r/app-1"`, 0.5, 5000, from, restartAt)
+	counter(&b, "container_cpu_usage_seconds_total", node+`,namespace="ns",pod="restarter",container="app",id="/r/app-2"`, 0.5, 0, restartAt.Add(scrape), to)
+	s.ingest(&b,
+		`container_cpu_usage_seconds_total{node="worker-b",id="/r/app-2"}`,
+		`last_over_time(kube_pod_info{node="worker-b",pod="stopper"}[1h])`,
+	)
+
+	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-b"))
+	s.Require().NoError(err)
+	s.Require().Len(got.Pods, 2)
+	restarter, stopper := got.Pods[0], got.Pods[1]
+
+	s.Require().NotEmpty(stopper.CPUCores)
+	last := stopper.CPUCores[len(stopper.CPUCores)-1].At
+	s.False(last.After(stopAt.Add(2*time.Minute)), "points end within one lookback of the last sample, got %s", last)
+	s.False(last.Before(stopAt), "points run up to the last sample")
+
+	overlap := 0
+	for _, p := range restarter.CPUCores {
+		s.LessOrEqual(p.Value, 1.0+1e-6, "at most both incarnations' rates at %s, never a counter jump", p.At)
+		switch {
+		case !p.At.After(restartAt), p.At.After(restartAt.Add(2 * time.Minute)):
+			s.InDelta(0.5, p.Value, 1e-6, "one incarnation at %s", p.At)
+		case math.Abs(p.Value-0.5) > 1e-6:
+			s.InDelta(1.0, p.Value, 1e-6, "an overlapping step reads both incarnations' rates at %s", p.At)
+			overlap++
+		}
+	}
+	s.Positive(overlap, "VictoriaMetrics overlaps the two incarnations within one lookback")
+}
+
+func (s *nodePodUsageSuite) TestUnobservedNode() {
+	_, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-nowhere"))
+	s.Require().ErrorIs(err, build.ErrNodeNotObserved)
+}

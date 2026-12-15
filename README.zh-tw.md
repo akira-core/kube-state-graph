@@ -271,6 +271,8 @@ env:
 
 import 本 module 會把你自己的依賴下限抬高到它的 `go.mod`（`prometheus/client_golang` v1.25、`go.opentelemetry.io/otel` v1.47、`istio.io/api` v1.32）。`go` 指令維持 1.26.0，`pkg/` 仍在 Go 1.27.1 上建置與測試。如果你的程式自己呼叫 Prometheus 的 `v1.API`，請注意 `client_golang` v1.25 讓 `Query`、`QueryRange`、`LabelNames`、`LabelValues`、`Series` 多回傳一個 `Infos`——詳見 [`docs/BREAKING.md`](docs/BREAKING.md)。
 
+有兩個查詢不需跑 graph build。`build.ResolvePodApplication` 解析單一 pod 的 ArgoCD Application。`build.ResolveNodePodUsage` 回傳某個 node 在指定時間範圍內跑過的每個 pod 及其 CPU、記憶體與網路趨勢，外加 node 本身 root cgroup 的 CPU、記憶體與逐一 interface 的網路流量；資料經由 `promql.Router` 的 range query 從 cAdvisor 讀取。兩者都沒有 HTTP route。請求欄位與錯誤見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)，所需的 cAdvisor 標籤見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)。
+
 ## 文件
 
 - **上游指標目錄（全部 47 條）：** [`docs/upstream-metrics.md`](docs/upstream-metrics.md)

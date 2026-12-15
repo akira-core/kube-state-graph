@@ -514,6 +514,16 @@ note that `client_golang` v1.25 added an `Infos` return to `Query`,
 `QueryRange`, `LabelNames`, `LabelValues` and `Series` — see
 [`docs/BREAKING.md`](docs/BREAKING.md).
 
+Two lookups run without a graph build. `build.ResolvePodApplication` resolves
+one pod's ArgoCD Application. `build.ResolveNodePodUsage` returns every pod that
+ran on one node over a time range with its CPU, memory and network trend, plus
+the node's own root-cgroup CPU, memory and per-interface network, read from
+cAdvisor through `promql.Router` range queries. Neither has an HTTP route. See
+[`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)
+for the request and its errors, and
+[`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)
+for the cAdvisor labelling it needs.
+
 ## Documentation
 
 - **Upstream metrics catalog (all 47 series):** [`docs/upstream-metrics.md`](docs/upstream-metrics.md)

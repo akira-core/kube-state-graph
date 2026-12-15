@@ -90,7 +90,7 @@ Every query belongs to exactly one family. The mapping is hardcoded
 | Family | Series | Routed by zone? |
 |---|---|---|
 | `ksm` | every `kube_*` kube-state-metrics series — pod, node, claim, Service, EndpointSlice, owner, controller-annotation | yes |
-| `kubelet` | `kubelet_volume_stats_used_bytes`, `kubelet_volume_stats_capacity_bytes` | yes |
+| `kubelet` | `kubelet_volume_stats_used_bytes`, `kubelet_volume_stats_capacity_bytes`; and the eight cAdvisor usage queries of the node pod usage lookup (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_network_{receive,transmit}_bytes_total`, `node_root_{cpu_usage,memory_working_set,network_receive,network_transmit}`), which no graph build issues | yes |
 | `harvest` | every NetApp Harvest series: `volume_labels`, the six `qos_*` families, the two `qos_policy_fixed_max_throughput_*`, `aggr_new_status`, `aggr_space_used`, `aggr_space_total`, `node_new_status`, `node_labels`, `node_cpu_busy`, `node_total_ops`, `node_total_latency`, `node_total_data` | yes — **without a matcher** |
 | `servicegraph` | the three `traces_service_graph_*` series | **no** |
 | `probe` | the `count(up)` store-health probe | **no** |
@@ -159,6 +159,12 @@ exception is the `alerts` family: its `ALERTS` value is the series' last-sample
 timestamp, so the copy with the GREATER value wins instead (HA vmalert writing
 to two stores must report the later sample, not the first store's). The
 maximum is just as order-free.
+
+A **range** query (the node pod usage lookup's only path, see
+[Range query](#range-query)) merges the same way: streams are concatenated in
+ascending backend order and a stream whose label set, `__name__` ignored, was
+already contributed is dropped, so the first backend's stream wins. A duplicate
+whose points differ is counted and logged at `DEBUG`.
 
 ## Failure handling
 
@@ -267,6 +273,11 @@ applied in this order:
    first served) until its build deadline; a deadline that expires while
    waiting is the ordinary `504 timeout`. A cache hit or a coalesced wait holds
    no slot, and one saturated store never delays a query to another.
+
+**Range queries take only the slot.** A range query (the node pod usage lookup)
+is never cached and never coalesced: it waits for a slot on each store it is
+sent to, exactly like a cache miss, and holds it until the store answers. It
+records the same per-query self-metrics as an instant query.
 
 Every query issued under a deadline also sends the upstream API's `timeout`
 parameter — the time left less 500 ms, in whole seconds, omitted below one
@@ -465,6 +476,51 @@ Credential **values** never come from the file: a backend names the environment
 variables holding its pair, and the same rules apply here as to the binary — a
 half-declared pair is rejected, and a named-but-unset variable is a load failure
 rather than a quiet fallback.
+
+### Range query
+
+`Router.QueryRange` is the routed range path (`/api/v1/query_range`). It accepts
+only the eight node usage queries; any other query, an empty node, a lookback
+under one second or an invalid range is refused before any upstream call. A
+`promql.RangeQuery` carries the query, its lookback (`Window`), the label keys,
+the `Selector` (whose `az` picks the backends), the node and a
+`promql.Range{Start, End, Step}`, all passed through unchanged. Backend
+selection, fail-closed degradation and the unmatched-zone Warn are the same as
+for an instant query of the `kubelet` family; the merge is described under
+[Fan-out and merge](#fan-out-and-merge). Each selected backend takes its own
+slot, so two backends naming one store take two of its slots.
+`promql.AlignRange(start, end, step)` floors both ends to the step grid
+(Unix-epoch anchored).
+
+#### Node pod usage
+
+`build.ResolveNodePodUsage` is built on this path and on the label query. It
+reports which pods ran on one node over a range and how their CPU, memory and
+network use moved, with the node's own root-cgroup CPU, memory and per-interface
+network:
+
+```go
+start, end := promql.AlignRange(from, to, time.Minute)
+usage, err := build.ResolveNodePodUsage(ctx, router, build.NodePodUsageRequest{
+    Cluster: "c1",     // the raw cluster label; "unknown" is refused
+    AZ:      "zone-a", // required, single-valued
+    Env:     "prod",   // required, single-valued
+    Node:    "worker-1",
+    Start:   start,
+    End:     end,
+    Step:    time.Minute, // whole seconds, at least 1s
+})
+```
+
+It issues one `kube_pod_info` label query over `(start - lookback, end]` and the
+eight range queries concurrently; any failure fails the call. Every argument is
+validated before any query (`build.ErrInvalidNodePodUsageRequest`): `start` and
+`end` must sit on the step grid, a series spans at most
+`build.MaxNodeUsagePoints` (11000) points, `MinLookback` is `0` (default 2m) or
+1s to 1h, and `MaxSeries` is `0` (default 1000) or 1 to 10000. A node nothing
+names is `build.ErrNodeNotObserved`; pods listed with no CPU or memory series
+is `build.ErrNoUsageSeries`. The series and their labelling prerequisites are in
+[`upstream-metrics.md`](upstream-metrics.md#cadvisor-node-pod-usage-lookup-only).
 
 ## Rollout
 

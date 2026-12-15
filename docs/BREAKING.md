@@ -1,3 +1,17 @@
+# NOT breaking — node pod usage lookup (`build.ResolveNodePodUsage`)
+
+*Change: `add-node-pod-usage`.*
+
+**What changed.** A Go-only lookup for embedders: given one node (raw `cluster`, `az`, `env`, `node`) and an aligned range and step, `build.ResolveNodePodUsage` returns every pod on that node over the range with its CPU, memory and network trend, plus the node's own root-cgroup CPU, memory and per-interface network. It reads cAdvisor through a new routed range path, `promql.Router.QueryRange`, and discovers pods with one `kube_pod_info` label query. New exported API: `promql.Range`, `promql.RangeQuery`, `promql.RangeQuerier`, `promql.AlignRange`, `promql.ErrRangeUnsupported`, `promql.RenderNodeUsage`, `promql.IsNodeUsageQuery`, `promql.ValidateLabelValue`, `promql.IsLabelName`, `(*promql.Client).QueryRange`, eight `Query` constants in the `kubelet` family, and in `pkg/build` the request and result types, `NodeUsageQuerier`, three limit constants and three error sentinels. See [`upstream-backend-routing.md`](upstream-backend-routing.md#range-query) and [`upstream-metrics.md`](upstream-metrics.md#cadvisor-node-pod-usage-lookup-only).
+
+**Unchanged.** No HTTP route, flag, parameter, response body, self-metric name or existing signature moves, and no graph build issues the new queries. The routing table needs no edit: the queries ride the already-required `kubelet` family. Instant queries keep their guard order (cache → coalescing → slot); a range query takes only the slot.
+
+**Who is affected.** Nobody, unless they call the new lookup. A caller needs cAdvisor series in the `kubelet` store carrying `cluster`, the configured `az` / `env` labels and `node`. An embedder that implements `promql.Querier` with its own client and wants range queries implements `promql.RangeQuerier` too; without it the range path fails with `promql.ErrRangeUnsupported`.
+
+**Migration.** None. Rollback is a revert.
+
+---
+
 # BREAKING — the application-metadata metric no longer supplies a pod's Application
 
 *Change: `remove-app-metadata-pod-field`.*
