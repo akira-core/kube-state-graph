@@ -20,8 +20,8 @@ func TestRenderNodeUsage_Expressions(t *testing.T) {
 		QContainerNetworkTransmit:  `sum by (namespace,pod) (rate(container_network_transmit_bytes_total{namespace!="",pod!="",` + req + `}[2m]))`,
 		QNodeRootCPUUsage:          `sum by (node) (rate(container_cpu_usage_seconds_total{id="/",` + req + `}[2m]))`,
 		QNodeRootMemoryWorkingSet:  `max by (node) (max_over_time(container_memory_working_set_bytes{id="/",` + req + `}[2m]))`,
-		QNodeRootNetworkReceive:    `sum by (node,interface) (rate(container_network_receive_bytes_total{id="/",` + req + `}[2m]))`,
-		QNodeRootNetworkTransmit:   `sum by (node,interface) (rate(container_network_transmit_bytes_total{id="/",` + req + `}[2m]))`,
+		QNodeRootNetworkReceive:    `sum by (node,interface) (rate(container_network_receive_bytes_total{id="/",interface!~"lxc.*",` + req + `}[2m]))`,
+		QNodeRootNetworkTransmit:   `sum by (node,interface) (rate(container_network_transmit_bytes_total{id="/",interface!~"lxc.*",` + req + `}[2m]))`,
 	} {
 		t.Run(string(q), func(t *testing.T) {
 			got, ok := RenderNodeUsage(q, 2*time.Minute, LabelKeys{}, sel, "n1")
@@ -51,6 +51,20 @@ func TestRenderNodeUsage_ConfiguredLabelKeys(t *testing.T) {
 		assert.Contains(t, got, `zone="a",tier="prod",cluster="c1"`, q)
 		assert.NotContains(t, got, `az=`, q)
 		assert.NotContains(t, got, `env=`, q)
+	}
+}
+
+// Only the two node network queries leave out Cilium's lxc* pod endpoints;
+// no other node-usage query carries an interface matcher.
+func TestRenderNodeUsage_InterfaceMatcherOnNodeNetworkOnly(t *testing.T) {
+	for q := range nodeUsageRenders {
+		got, ok := RenderNodeUsage(q, time.Minute, LabelKeys{}, Selector{}, "n1")
+		require.True(t, ok)
+		if q == QNodeRootNetworkReceive || q == QNodeRootNetworkTransmit {
+			assert.Contains(t, got, `{id="/",interface!~"lxc.*",node="n1"}`, q)
+			continue
+		}
+		assert.NotContains(t, got, `interface`, q)
 	}
 }
 

@@ -763,7 +763,7 @@ after its fixed selector. The pod set is discovered by one
 | `container_network_transmit_bytes_total` | the same over `container_network_transmit_bytes_total` |
 | `node_root_cpu_usage` | `sum by (node) (rate(container_cpu_usage_seconds_total{id="/",M}[W]))` |
 | `node_root_memory_working_set` | `max by (node) (max_over_time(container_memory_working_set_bytes{id="/",M}[W]))` |
-| `node_root_network_receive` | `sum by (node,interface) (rate(container_network_receive_bytes_total{id="/",M}[W]))` |
+| `node_root_network_receive` | `sum by (node,interface) (rate(container_network_receive_bytes_total{id="/",interface!~"lxc.*",M}[W]))` |
 | `node_root_network_transmit` | the same over `container_network_transmit_bytes_total` |
 
 The four `node_root_*` names are logical: every self-metric, span and error
@@ -786,9 +786,17 @@ a missed scrape: scrape every 30 s or less, or raise the minimum lookback.
   discovered `kube_pod_info` row marks the pod.
 - **The node** comes from the root cgroup (`id="/"`), so it includes the
   kubelet and system daemons. Its network stays **per interface**: CNI
-  host-side interfaces (`cali*`, `lxc*`, `cilium_*`, `cni0`, `flannel.1`,
-  `tunl0`, `vxlan.calico`) carry the same pod traffic as the physical NIC, so a
-  sum over all of them double counts.
+  host-side interfaces (`cali*`, `cilium_*`, `cni0`, `flannel.1`, `tunl0`,
+  `vxlan.calico`) carry the same pod traffic as the physical NIC, so a sum over
+  all of them double counts.
+- **Cilium pod endpoints are left out.** Every interface whose name starts with
+  `lxc` (Cilium's host-side end of each pod endpoint, and `lxc_health`) is
+  excluded by the node network queries' `interface!~"lxc.*"` matcher and again
+  by the reader. Its traffic is the pod's own network series, and one stream
+  per pod endpoint would otherwise count toward the series bound. The rule is
+  a name prefix: any other interface named `lxc*`, such as an LXC bridge
+  `lxcbr0`, is left out too. No other CNI's per-pod interfaces are excluded,
+  so Calico `cali*` still counts one stream per pod name.
 - **Restarts.** A recreated container or sandbox is a new series with its own
   counter, so no point reads a cumulative total across the recreation. On
   VictoriaMetrics a step whose lookback spans the recreation can read up to the

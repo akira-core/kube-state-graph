@@ -382,6 +382,50 @@ func (s *nodePodUsageSuite) TestPodThatStartsMidRange() {
 	approxAll(s, late.MemoryWorkingSetBytes, 64, "memory")
 }
 
+// Cilium's lxc* pod endpoints and lxc_health never leave the store: under a
+// series bound of 3 the node network queries return only eth0 and
+// cilium_host. Without the node network queries' matcher the receive query
+// would return 7 streams and fail the bound, which the reader's own lxc*
+// discard cannot prevent.
+func (s *nodePodUsageSuite) TestCiliumEndpointsAreNotReported() {
+	from, to := usageStart.Add(-5*time.Minute), usageEnd
+	var b strings.Builder
+	node := `node="worker-h"`
+	pod := node + `,namespace="ns",pod="api"`
+	gauge(&b, "kube_pod_info", pod+`,uid="u-h",host_network="false"`, 1, from, to)
+	counter(&b, "container_cpu_usage_seconds_total", pod+`,container="app",id="/h/app"`, 0.5, 0, from, to)
+	gauge(&b, "container_memory_working_set_bytes", pod+`,container="app",id="/h/app"`, 64, from, to)
+	counter(&b, "container_network_receive_bytes_total", pod+`,container="",id="/h",interface="eth0"`, 300, 0, from, to)
+	counter(&b, "container_network_transmit_bytes_total", pod+`,container="",id="/h",interface="eth0"`, 200, 0, from, to)
+
+	root := node + `,id="/"`
+	counter(&b, "container_cpu_usage_seconds_total", root, 2.0, 0, from, to)
+	gauge(&b, "container_memory_working_set_bytes", root, 4096, from, to)
+	for _, iface := range []string{"eth0", "cilium_host", "lxc_health", "lxc1a2b3c4d5e6f", "lxc0f1e2d3c4b5a", "lxcaaaaaaaaaaaa", "lxcbbbbbbbbbbbb"} {
+		counter(&b, "container_network_receive_bytes_total", root+`,interface="`+iface+`"`, 1000, 0, from, to)
+		counter(&b, "container_network_transmit_bytes_total", root+`,interface="`+iface+`"`, 800, 0, from, to)
+	}
+	s.ingest(&b,
+		`kube_pod_info{node="worker-h",pod="api"}`,
+		`container_network_receive_bytes_total{node="worker-h",id="/",interface="lxcbbbbbbbbbbbb"}`,
+		`container_network_transmit_bytes_total{node="worker-h",id="/",interface="lxcbbbbbbbbbbbb"}`,
+	)
+
+	req := s.request("worker-h")
+	req.MaxSeries = 3
+	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, req)
+	s.Require().NoError(err)
+	names := make([]string, len(got.NodeUsage.Interfaces))
+	for i, iface := range got.NodeUsage.Interfaces {
+		names[i] = iface.Interface
+	}
+	s.Equal([]string{"cilium_host", "eth0"}, names)
+	approxAll(s, got.NodeUsage.Interfaces[1].ReceiveBytesPerSecond, 1000, "eth0 receive")
+	approxAll(s, got.NodeUsage.Interfaces[1].TransmitBytesPerSecond, 800, "eth0 transmit")
+	s.Require().Len(got.Pods, 1)
+	approxAll(s, got.Pods[0].NetworkReceiveBytesPerSecond, 300, "the pod's own traffic is still reported")
+}
+
 // Series without a cluster label sit in the `unknown` bucket, which the
 // lookup cannot address: a request for the raw cluster c1 matches none of
 // them exactly, so the node reads as unobserved rather than adopting them.
