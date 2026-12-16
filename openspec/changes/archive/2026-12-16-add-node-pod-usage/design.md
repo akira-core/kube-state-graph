@@ -354,9 +354,14 @@ The repo's test-stack rules apply.
 - a container restart, pinning the VictoriaMetrics value at the overlapping steps;
 - a sandbox-only network series with `container=""`;
 - a host-network pod;
-- root-cgroup `id="/"` node series on `eth0` and a `cali*` interface.
+- root-cgroup `id="/"` node series on `eth0` and a `cali*` interface;
+- a one-minute scrape with one missed sample still giving a point at every step;
+- a pod that starts mid-range having no point before its first sample;
+- series without a `cluster` label leaving the node unobserved.
 
 Cross-backend duplicates are covered by the `issueRange` unit tests, since the integration harness runs one store.
+
+The scenario "One-minute scrape on Prometheus" is documentation-only: it describes Prometheus' own `rate`, which the engine neither produces nor prevents, and the harness has no Prometheus container. Its engine half, that a step missing upstream stays missing, is pinned by the unit tests' exact point lists, and the operator guidance (a 30 s scrape, or a larger `MinLookback`) is in `docs/upstream-metrics.md`.
 
 ## Risks / Trade-offs
 
