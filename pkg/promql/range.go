@@ -40,38 +40,6 @@ func (r Range) validate() error {
 	return nil
 }
 
-// AlignRange floors start and end to step's grid, counted from the Unix epoch.
-// A step below one second returns both instants unchanged. It never rejects:
-// a pair that flooring makes equal is returned as-is for the caller's own
-// validation to refuse.
-func AlignRange(start, end time.Time, step time.Duration) (time.Time, time.Time) {
-	if step < time.Second {
-		return start, end
-	}
-	return floorToGrid(start, step), floorToGrid(end, step)
-}
-
-// floorToGrid floors t to a multiple of grid from the Unix epoch, also for a
-// pre-epoch instant (floor, not truncation toward zero). A whole-second grid
-// is floored in Unix seconds, which hold every instant; UnixNano would wrap
-// outside the years 1678 to 2262. The result carries no monotonic reading.
-func floorToGrid(t time.Time, grid time.Duration) time.Time {
-	if grid%time.Second == 0 {
-		g := int64(grid / time.Second)
-		secs := t.Unix() // floors: Nanosecond() is never negative
-		rem := secs % g
-		if rem < 0 {
-			rem += g
-		}
-		return time.Unix(secs-rem, 0).In(t.Location())
-	}
-	rem := t.UnixNano() % int64(grid)
-	if rem < 0 {
-		rem += int64(grid)
-	}
-	return t.Round(0).Add(-time.Duration(rem))
-}
-
 // RangeQuerier is the OPTIONAL capability a client offers to issue a range
 // query. *Client implements it. The per-store guard does not: the router sends
 // a range leg to the guard's unexported range path, which needs the client the

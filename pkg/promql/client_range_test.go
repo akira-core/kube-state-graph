@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // QueryRange makes fakeAPI answer range queries with the same canned value.
@@ -126,6 +127,9 @@ func TestClientQueryRange_SendsRangeAndTimeout(t *testing.T) {
 	require.Len(t, form["timeout"], 1)
 	timeout, err := time.ParseDuration(form["timeout"][0])
 	require.NoError(t, err)
+	// A real clock runs between WithTimeout and the send, so the wire value is
+	// a band; TestEvaluationTimeout pins 9.7s -> 9s exactly for both paths,
+	// which share queryOptions.
 	assert.Equal(t, timeout.Truncate(time.Second), timeout, "whole seconds only")
 	assert.GreaterOrEqual(t, timeout, 8*time.Second)
 	assert.LessOrEqual(t, timeout, 9*time.Second)
@@ -154,4 +158,41 @@ func TestClientQueryRange_OversizedResponseFails(t *testing.T) {
 	require.NoError(t, err)
 	_, err = small.QueryRange(t.Context(), string(QContainerCPUUsage), "q", testRange)
 	require.ErrorIs(t, err, ErrResponseTooLarge)
+}
+
+// The range client's prometheus.query span names the backend and carries the
+// series count of the matrix, as the instant client's does.
+func TestClientQueryRange_SpanCarriesSeriesCountAndBackend(t *testing.T) {
+	exp := installTestTracer(t)
+	srv := httptest.NewServer(&rangeCapture{})
+	t.Cleanup(srv.Close)
+	c, err := New(srv.URL, nil, WithBackendName("zone-b"))
+	require.NoError(t, err)
+
+	got, err := c.QueryRange(t.Context(), string(QContainerCPUUsage), "q", testRange)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+
+	var query *tracetest.SpanStub
+	for _, s := range exp.GetSpans() {
+		if s.Name == "prometheus.query" {
+			query = &s
+		}
+	}
+	require.NotNil(t, query, "the range query emits a prometheus.query span")
+	backend, ok := spanAttr(t, *query, "kube_state_graph.backend")
+	require.True(t, ok)
+	assert.Equal(t, "zone-b", backend)
+	count, ok := intSpanAttr(*query, "kube_state_graph.result_series_count")
+	require.True(t, ok, "the span carries the series count")
+	assert.Equal(t, int64(1), count)
+}
+
+func intSpanAttr(s tracetest.SpanStub, key string) (int64, bool) {
+	for _, kv := range s.Attributes {
+		if string(kv.Key) == key {
+			return kv.Value.AsInt64(), true
+		}
+	}
+	return 0, false
 }

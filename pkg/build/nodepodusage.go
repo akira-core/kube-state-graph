@@ -64,8 +64,8 @@ type NodePodUsageRequest struct {
 	AZ      string
 	Env     string
 	Node    string
-	// Start and End bound the range; both must be multiples of Step from the
-	// Unix epoch (promql.AlignRange floors them).
+	// Start and End bound the range; both must be whole multiples of Step
+	// from the Unix epoch. An unaligned instant is rejected, never moved.
 	Start time.Time
 	End   time.Time
 	// Step is the point spacing, a whole number of seconds and at least 1 s.
@@ -380,9 +380,9 @@ func (r NodePodUsageRequest) validateRange() error {
 	case r.Step < time.Second || r.Step%time.Second != 0:
 		return fmt.Errorf("step %s must be a whole number of seconds, at least 1s", r.Step)
 	case !onGrid(r.Start, r.Step):
-		return fmt.Errorf("start %s is not aligned to the %s step; see promql.AlignRange", r.Start.UTC().Format(time.RFC3339Nano), r.Step)
+		return fmt.Errorf("start %s is not aligned to the %s step: floor it to a multiple of the step from the Unix epoch", r.Start.UTC().Format(time.RFC3339Nano), r.Step)
 	case !onGrid(r.End, r.Step):
-		return fmt.Errorf("end %s is not aligned to the %s step; see promql.AlignRange", r.End.UTC().Format(time.RFC3339Nano), r.Step)
+		return fmt.Errorf("end %s is not aligned to the %s step: floor it to a multiple of the step from the Unix epoch", r.End.UTC().Format(time.RFC3339Nano), r.Step)
 	}
 	return nil
 }

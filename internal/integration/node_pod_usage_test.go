@@ -344,6 +344,44 @@ func (s *nodePodUsageSuite) TestPodThatLeftJustBeforeStart() {
 	approxAll(s, p.CPUCores, 0.5, "leaver cpu")
 }
 
+// A pod whose samples begin halfway through the range has no point before
+// its first sample: nothing is filled in for the steps it did not exist, and
+// its trend starts within one lookback of that sample.
+func (s *nodePodUsageSuite) TestPodThatStartsMidRange() {
+	firstAt := usageStart.Add(15 * time.Minute)
+	var b strings.Builder
+	node := `node="worker-f"`
+	pod := node + `,namespace="ns",pod="late"`
+	gauge(&b, "kube_pod_info", pod+`,uid="u-f",host_network="false"`, 1, firstAt, usageEnd)
+	counter(&b, "container_cpu_usage_seconds_total", pod+`,container="app",id="/f/app"`, 0.5, 0, firstAt, usageEnd)
+	gauge(&b, "container_memory_working_set_bytes", pod+`,container="app",id="/f/app"`, 64, firstAt, usageEnd)
+	s.ingest(&b,
+		`container_cpu_usage_seconds_total{node="worker-f",id="/f/app"}`,
+		`container_memory_working_set_bytes{node="worker-f",id="/f/app"}`,
+	)
+
+	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-f"))
+	s.Require().NoError(err)
+	s.Require().Len(got.Pods, 1)
+	late := got.Pods[0]
+	s.Equal("late", late.Pod)
+
+	for what, points := range map[string][]build.UsagePoint{"cpu": late.CPUCores, "memory": late.MemoryWorkingSetBytes} {
+		s.Require().NotEmpty(points, what)
+		for _, p := range points {
+			s.False(p.At.Before(firstAt), "no %s point before the first sample, got %s", what, p.At)
+		}
+		s.False(points[0].At.After(firstAt.Add(2*time.Minute)), "%s starts within one lookback of the first sample, got %s", what, points[0].At)
+		s.Equal(usageEnd, points[len(points)-1].At, "%s runs to the end", what)
+	}
+	for _, p := range late.CPUCores {
+		if p.At.After(firstAt.Add(2 * time.Minute)) {
+			s.InDelta(0.5, p.Value, 1e-6, "cpu at %s", p.At)
+		}
+	}
+	approxAll(s, late.MemoryWorkingSetBytes, 64, "memory")
+}
+
 func (s *nodePodUsageSuite) TestUnobservedNode() {
 	_, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-nowhere"))
 	s.Require().ErrorIs(err, build.ErrNodeNotObserved)

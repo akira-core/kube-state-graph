@@ -4,7 +4,7 @@
 
 - [x] 1.1 Declare the four pod-level and four `node_root_*` constants in `pkg/promql/queries.go` with `queryFamily` (`FamilyKubelet`) and `queryDims` (`dimsNamespaced` / `dimsClusterScoped`) entries, and an explicit `""` arm in `Render`; verify `go test ./pkg/promql/ -run 'Family|Dims|Baseline'` passes with the baseline test excluding the eight constants by name
 - [x] 1.2 Add `RenderNodeUsage(q, window, keys, sel, node)` producing the D3 / D3a expressions (fixed selector, request matchers, escaped `node=`), `ok` false for an empty node or another query; verify table tests cover all eight expressions, `az` present and absent, non-default label keys and an escaped node name
-- [x] 1.3 Add `Range`, `AlignRange` and the exported identity-value and label-name validation helpers that share `labelquery.go`'s rules; verify `AlignRange` tests cover flooring, collapse to an equal pair and a sub-second step
+- [x] 1.3 Add `Range` and the exported identity-value and label-name validation helpers that share `labelquery.go`'s rules; verify `Range.validate` tests cover a zero start or end, end not after start and a sub-second step
 
 ## 2. Range client and guard (`pkg/promql`)
 

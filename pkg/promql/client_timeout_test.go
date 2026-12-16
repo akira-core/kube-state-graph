@@ -22,6 +22,7 @@ func TestEvaluationTimeout(t *testing.T) {
 		ok      bool
 	}{
 		"build deadline":         {14900 * time.Millisecond, true, 14 * time.Second, true},
+		"range query scenario":   {9700 * time.Millisecond, true, 9 * time.Second, true},
 		"exact seconds":          {15500 * time.Millisecond, true, 15 * time.Second, true},
 		"minutes":                {2*time.Minute + 700*time.Millisecond, true, 2 * time.Minute, true},
 		"just over one second":   {1500 * time.Millisecond, true, time.Second, true},

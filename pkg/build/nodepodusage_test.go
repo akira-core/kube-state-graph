@@ -216,6 +216,30 @@ func TestResolveNodePodUsage_IssuedQueries(t *testing.T) {
 	assert.Len(t, slices.Compact(seen), 8, "eight distinct usage queries")
 }
 
+// The minimum lookback's bounds are inclusive: exactly 1s and exactly 1h are
+// accepted. Every leg and the discovery window carry max(step, minimum).
+func TestResolveNodePodUsage_MinLookbackBoundsAreInclusive(t *testing.T) {
+	for minimum, want := range map[time.Duration]time.Duration{
+		time.Second: time.Minute, // below the 1m step, so the step wins
+		time.Hour:   time.Hour,
+	} {
+		t.Run(minimum.String(), func(t *testing.T) {
+			u := fullUpstream()
+			req := usageRequest()
+			req.MinLookback = minimum
+			got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
+			require.NoError(t, err)
+			assert.Equal(t, want, got.Lookback)
+			require.Len(t, u.ranges, 8)
+			for _, r := range u.ranges {
+				assert.Equal(t, want, r.Window, string(r.Query))
+			}
+			require.Len(t, u.labels, 1)
+			assert.Equal(t, usageEnd.Sub(usageStart)+want, u.labels[0].Window)
+		})
+	}
+}
+
 func TestResolveNodePodUsage_LookbackFollowsLargeStep(t *testing.T) {
 	u := fullUpstream()
 	req := usageRequest()
@@ -276,7 +300,8 @@ func TestResolveNodePodUsage_ValidationIssuesNoQuery(t *testing.T) {
 // and alignment holds outside the years UnixNano covers.
 func TestResolveNodePodUsage_ValidationOutsideDurationRange(t *testing.T) {
 	step := 240 * time.Hour
-	start, _ := promql.AlignRange(time.Date(1700, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{}, step)
+	// A multiple of the 240h step from the Unix epoch, in December 1699.
+	start := time.Unix(-9862*int64(step/time.Second), 0)
 
 	req := usageRequest()
 	req.Start, req.End, req.Step = start, start.Add(10000*step).Add(10000*step), step
@@ -331,7 +356,7 @@ func TestResolveNodePodUsage_ValidationOrder(t *testing.T) {
 // reading reaches the result or the issued queries.
 func TestResolveNodePodUsage_MonotonicReadingIsDropped(t *testing.T) {
 	u := fullUpstream()
-	// Add keeps the monotonic reading; AlignRange or In would strip it.
+	// Add keeps the monotonic reading; Round(0) or In would strip it.
 	now := time.Now()
 	end := now.Add(-time.Duration(now.UnixNano() % int64(time.Minute)))
 	start := end.Add(-time.Hour)
@@ -560,6 +585,21 @@ func TestResolveNodePodUsage_QueryFailureFailsTheRequest(t *testing.T) {
 	}
 }
 
+// A failed leg returns no result at all, even when every other leg carries
+// data that would assemble into pods and node series.
+func TestResolveNodePodUsage_QueryFailureReturnsNoPartialResult(t *testing.T) {
+	for _, q := range []promql.Query{promql.QContainerMemoryWorkingSet, promql.QNodeRootNetworkReceive} {
+		t.Run(string(q), func(t *testing.T) {
+			u := fullUpstream()
+			u.errs = map[promql.Query]error{q: errors.New("boom")}
+			got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), string(q))
+			assert.Equal(t, build.NodePodUsage{}, got, "no partial result")
+		})
+	}
+}
+
 func TestResolveNodePodUsage_SeriesBound(t *testing.T) {
 	many := func(n int) model.Matrix {
 		m := make(model.Matrix, n)
@@ -618,6 +658,28 @@ func TestResolveNodePodUsage_SeriesBound(t *testing.T) {
 	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), req)
 	require.NoError(t, err)
 	assert.Len(t, got.Pods, 1501)
+}
+
+// An exceeded series bound wins over ErrNoUsageSeries: the pod is discovered
+// and has no CPU or memory series, so only the bound being checked first
+// keeps the error from reading as missing usage.
+func TestResolveNodePodUsage_SeriesBoundWinsOverNoUsageSeries(t *testing.T) {
+	ifaces := make(model.Matrix, 1001)
+	for i := range ifaces {
+		ifaces[i] = ifaceSeries("cali"+strconv.Itoa(i), 1)
+	}
+	u := &usageUpstream{
+		rows: []map[string]string{podRow("ns", "p", "u1", false)},
+		mats: map[promql.Query]model.Matrix{promql.QNodeRootNetworkReceive: ifaces},
+	}
+	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.Error(t, err)
+	require.NotErrorIs(t, err, build.ErrNoUsageSeries)
+	assert.Contains(t, err.Error(), string(promql.QNodeRootNetworkReceive)+" returned 1001 series, above the 1000 bound")
+
+	delete(u.mats, promql.QNodeRootNetworkReceive)
+	_, err = build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.ErrorIs(t, err, build.ErrNoUsageSeries, "precondition: without the bound the outcome is missing usage")
 }
 
 // The result is a pure function of the upstream data: series order and point

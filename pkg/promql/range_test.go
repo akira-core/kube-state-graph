@@ -99,42 +99,6 @@ func cpuRangeQuery(az ...string) RangeQuery {
 	}
 }
 
-// --- AlignRange ------------------------------------------------------------
-
-func TestAlignRange(t *testing.T) {
-	at := func(s string) time.Time {
-		v, err := time.Parse(time.RFC3339, "2026-01-02T"+s+"Z")
-		require.NoError(t, err)
-		return v
-	}
-	s, e := AlignRange(at("11:00:10"), at("12:00:50"), time.Minute)
-	assert.Equal(t, at("11:00:00"), s)
-	assert.Equal(t, at("12:00:00"), e, "floored, not rounded")
-
-	s, e = AlignRange(at("11:00:10"), at("11:00:50"), time.Minute)
-	assert.Equal(t, at("11:00:00"), s)
-	assert.Equal(t, at("11:00:00"), e, "a collapsed pair is returned, not rejected")
-
-	s, e = AlignRange(at("11:00:10"), at("11:00:50"), 500*time.Millisecond)
-	assert.Equal(t, at("11:00:10"), s, "a sub-second step leaves the inputs unchanged")
-	assert.Equal(t, at("11:00:50"), e)
-
-	s, _ = AlignRange(time.Unix(100, 0), time.Unix(200, 0), 7*time.Second)
-	assert.Equal(t, time.Unix(98, 0), s, "the grid is anchored at the Unix epoch")
-
-	s, _ = AlignRange(time.Unix(-50, 0), time.Unix(0, 0), time.Minute)
-	assert.Equal(t, time.Unix(-60, 0), s, "a pre-epoch instant is floored, not truncated toward zero")
-
-	// Outside 1678..2262 UnixNano wraps; the whole-second grid must not.
-	early := time.Date(1600, 1, 1, 0, 0, 10, 0, time.UTC)
-	s, e = AlignRange(early, early.Add(time.Hour), time.Minute)
-	assert.Equal(t, time.Date(1600, 1, 1, 0, 0, 0, 0, time.UTC), s)
-	assert.Equal(t, time.Date(1600, 1, 1, 1, 0, 0, 0, time.UTC), e)
-
-	s, _ = AlignRange(time.Now(), time.Now(), time.Minute)
-	assert.NotContains(t, s.String(), "m=", "the floored instant carries no monotonic reading")
-}
-
 // --- mergeMatrices ---------------------------------------------------------
 
 func TestMergeMatrices_FirstWinsWhole(t *testing.T) {
@@ -362,10 +326,42 @@ func TestQueryRange_MergeAcrossBackends(t *testing.T) {
 	assert.Same(t, kept, got[0], "zone-a's copy wins whole")
 	assert.Equal(t, model.LabelValue("a"), got[1].Metric["pod"])
 	assert.Equal(t, model.LabelValue("b"), got[2].Metric["pod"], "distinct streams follow backend order")
+
+	// Every selected backend receives the identical statement and range.
+	want, ok := RenderNodeUsage(QContainerCPUUsage, 2*time.Minute, LabelKeys{}, cpuRangeQuery().Selector, "n1")
+	require.True(t, ok)
+	for name, f := range map[string]*fakeRangeBackend{"zone-a": fa, "zone-b": fb} {
+		calls, queries, ranges := f.seen()
+		require.Equal(t, 1, calls, name)
+		assert.Equal(t, want, queries[0], name)
+		assert.Equal(t, testRange, ranges[0], name)
+	}
 	out := buf.String()
 	assert.Contains(t, out, "level=DEBUG")
 	assert.Contains(t, out, "disagreed about a series' points")
 	assert.Contains(t, out, "conflicts=1")
+}
+
+// A range fan-out over several backends marks the caller's span with the
+// fan-out width, as an instant fan-out does; a single backend adds nothing.
+func TestQueryRange_SpanCarriesBackendFanout(t *testing.T) {
+	exp := installTestTracer(t)
+	fa, fb := &fakeRangeBackend{}, &fakeRangeBackend{}
+	r := routerWithQueriers(t, twoZoneTable(t), map[string]Querier{"zone-a": fa, "zone-b": fb}, nil)
+
+	for name, az := range map[string][]string{"both": nil, "one": {"zone-a"}} {
+		ctx, span := tracer.Start(t.Context(), "parent-"+name)
+		_, err := r.QueryRange(ctx, cpuRangeQuery(az...))
+		require.NoError(t, err)
+		span.End()
+	}
+	fanout := map[string]int64{}
+	for _, s := range exp.GetSpans() {
+		if n, ok := intSpanAttr(s, "kube_state_graph.backend_fanout"); ok {
+			fanout[s.Name] = n
+		}
+	}
+	assert.Equal(t, map[string]int64{"parent-both": 2}, fanout)
 }
 
 // Every leg reaches its client under the query's fixed name, never the

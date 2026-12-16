@@ -490,8 +490,6 @@ selection, fail-closed degradation and the unmatched-zone Warn are the same as
 for an instant query of the `kubelet` family; the merge is described under
 [Fan-out and merge](#fan-out-and-merge). Each selected backend takes its own
 slot, so two backends naming one store take two of its slots.
-`promql.AlignRange(start, end, step)` floors both ends to the step grid
-(Unix-epoch anchored).
 
 #### Node pod usage
 
@@ -501,7 +499,11 @@ network use moved, with the node's own root-cgroup CPU, memory and per-interface
 network:
 
 ```go
-start, end := promql.AlignRange(from, to, time.Minute)
+// Start and End must be multiples of Step from the Unix epoch; an unaligned
+// instant is rejected, never moved. Time.Truncate counts from year 1, a whole
+// number of days before the epoch, so it lands on the grid for any step that
+// divides 24h (floor Unix seconds yourself for any other step).
+start, end := from.Truncate(time.Minute), to.Truncate(time.Minute)
 usage, err := build.ResolveNodePodUsage(ctx, router, build.NodePodUsageRequest{
     Cluster: "c1",     // the raw cluster label; "unknown" is refused
     AZ:      "zone-a", // required, single-valued

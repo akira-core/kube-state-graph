@@ -92,7 +92,7 @@ A request SHALL carry a non-zero start, a non-zero end and a step that is a whol
 
 ### Requirement: Range must be aligned to the step
 
-Start and end SHALL each be an exact multiple of the step, counted in whole seconds from the Unix epoch for any representable instant; an unaligned instant SHALL fail the request before any upstream query is issued and SHALL NOT be silently moved. The engine SHALL export a helper that floors a start and an end to a step's grid. The helper SHALL return its inputs unchanged for a step below one second, and SHALL NOT itself reject a pair that flooring makes equal.
+Start and end SHALL each be an exact multiple of the step, counted in whole seconds from the Unix epoch for any representable instant; an unaligned instant SHALL fail the request before any upstream query is issued and SHALL NOT be silently moved.
 
 #### Scenario: Unaligned end is rejected
 
@@ -103,17 +103,6 @@ Start and end SHALL each be an exact multiple of the step, counted in whole seco
 
 - **WHEN** a request's start and end come from `time.Now` and the wall clock stepped between the two readings
 - **THEN** alignment, the point count and the discovery window are all judged on the wall-clock instants that are sent upstream
-
-#### Scenario: Helper floors both instants
-
-- **WHEN** the alignment helper is given start 11:00:10, end 12:00:50 and step 60 s
-- **THEN** it returns start 11:00:00 and end 12:00:00
-
-#### Scenario: Flooring collapses a short range
-
-- **WHEN** the alignment helper is given start 11:00:10, end 11:00:50 and step 60 s
-- **THEN** it returns 11:00:00 for both
-- **AND** a request carrying that pair fails because its end is not after its start
 
 ### Requirement: Point count is bounded before querying
 

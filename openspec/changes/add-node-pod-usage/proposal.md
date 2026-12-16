@@ -36,7 +36,7 @@ A Go embedder of the graph engine that is looking at one Kubernetes node has no 
   - valid, distinct `az` / `env` label keys;
   - `End > Start`;
   - a step and minimum lookback in whole seconds, the lookback at most one hour;
-  - `Start` and `End` aligned to `Step`, else rejected, with an exported alignment helper for callers;
+  - `Start` and `End` aligned to `Step`, else rejected; the caller floors them;
   - a maximum point count per series;
   - a series bound settable from 1 to 10000, default 1000.
 
@@ -63,7 +63,7 @@ A Go embedder of the graph engine that is looking at one Kubernetes node has no 
 ## Impact
 
 - **Code:**
-  - `pkg/promql`: range client, router and guard path, the eight new query constants with their `queryDims` / `queryFamily` entries, `RenderNodeUsage`, and the alignment helper.
+  - `pkg/promql`: range client, router and guard path, the eight new query constants with their `queryDims` / `queryFamily` entries, and `RenderNodeUsage`.
   - `pkg/build`: the new resolver and its querier interface.
   - `.mockery.yaml` plus regenerated `pkg/build/mocks/`.
   - `pkg/promql` family and selector completeness tests, with the eight constants excluded from the empty-selector baseline as `QAppMetadata` is.

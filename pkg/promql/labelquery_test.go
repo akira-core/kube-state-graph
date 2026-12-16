@@ -447,6 +447,34 @@ func TestQueryLabels_OrderIndependentOfBackendArrival(t *testing.T) {
 func TestQueryLabels_ResultBound(t *testing.T) {
 	tbl := twoZoneTable(t)
 
+	// A zero Limit means DefaultLabelQueryLimit (10000), the bound the node
+	// pod usage discovery relies on: it sets no Limit of its own.
+	manyPods := func(n int) model.Vector {
+		v := make(model.Vector, n)
+		for i := range v {
+			v[i] = sample("kube_pod_info", map[string]string{"pod": fmt.Sprintf("p-%d", i)}, 1)
+		}
+		return v
+	}
+	t.Run("zero limit is the default bound", func(t *testing.T) {
+		require.Equal(t, 10000, DefaultLabelQueryLimit)
+		fakes := fakesFor(tbl)
+		fakes["zone-a"].vec = manyPods(DefaultLabelQueryLimit + 1)
+		r := routerForTable(t, tbl, fakes)
+		q := labelQueryAt(FamilyKSM, "kube_pod_info")
+		require.Zero(t, q.Limit)
+		got, err := r.QueryLabels(t.Context(), q)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "result count 10001 exceeds limit 10000")
+		assert.Nil(t, got)
+
+		fakes = fakesFor(tbl)
+		fakes["zone-a"].vec = manyPods(DefaultLabelQueryLimit)
+		got, err = routerForTable(t, tbl, fakes).QueryLabels(t.Context(), q)
+		require.NoError(t, err)
+		assert.Len(t, got, DefaultLabelQueryLimit, "the bound is inclusive")
+	})
+
 	t.Run("over bound fails", func(t *testing.T) {
 		fakes := fakesFor(tbl)
 		fakes["zone-a"].vec = model.Vector{
