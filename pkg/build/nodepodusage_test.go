@@ -180,6 +180,29 @@ func TestResolveNodePodUsage_AssemblesPodsAndNode(t *testing.T) {
 	assert.Equal(t, []float64{800}, values(eth0.TransmitBytesPerSecond))
 }
 
+// The reader drops Cilium's lxc* pod endpoints itself, so the result does not
+// rest on the node network queries' matcher alone: a store that still returns
+// them (the mock applies no matcher) lists only the other interfaces.
+func TestResolveNodePodUsage_LxcInterfacesAreNotReported(t *testing.T) {
+	u := fullUpstream()
+	u.mats[promql.QNodeRootNetworkReceive] = model.Matrix{
+		ifaceSeries("lxc1a2b3c4d5e6f", 300), ifaceSeries("eth0", 1000), ifaceSeries("lxc_health", 1), ifaceSeries("cilium_host", 20),
+	}
+	u.mats[promql.QNodeRootNetworkTransmit] = model.Matrix{ifaceSeries("lxc1a2b3c4d5e6f", 200), ifaceSeries("eth0", 800)}
+
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+
+	names := make([]string, len(got.NodeUsage.Interfaces))
+	for i, iface := range got.NodeUsage.Interfaces {
+		names[i] = iface.Interface
+	}
+	assert.Equal(t, []string{"cilium_host", "eth0"}, names)
+	assert.Equal(t, []float64{20}, values(got.NodeUsage.Interfaces[0].ReceiveBytesPerSecond))
+	assert.Empty(t, got.NodeUsage.Interfaces[0].TransmitBytesPerSecond)
+	assert.Equal(t, []float64{800}, values(got.NodeUsage.Interfaces[1].TransmitBytesPerSecond))
+}
+
 // Discovery covers (Start - lookback, End] and every leg carries the request's
 // identity, range and label keys.
 func TestResolveNodePodUsage_IssuedQueries(t *testing.T) {

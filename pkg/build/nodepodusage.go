@@ -77,8 +77,9 @@ type NodePodUsageRequest struct {
 	MinLookback time.Duration
 	// MaxSeries bounds each usage query's merged result. It counts every pod
 	// name seen over the range, pod churn included, and for the node network
-	// queries every host interface, which on a CNI with one interface per pod
-	// (Calico cali*, Cilium lxc*) is about one per pod name too. Zero means
+	// queries every reported host interface, which on a CNI with one interface
+	// per pod (Calico cali*) is about one per pod name too. Cilium's lxc* pod
+	// endpoints are not returned and do not count. Zero means
 	// DefaultNodeUsageMaxSeries; otherwise 1 to promql.DefaultLabelQueryLimit.
 	MaxSeries int
 	// LabelKeys names the az / env labels; the zero value means the defaults.
@@ -129,10 +130,11 @@ type NodeUsage struct {
 	CPUCores []UsagePoint
 	// MemoryWorkingSetBytes is the node's peak working set within each lookback.
 	MemoryWorkingSetBytes []UsagePoint
-	// Interfaces are the host network namespace's interfaces, by name. They are
-	// deliberately never summed: CNI host-side interfaces (cali*, lxc*,
-	// cilium_*, cni0, flannel.1, tunl0, vxlan.calico) carry the same pod
-	// traffic as the physical NIC, so a sum over all of them double counts.
+	// Interfaces are the host network namespace's interfaces, by name, except
+	// Cilium's lxc* pod endpoints, whose traffic is each pod's own network
+	// series. They are deliberately never summed: CNI host-side interfaces
+	// (cali*, cilium_*, cni0, flannel.1, tunl0, vxlan.calico) carry the same
+	// pod traffic as the physical NIC, so a sum over all of them double counts.
 	Interfaces []InterfaceUsage
 }
 
@@ -227,8 +229,8 @@ func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsa
 // rest. The series bound is checked after every leg returned, in the fixed leg
 // order, so the error names the same leg whichever finished first. The node
 // network legs count interfaces, and a CNI that gives each pod its own
-// host-side interface (Calico cali*, Cilium lxc*) makes that count grow with
-// the pods seen over the range.
+// host-side interface (Calico cali*) makes that count grow with the pods seen
+// over the range; Cilium's lxc* endpoints never leave the store.
 func readNodeUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequest, p nodeUsageParams) (nodeUsageReads, error) {
 	var reads nodeUsageReads
 	g, gctx := errgroup.WithContext(ctx)

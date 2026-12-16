@@ -25,10 +25,19 @@ type nodeUsageRender struct {
 // Every pod-level read requires a namespace and a pod, which also keeps the
 // root cgroup (`pod=""`) out of every pod. The node reads select the root
 // cgroup alone.
+//
+// The node network reads also leave out Cilium's host-side pod endpoints and
+// its health endpoint (`lxc*`): their traffic is each pod's own network
+// series, and one stream per pod endpoint would count toward the series bound.
+// The interface label survives `sum by (node,interface)`, so this is a
+// pushdown of the reader's own lxc* discard, not an aggregation-population
+// matcher; PromQL anchors the regex, so it drops exactly the names with the
+// `lxc` prefix.
 const (
-	podContainerSelector = `container!="",container!="POD",namespace!="",pod!=""`
-	podSandboxSelector   = `namespace!="",pod!=""`
-	nodeRootSelector     = `id="/"`
+	podContainerSelector  = `container!="",container!="POD",namespace!="",pod!=""`
+	podSandboxSelector    = `namespace!="",pod!=""`
+	nodeRootSelector      = `id="/"`
+	nodeRootIfaceSelector = `id="/",interface!~"lxc.*"`
 )
 
 // Aggregation templates. rate is taken per series BEFORE the sum, so a
@@ -53,8 +62,8 @@ var nodeUsageRenders = map[Query]nodeUsageRender{
 	QContainerNetworkTransmit:  {metric: string(QContainerNetworkTransmit), fixed: podSandboxSelector, format: podRateFormat},
 	QNodeRootCPUUsage:          {metric: string(QContainerCPUUsage), fixed: nodeRootSelector, format: nodeRateFormat},
 	QNodeRootMemoryWorkingSet:  {metric: string(QContainerMemoryWorkingSet), fixed: nodeRootSelector, format: nodeMemoryFormat},
-	QNodeRootNetworkReceive:    {metric: string(QContainerNetworkReceive), fixed: nodeRootSelector, format: nodeIfaceRateFormat},
-	QNodeRootNetworkTransmit:   {metric: string(QContainerNetworkTransmit), fixed: nodeRootSelector, format: nodeIfaceRateFormat},
+	QNodeRootNetworkReceive:    {metric: string(QContainerNetworkReceive), fixed: nodeRootIfaceSelector, format: nodeIfaceRateFormat},
+	QNodeRootNetworkTransmit:   {metric: string(QContainerNetworkTransmit), fixed: nodeRootIfaceSelector, format: nodeIfaceRateFormat},
 }
 
 // IsNodeUsageQuery reports whether q is one of the eight node-usage queries,

@@ -143,8 +143,15 @@ func assembleNode(reads nodeUsageReads) NodeUsage {
 	}
 }
 
+// ciliumEndpointPrefix names Cilium's host-side pod endpoints and its health
+// endpoint. Their traffic is each pod's own network series, so they are never
+// reported; the node network queries' `interface!~"lxc.*"` matcher pushes this
+// same discard upstream.
+const ciliumEndpointPrefix = "lxc"
+
 // seriesByInterface keys a node network matrix by interface name. A stream
-// without an interface label names no interface and is skipped.
+// without an interface label names no interface and is skipped, and so is a
+// Cilium pod endpoint (ciliumEndpointPrefix).
 func seriesByInterface(m model.Matrix) map[string][]UsagePoint {
 	out := make(map[string][]UsagePoint, len(m))
 	for _, s := range m {
@@ -152,7 +159,7 @@ func seriesByInterface(m model.Matrix) map[string][]UsagePoint {
 			continue
 		}
 		n := string(s.Metric["interface"])
-		if n == "" {
+		if n == "" || strings.HasPrefix(n, ciliumEndpointPrefix) {
 			continue
 		}
 		if _, dup := out[n]; dup {

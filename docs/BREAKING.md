@@ -1,3 +1,15 @@
+# BREAKING — node pod usage no longer reports Cilium `lxc*` interfaces
+
+*Change: `skip-lxc-node-interfaces`.*
+
+**What changed.** `build.ResolveNodePodUsage` leaves every interface whose name starts with `lxc` out of `NodeUsage.Interfaces`. These are Cilium's host-side pod endpoints and `lxc_health`. The two node network queries carry a fixed `interface!~"lxc.*"` matcher, so the upstream store never returns those streams and they no longer count toward `MaxSeries`; the reader drops the same names as well. Physical interfaces, `cilium_host`, `cilium_net`, `cilium_vxlan` and every other CNI's interfaces (Calico `cali*`, for example) are reported as before. No request field, result field, HTTP route or graph build changes.
+
+**Who is affected.** An embedder that reads `lxc*` entries from `NodeUsage.Interfaces` on Cilium nodes. A Cilium node that ran more pod endpoints over the range than `MaxSeries` used to fail on `node_root_network_receive`; it now succeeds. Any other interface named `lxc*`, such as an LXC bridge `lxcbr0`, is left out too.
+
+**Migration.** Read a pod's traffic from its own `PodUsage.NetworkReceiveBytesPerSecond` / `NetworkTransmitBytesPerSecond`; the host end of a pod endpoint carries the same bytes in the opposite direction. No code change is needed otherwise. Rollback is pinning the previous version.
+
+---
+
 # BREAKING — `go 1.27.1` and raised module requirements for the Istio, `x/net` and Go security fixes
 
 *Change: dependency and toolchain bump (`istio.io/istio`, `golang.org/x/net`, `go1.27.5`), clearing every advisory `govulncheck` reported.*
