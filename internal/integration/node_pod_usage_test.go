@@ -382,6 +382,28 @@ func (s *nodePodUsageSuite) TestPodThatStartsMidRange() {
 	approxAll(s, late.MemoryWorkingSetBytes, 64, "memory")
 }
 
+// Series without a cluster label sit in the `unknown` bucket, which the
+// lookup cannot address: a request for the raw cluster c1 matches none of
+// them exactly, so the node reads as unobserved rather than adopting them.
+func (s *nodePodUsageSuite) TestSeriesWithoutClusterLabel() {
+	from, to := usageStart.Add(-5*time.Minute), usageEnd
+	const noCluster = `az="zone-a",env="prod",node="worker-g"`
+	var b strings.Builder
+	for t := from; !t.After(to); t = t.Add(scrape) {
+		ms := t.UnixMilli()
+		fmt.Fprintf(&b, "kube_pod_info{%s,namespace=\"ns\",pod=\"orphan\",uid=\"u-g\",host_network=\"false\"} 1 %d\n", noCluster, ms)
+		fmt.Fprintf(&b, "container_cpu_usage_seconds_total{%s,namespace=\"ns\",pod=\"orphan\",container=\"app\",id=\"/g/app\"} %g %d\n", noCluster, 0.5*t.Sub(from).Seconds(), ms)
+		fmt.Fprintf(&b, "container_cpu_usage_seconds_total{%s,id=\"/\"} %g %d\n", noCluster, 2*t.Sub(from).Seconds(), ms)
+	}
+	s.ingest(&b,
+		`kube_pod_info{node="worker-g",pod="orphan"}`,
+		`container_cpu_usage_seconds_total{node="worker-g",id="/"}`,
+	)
+
+	_, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-g"))
+	s.Require().ErrorIs(err, build.ErrNodeNotObserved)
+}
+
 func (s *nodePodUsageSuite) TestUnobservedNode() {
 	_, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-nowhere"))
 	s.Require().ErrorIs(err, build.ErrNodeNotObserved)

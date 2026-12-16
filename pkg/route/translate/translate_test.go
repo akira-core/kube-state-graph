@@ -1,8 +1,10 @@
 package translate_test
 
 import (
+	"encoding/json"
 	"runtime"
 	"testing"
+	"time"
 
 	envoyroute "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	networking "istio.io/api/networking/v1alpha3"
@@ -11,6 +13,7 @@ import (
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/protocol"
 	"istio.io/istio/pkg/config/schema/gvk"
+	"istio.io/istio/pkg/kube/krt"
 
 	"github.com/akira-core/kube-state-graph/pkg/route/translate"
 )
@@ -192,6 +195,68 @@ func TestTranslatorNoGoroutineLeak(t *testing.T) {
 	if after > before+10 {
 		t.Fatalf("goroutine growth after 200 translations: before=%d after=%d", before, after)
 	}
+}
+
+// TestTranslatorNoDebugHandlerGrowth asserts repeated translation leaves
+// nothing registered with krt.GlobalDebugHandler. A derived krt collection
+// unregisters itself from its own goroutine once the translation's stop
+// channel closes, so the count settles back shortly after; a static
+// collection registered there has no such goroutine and stays for the life
+// of the process, a leak a long-lived API server grows without bound.
+func TestTranslatorNoDebugHandlerGrowth(t *testing.T) {
+	const ns = "gw-000"
+	dh := "svc-000-0-exact." + ns + ".svc.cluster.local"
+	in := translate.ScopedInput{
+		Configs: []config.Config{
+			gwConfig("gw-000", "istio-system", map[string]string{"istio": "gw-000"}, []string{"*.gw000.example.com"}),
+			{
+				Meta: config.Meta{GroupVersionKind: gvk.VirtualService, Name: "svc0", Namespace: ns},
+				Spec: &networking.VirtualService{
+					Hosts:    []string{"svc0.gw000.example.com"},
+					Gateways: []string{"istio-system/gw-000"},
+					Http:     []*networking.HTTPRoute{route(exact("/healthz"), dh, 8080)},
+				},
+			},
+		},
+		Services: []*model.Service{svc(dh, ns, 8080)},
+		Proxy:    translate.GatewayProxy{Name: "gw-000", Namespace: "istio-system", Labels: map[string]string{"istio": "gw-000"}},
+	}
+	tr := translate.NewTranslator()
+	if _, err := tr.Translate(t.Context(), in); err != nil { // warm up
+		t.Fatal(err)
+	}
+	before := debugCollections(t)
+	for i := range 20 {
+		if _, err := tr.Translate(t.Context(), in); err != nil {
+			t.Fatalf("iteration %d: %v", i, err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		after := debugCollections(t)
+		if after <= before {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("krt.GlobalDebugHandler kept entries after 20 translations: before=%d after=%d", before, after)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// debugCollections counts the collections registered with
+// krt.GlobalDebugHandler; its JSON form is one array element per collection.
+func debugCollections(t *testing.T) int {
+	t.Helper()
+	b, err := json.Marshal(krt.GlobalDebugHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(b, &entries); err != nil {
+		t.Fatal(err)
+	}
+	return len(entries)
 }
 
 // TestMultiPortBackendServiceClusters proves a single backend Service carrying

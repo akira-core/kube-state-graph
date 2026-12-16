@@ -55,6 +55,7 @@ import (
 	"istio.io/istio/pkg/config/protocol"
 	"istio.io/istio/pkg/config/schema/collections"
 	"istio.io/istio/pkg/config/schema/gvk"
+	"istio.io/istio/pkg/kube/krt"
 
 	"github.com/akira-core/kube-state-graph/pkg/route/gwresolve"
 )
@@ -310,7 +311,12 @@ func buildScopedEnv(ctx context.Context, in ScopedInput) (*model.Environment, fu
 
 	m := mesh.DefaultMeshConfig()
 	env := model.NewEnvironment()
-	env.Watcher = meshwatcher.NewTestWatcher(m)
+	// A static collection, not meshwatcher.NewTestWatcher: the test watcher
+	// registers its static MeshConfig collection with krt.GlobalDebugHandler,
+	// and a static collection has no run goroutine to unregister it when the
+	// translation ends, so every translation leaked one entry (~230 KiB) for
+	// the life of the process. Built with no debugger, it registers nothing.
+	env.Watcher = meshwatcher.ConfigAdapter(krt.NewStatic(&meshwatcher.MeshConfigResource{MeshConfig: m}, true))
 
 	xdsUpdater := model.NewEndpointIndexUpdater(env.EndpointIndex)
 

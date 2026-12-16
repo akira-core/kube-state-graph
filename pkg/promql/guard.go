@@ -202,7 +202,7 @@ func cloneVector(v model.Vector) model.Vector {
 
 // fetch acquires the store's slot and issues the real query.
 func (g *guard) fetch(ctx context.Context, backend, name, query string, ts time.Time) (model.Vector, error) {
-	ctx, release, err := g.acquire(ctx, backend, name)
+	ctx, release, err := g.acquire(ctx, backend, opInstant, name)
 	if err != nil {
 		return nil, err
 	}
@@ -213,13 +213,14 @@ func (g *guard) fetch(ctx context.Context, backend, name, query string, ts time.
 // acquire takes the store's concurrency slot (when bounded), records the wait
 // and the in-flight gauge, and returns the context to issue under plus the
 // release to defer. Instant misses and range queries share it, so both obey
-// one limit, one wait order and one set of slot metrics.
-func (g *guard) acquire(ctx context.Context, backend, name string) (context.Context, func(), error) {
+// one limit, one wait order and one set of slot metrics. op prefixes the
+// error, so a range query's slot wait reads as one.
+func (g *guard) acquire(ctx context.Context, backend, op, name string) (context.Context, func(), error) {
 	release := func() {}
 	if g.sem != nil {
 		start := time.Now()
 		if err := g.sem.Acquire(ctx, 1); err != nil {
-			return ctx, nil, fmt.Errorf("prom query %s: waiting for upstream slot: %w", name, err)
+			return ctx, nil, fmt.Errorf("%s %s: waiting for upstream slot: %w", op, name, err)
 		}
 		release = func() { g.sem.Release(1) }
 		wait := time.Since(start)
@@ -240,9 +241,9 @@ func (g *guard) acquire(ctx context.Context, backend, name string) (context.Cont
 func (g *guard) queryRange(ctx context.Context, backend, name, query string, r Range) (model.Matrix, error) {
 	rq, ok := g.inner.(RangeQuerier)
 	if !ok {
-		return nil, fmt.Errorf("prom range query %s: %w", name, ErrRangeUnsupported)
+		return nil, fmt.Errorf("%s %s: %w", opRange, name, ErrRangeUnsupported)
 	}
-	ctx, release, err := g.acquire(ctx, backend, name)
+	ctx, release, err := g.acquire(ctx, backend, opRange, name)
 	if err != nil {
 		return nil, err
 	}

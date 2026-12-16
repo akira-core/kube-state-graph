@@ -744,6 +744,16 @@ func TestResolveNodePodUsage_IncompleteRowsListNoPod(t *testing.T) {
 	}}
 	_, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
 	require.ErrorIs(t, err, build.ErrNodeNotObserved)
+
+	// The same rows beside a root-cgroup series: the node is observed, and
+	// since the rows list no pod there is no pod to lack usage, so the
+	// result is an idle node rather than ErrNoUsageSeries.
+	u.mats = map[promql.Query]model.Matrix{promql.QNodeRootCPUUsage: {nodeSeries(0.3)}}
+	got, err := build.ResolveNodePodUsage(t.Context(), u.querier(t), usageRequest())
+	require.NoError(t, err)
+	assert.NotNil(t, got.Pods)
+	assert.Empty(t, got.Pods)
+	assert.Equal(t, []float64{0.3}, values(got.NodeUsage.CPUCores))
 }
 
 // A node with no discovered pod and no root-cgroup series is still observed

@@ -40,6 +40,13 @@ func (r Range) validate() error {
 	return nil
 }
 
+// Error prefixes of the two query paths. The guard's slot wait and the
+// fan-out are shared, so each takes the prefix of the path that called it.
+const (
+	opInstant = "prom query"
+	opRange   = "prom range query"
+)
+
 // RangeQuerier is the OPTIONAL capability a client offers to issue a range
 // query. *Client implements it. The per-store guard does not: the router sends
 // a range leg to the guard's unexported range path, which needs the client the
@@ -116,7 +123,7 @@ func (f *fanoutQuerier) issueRange(ctx context.Context, fam Family, name, query 
 	if len(selected) == 0 {
 		return model.Matrix{}, nil
 	}
-	parts, err := fanout(ctx, f, selected, name, func(ctx context.Context, q Querier, backend string) (model.Matrix, error) {
+	parts, err := fanout(ctx, f, selected, opRange, name, func(ctx context.Context, q Querier, backend string) (model.Matrix, error) {
 		return rangeVia(ctx, q, backend, name, query, r)
 	})
 	if err != nil {
