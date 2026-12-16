@@ -270,7 +270,7 @@ func (f *fanoutQuerier) issue(ctx context.Context, fam Family, name, query strin
 	if len(selected) == 0 {
 		return model.Vector{}, nil
 	}
-	parts, err := fanout(ctx, f, selected, name, func(ctx context.Context, q Querier, backend string) (model.Vector, error) {
+	parts, err := fanout(ctx, f, selected, opInstant, name, func(ctx context.Context, q Querier, backend string) (model.Vector, error) {
 		return instantVia(ctx, q, backend, name, query, ts)
 	})
 	if err != nil {
@@ -334,8 +334,8 @@ func (f *fanoutQuerier) selectFor(ctx context.Context, fam Family, name string) 
 // fanout issues one call per selected backend and returns the results in
 // selection order (ascending backend name). Any backend error fails the whole
 // fan-out, naming the backend; a leg cancelled only because a sibling failed
-// is not counted as that backend's failure.
-func fanout[T any](ctx context.Context, f *fanoutQuerier, selected []Backend, name string, call func(ctx context.Context, q Querier, backend string) (T, error)) ([]T, error) {
+// is not counted as that backend's failure. op prefixes its own errors.
+func fanout[T any](ctx context.Context, f *fanoutQuerier, selected []Backend, op, name string, call func(ctx context.Context, q Querier, backend string) (T, error)) ([]T, error) {
 	parts := make([]T, len(selected))
 	g, gctx := errgroup.WithContext(ctx)
 	// The limit is the selection size, so the fan-out adds no unbounded
@@ -346,7 +346,7 @@ func fanout[T any](ctx context.Context, f *fanoutQuerier, selected []Backend, na
 		g.Go(func() error {
 			q, ok := f.clients[b.Name()]
 			if !ok {
-				return fmt.Errorf("prom query %s: backend %q has no client", name, b.Name())
+				return fmt.Errorf("%s %s: backend %q has no client", op, name, b.Name())
 			}
 			out, err := call(gctx, q, b.Name())
 			if err != nil {

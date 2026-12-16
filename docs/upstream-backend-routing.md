@@ -85,7 +85,7 @@ turn a zone-scoped backend into a catch-all.
 ## Query families
 
 Every query belongs to exactly one family. The mapping is hardcoded
-(`queryFamily` in `pkg/promql/queries.go`) and has no configuration surface.
+(`queryFamily` in `pkg/promql/family.go`) and has no configuration surface.
 
 | Family | Series | Routed by zone? |
 |---|---|---|

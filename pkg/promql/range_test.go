@@ -518,3 +518,32 @@ func TestGuard_RangeUnsupportedInner(t *testing.T) {
 	_, err := g.queryRange(t.Context(), "", "q", "q", testRange)
 	require.ErrorIs(t, err, ErrRangeUnsupported)
 }
+
+// A range query that gives up waiting for the store's slot says it was a
+// range query: the slot wait is shared with the instant path, which keeps
+// its own prefix.
+func TestGuard_RangeSlotWaitErrorNamesTheRangePath(t *testing.T) {
+	block := make(chan struct{})
+	inner := &fakeRangeBackend{block: block}
+	g := Guard(inner, WithMaxConcurrency(1)).(*guard)
+
+	held := make(chan error, 1)
+	go func() {
+		_, err := g.queryRange(t.Context(), "", string(QContainerCPUUsage), "q", testRange)
+		held <- err
+	}()
+	require.Eventually(t, func() bool { c, _, _ := inner.seen(); return c == 1 }, time.Second, time.Millisecond)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := g.queryRange(ctx, "", string(QContainerCPUUsage), "q", testRange)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "prom range query "+string(QContainerCPUUsage)+": waiting for upstream slot")
+
+	_, err = g.fetch(ctx, "", string(QPodInfo), "q", time.Unix(0, 0))
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "prom query "+string(QPodInfo)+": waiting for upstream slot")
+
+	close(block)
+	require.NoError(t, <-held)
+}
