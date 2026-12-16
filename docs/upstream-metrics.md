@@ -19,6 +19,10 @@ one scoped exception is the application-metadata metric: its name comes from
 `--app-metadata-metric` / `KSG_APP_METADATA_METRIC`, and an unset name issues
 no query. See [Application metadata](#application-metadata).
 
+The node pod usage lookup (`build.ResolveNodePodUsage`, a Go API with no HTTP
+route) reads four cAdvisor series. They are not graph inputs; see
+[cAdvisor (node pod usage lookup only)](#cadvisor-node-pod-usage-lookup-only).
+
 Install-side companions:
 
 - kube-state-metrics collectors, RBAC, Helm values, allowlists →
@@ -40,6 +44,8 @@ Install-side companions:
 `up` is a diagnostic, not graph data. The other 46 series are the graph inputs.
 The application-metadata metric is **not** in this inventory: its name is
 operator-configured, and it is absent unless that name is set.
+The four cAdvisor series the node pod usage lookup reads are not in it either:
+no graph build queries them.
 
 ## Fan-out per `/v1/graph` request
 
@@ -594,7 +600,7 @@ degrade as in the last column.
 
 | Metric | Graph role | Labels read | Empty vector |
 |---|---|---|---|
-| `kube_pod_info` | `type="pod"` nodes; `pod-to-node` via `node`; `data.ipaddress` from `pod_ip` (`host_ip` is not exported) | `cluster`, `namespace`, `pod`, `uid`, `node`, `pod_ip` | No pods |
+| `kube_pod_info` | `type="pod"` nodes; `pod-to-node` via `node`; `data.ipaddress` from `pod_ip` (`host_ip` is not exported) | `cluster`, `namespace`, `pod`, `uid`, `node`, `pod_ip`; `host_network` only by the [node pod usage lookup](#cadvisor-node-pod-usage-lookup-only) | No pods |
 | `kube_node_info` | `type="node"` nodes | `cluster`, `node` | No K8s nodes |
 | `kube_node_status_addresses{type=~"ExternalIP\|InternalIP"}` | Node `data.ipaddress` — ExternalIP preferred, InternalIP fallback; other address types ignored; duplicate `(cluster, node)` within a type keeps the lexically-smallest address | `cluster`, `node`, `type`, `address` | Node has no `ipaddress` |
 | `kube_node_labels` | Node `labels` (KSM `label_*` keys) | `cluster`, `node`, `label_*` | Node `labels` empty of those keys |
@@ -733,6 +739,106 @@ OPTIONAL (log-and-continue). Namespaced — `?cluster=` / `?namespace=` /
 
 Per-field independent: a used-only or capacity-only result still populates
 what it can.
+
+## cAdvisor (node pod usage lookup only)
+
+`build.ResolveNodePodUsage` reads one node's pods and their CPU, memory and
+network over a time range, plus the node's own whole-machine use. It is a Go
+API for embedders and has no HTTP route. **No graph build issues any of these
+queries**: they sit outside the inventory above, every fan-out count and the
+store check under [Verifying the store](#verifying-the-store).
+
+The eight usage queries belong to the `kubelet` family, so they are routed by
+`az` like the volume stats and need no routing-table edit. They are **range**
+queries (`/api/v1/query_range`) evaluated at the request's step. Each takes the
+request's `az` / `env` / `cluster` and `node="<node>"` as matchers, rendered
+after its fixed selector. The pod set is discovered by one
+[label query](upstream-backend-routing.md#label-query) on `kube_pod_info`.
+
+| Logical query | Issued expression (`W` = lookback, `M` = `az`, `env`, `cluster`, `node` matchers) |
+|---|---|
+| `container_cpu_usage_seconds_total` | `sum by (namespace,pod) (rate(container_cpu_usage_seconds_total{container!="",container!="POD",namespace!="",pod!="",M}[W]))` |
+| `container_memory_working_set_bytes` | `sum by (namespace,pod) (max by (namespace,pod,container) (max_over_time(container_memory_working_set_bytes{container!="",container!="POD",namespace!="",pod!="",M}[W])))` |
+| `container_network_receive_bytes_total` | `sum by (namespace,pod) (rate(container_network_receive_bytes_total{namespace!="",pod!="",M}[W]))` |
+| `container_network_transmit_bytes_total` | the same over `container_network_transmit_bytes_total` |
+| `node_root_cpu_usage` | `sum by (node) (rate(container_cpu_usage_seconds_total{id="/",M}[W]))` |
+| `node_root_memory_working_set` | `max by (node) (max_over_time(container_memory_working_set_bytes{id="/",M}[W]))` |
+| `node_root_network_receive` | `sum by (node,interface) (rate(container_network_receive_bytes_total{id="/",M}[W]))` |
+| `node_root_network_transmit` | the same over `container_network_transmit_bytes_total` |
+
+The four `node_root_*` names are logical: every self-metric, span and error
+carries them, and the issued metric is the cAdvisor series shown. `W` is the
+larger of the step and the request's minimum lookback (default 2m). On
+VictoriaMetrics `rate` also uses the last sample before the lookback, so a
+one-minute cAdvisor scrape leaves no gaps under the default. Prometheus needs
+two samples inside it, which a one-minute scrape meets only without jitter or
+a missed scrape: scrape every 30 s or less, or raise the minimum lookback.
+
+- **CPU** sums each application container's rate. The pause container
+  (`container="POD"`) and the pod-level cgroup (`container=""`) are excluded,
+  because the pod cgroup already contains its containers.
+- **Memory** is the sum of each application container's **peak** working set
+  within the lookback, not an instantaneous value.
+- **Network** exists only on the pod sandbox series (`container=""` under
+  containerd, `container="POD"` under CRI-O), so the network queries carry no
+  container matcher. A host-network pod's sandbox reads the node's interfaces,
+  so its network series are withheld: `host_network="true"` on any
+  discovered `kube_pod_info` row marks the pod.
+- **The node** comes from the root cgroup (`id="/"`), so it includes the
+  kubelet and system daemons. Its network stays **per interface**: CNI
+  host-side interfaces (`cali*`, `lxc*`, `cilium_*`, `cni0`, `flannel.1`,
+  `tunl0`, `vxlan.calico`) carry the same pod traffic as the physical NIC, so a
+  sum over all of them double counts.
+- **Restarts.** A recreated container or sandbox is a new series with its own
+  counter, so no point reads a cumulative total across the recreation. On
+  VictoriaMetrics a step whose lookback spans the recreation can read up to the
+  sum of both incarnations' rates, for at most one lookback.
+
+**Labelling prerequisites.** The per-pod series (CPU, memory, network) must
+carry `cluster`, the configured `az` / `env` labels, `node`, `namespace` and
+`pod`. The root-cgroup series (`id="/"`) carry no `namespace` or `pod` and need
+`cluster`, `az` / `env` and `node` only. The kubelet's
+`/metrics/cadvisor` endpoint emits `namespace`, `pod`, `container`, `id` and
+`interface` itself; `node` comes from the scrape job's relabelling (for
+example `__meta_kubernetes_node_name` to `node`), and `cluster` / `az` / `env`
+from the same external labels the other kubelet series carry. A series missing
+one matches no query. Three further prerequisites:
+
+- `kube_pod_info` must carry its stock `host_network` label. Without it a
+  host-network pod is not recognised, and the node's interfaces are reported
+  as that pod's network.
+- The series names assume the kubelet's built-in cAdvisor collector. With the
+  `PodAndContainerStatsFromCRI` feature gate on, `/metrics/cadvisor` is served
+  from the container runtime, whose series and labels are unverified: this is
+  an unsupported configuration. A miss of both pod CPU and pod memory surfaces
+  as `build.ErrNoUsageSeries`; a miss of only one of them, or of pod network,
+  goes silently empty.
+- The node figures need the root cgroup (`id="/"`) exported with the same
+  relabelling. On some cgroup v2 hosts the root-cgroup memory series is absent
+  or differs from the cgroup v1 figure: an absent one leaves node memory empty
+  while CPU and network still answer, and a differing one is returned as
+  reported.
+
+The lookup then reports:
+
+| Outcome | When |
+|---|---|
+| `build.ErrNodeNotObserved` | no `kube_pod_info` row and no pod or node cAdvisor series names the node: a mistyped `cluster` / `az` / `env` / `node`, a zone no backend declares, or an absent node |
+| `build.ErrNoUsageSeries` | `kube_pod_info` lists pods on the node, but neither the pod CPU nor the pod memory query matched a series: the cAdvisor series are missing from the `kubelet` store or lack a label above |
+
+A missing root cgroup or missing network series alone is not an error: those
+series are returned empty. Any query failure fails the lookup, as does a usage
+query returning more series than the request's bound (default 1000). Every pod
+name seen over the range counts, and so does every node interface: Calico and
+Cilium give each pod its own host-side interface. The bound is checked in a
+fixed query order, so the error always names the same query.
+
+To check a store, every name should appear with a `node` label:
+
+```promql
+count by (__name__) ({__name__=~"container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_network_receive_bytes_total|container_network_transmit_bytes_total", node!=""})
+count(container_cpu_usage_seconds_total{id="/", node!=""})
+```
 
 ## traces service-graph (3)
 

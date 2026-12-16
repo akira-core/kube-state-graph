@@ -289,8 +289,10 @@ func routeConfigNameFor(gwCfg config.Config, port int, reqHost string) (string, 
 // consulted is gone rather than faked.
 func buildScopedEnv(ctx context.Context, in ScopedInput) (*model.Environment, func(), error) {
 	// NewController, not the removed NewSyncController: the memory store is
-	// built on krt now and no longer distinguishes a synchronous monitor.
-	cc := memory.NewController(memory.MakeSkipValidation(collections.PilotGatewayAPI()))
+	// built on krt now and no longer distinguishes a synchronous monitor. It
+	// builds its own validation-skipping store, whose collections stop when
+	// Run's stop channel closes (the cleanup below).
+	cc := memory.NewController(collections.PilotGatewayAPI(), true)
 	configController, _ := configaggregate.MakeWriteableCache([]model.ConfigStoreController{cc}, cc)
 
 	// Populate the store FIRST. Ordering is now load-bearing: VirtualService
@@ -431,9 +433,14 @@ func setupProxy(env *model.Environment, pc *model.PushContext, gw GatewayProxy) 
 		p.IPAddresses = []string{"1.1.1.1"}
 	}
 
-	p.SetSidecarScope(pc)
+	// istiod's order (xds/ads.go, core.ConfigGenTest.SetupProxy): the
+	// gateway set depends on the service targets, and a router's sidecar
+	// scope now carries the VirtualServices bound to that gateway set
+	// (SidecarScope.GatewayVirtualServices), so it must come last. Scoping
+	// first leaves every gateway RouteConfiguration without vhosts.
 	p.SetServiceTargets(env.ServiceDiscovery)
 	p.SetGatewaysForProxy(pc)
+	p.SetSidecarScope(pc)
 	p.DiscoverIPMode()
 	return p
 }

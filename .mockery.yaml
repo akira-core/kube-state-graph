@@ -23,6 +23,7 @@ packages:
   github.com/akira-core/kube-state-graph/pkg/build:
     interfaces:
       LabelQuerier:
+      NodeUsageQuerier:
       RouteResolver:
   github.com/akira-core/kube-state-graph/pkg/route/store:
     interfaces:

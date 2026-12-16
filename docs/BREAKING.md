@@ -1,3 +1,52 @@
+# BREAKING — `go 1.27.1` and raised module requirements for the Istio, `x/net` and Go security fixes
+
+*Change: dependency and toolchain bump (`istio.io/istio`, `golang.org/x/net`, `go1.27.5`), clearing every advisory `govulncheck` reported.*
+
+**What changed.** `govulncheck` reported 23 advisories reachable from this module's code: 17 in the pinned `istio.io/istio` pseudo-version (GO-2026-7078 to GO-2026-7081 and GO-2026-7083 to GO-2026-7095), two in `golang.org/x/net` v0.63.0 that the standard library shares (GO-2026-7051, excessive CPU in IDNA processing, reached from `pkg/promql`'s HTTP client; GO-2026-7052, excessive CPU in `ReverseProxy` trailer forwarding), and four in the go1.27.4 standard library alone (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049). The module now requires:
+
+| module | before | after |
+|---|---|---|
+| `go` directive | 1.26.0 | **1.27.1** |
+| `toolchain` directive (and the server image's builder) | go1.27.4 | go1.27.5 |
+| `istio.io/istio` | v0.0.0-20260410004459-189832a289c1 | v0.0.0-20261203004201-f36614deb086 |
+| `istio.io/api` | v1.32.1 | v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80 |
+| `istio.io/client-go` | v1.29.0-alpha (pseudo-version) | v1.32.0-alpha.0.0.20261130233341-e4c9ab5d963f |
+| `k8s.io/api`, `apimachinery`, `client-go` (and the other `k8s.io/*`) | v0.35.3 | v0.37.1 |
+| `github.com/envoyproxy/go-control-plane/envoy` | v1.40.0 | v1.40.1-0.20261121235324-cf54211a9308 |
+| `google.golang.org/grpc` | v1.84.0 | v1.85.0 |
+| `golang.org/x/net` | v0.63.0 | v0.64.0 |
+| `sigs.k8s.io/gateway-api` | v1.5.1 | v1.7.0 |
+
+The `go` directive rises because the fixed `istio.io/istio` declares `go 1.27.1`, and `pkg/` still builds, vets and tests on Go 1.27.1 (CI job `embedder-go`). The `toolchain` line moves to go1.27.5, the release carrying the six standard-library fixes; it binds this module only, so an embedder's own toolchain decides whether its binary has them. The `istio.io/istio` commit is on Istio's master branch and is the earliest that carries every fix: each fix commit the Go vulnerability database names for the 17 advisories is an ancestor of it, and two name it directly. The `release-1.32` branch, which builds against the released `istio.io/api` v1.32.1, descended from only one of those commits when this change was made, so it is not used.
+
+`istio.io/api` moves to the pseudo-version that `istio.io/istio` commit is built against. It sorts BELOW every v1.32.0 pre-release and release tag (v1.32.0-beta.0 through v1.32.1) although it is newer code: the Istio master commit reads fields those tags lack (`PortTrafficPolicy.RetryBudget`, `JWTRule.OutputPayloadToMetadata`), so with any of them `istio.io/istio` does not compile. This repository's Dependabot ignores `istio.io/api` for that reason; it moves only together with `istio.io/istio`.
+
+`pkg/route` follows two istiod changes. The in-memory config store is built by `memory.NewController(schemas, skipValidation)`. A gateway proxy's sidecar scope is now set AFTER its gateways, istiod's own order, because a router's scope carries the VirtualServices bound to its gateway set; scoping first left every gateway RouteConfiguration without virtual hosts. Route outcomes are unchanged (the `pkg/route` suites, the route e2e and the oracle sweep pass).
+
+**Who is affected.**
+
+- An embedder on Go older than 1.27.1. With `GOTOOLCHAIN=local` the build fails, because this module requires `go >= 1.27.1`. With the default `GOTOOLCHAIN=auto`, Go downloads a newer toolchain.
+- **Every embedder that links `pkg/route`.** Its `go.mod` already requires `istio.io/api` v1.32.0 or newer, because v0.4.0 of this module required v1.32.0 and `go mod tidy` recorded it as `// indirect`. Minimum-version selection keeps that version, `go mod tidy` does not lower it, and `istio.io/istio` then fails to compile (`t.RetryBudget undefined`, `rule.OutputPayloadToMetadata undefined`). An embedder that does not link `pkg/route` compiles no Istio package; it only inherits the higher floors above.
+- Every importer inherits the higher `k8s.io/*`, `grpc` and `x/net` floors, whether or not it asks for them.
+
+**Migration.** Build with Go 1.27.1 or newer; go1.27.5 or newer also carries the standard-library fixes above. An embedder that links `pkg/route` must downgrade `istio.io/api` explicitly, in the same step as the upgrade: `go get github.com/akira-core/kube-state-graph@<version> istio.io/api@v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80`. Rollback is a revert, which brings the advisories back.
+
+---
+
+# NOT breaking — node pod usage lookup (`build.ResolveNodePodUsage`)
+
+*Change: `add-node-pod-usage`.*
+
+**What changed.** A Go-only lookup for embedders: given one node (raw `cluster`, `az`, `env`, `node`) and an aligned range and step, `build.ResolveNodePodUsage` returns every pod on that node over the range with its CPU, memory and network trend, plus the node's own root-cgroup CPU, memory and per-interface network. It reads cAdvisor through a new routed range path, `promql.Router.QueryRange`, and discovers pods with one `kube_pod_info` label query. New exported API: `promql.Range`, `promql.RangeQuery`, `promql.RangeQuerier`, `promql.ErrRangeUnsupported`, `promql.RenderNodeUsage`, `promql.IsNodeUsageQuery`, `promql.ValidateLabelValue`, `promql.IsLabelName`, `(*promql.Client).QueryRange`, eight `Query` constants in the `kubelet` family, and in `pkg/build` the request and result types, `NodeUsageQuerier`, four limit and default constants and three error sentinels. See [`upstream-backend-routing.md`](upstream-backend-routing.md#range-query) and [`upstream-metrics.md`](upstream-metrics.md#cadvisor-node-pod-usage-lookup-only).
+
+**Unchanged.** No HTTP route, flag, parameter, response body, self-metric name or existing signature moves, and no graph build issues the new queries. The routing table needs no edit: the queries ride the already-required `kubelet` family. Instant queries keep their guard order (cache → coalescing → slot); a range query takes only the slot.
+
+**Who is affected.** Nobody, unless they call the new lookup. A caller needs cAdvisor series in the `kubelet` store carrying `cluster`, the configured `az` / `env` labels and `node`. An embedder that implements `promql.Querier` with its own client and wants range queries implements `promql.RangeQuerier` too; without it the range path fails with `promql.ErrRangeUnsupported`.
+
+**Migration.** None. Rollback is a revert.
+
+---
+
 # BREAKING — the application-metadata metric no longer supplies a pod's Application
 
 *Change: `remove-app-metadata-pod-field`.*

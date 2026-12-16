@@ -266,65 +266,14 @@ func (f *fanoutQuerier) Instant(ctx context.Context, name, query string, ts time
 // rather than substitute for one another. Instant and QueryLabels share this
 // core so a change to zone selection or merge semantics moves both paths.
 func (f *fanoutQuerier) issue(ctx context.Context, fam Family, name, query string, ts time.Time) (model.Vector, error) {
-	selected := f.table.Select(fam, f.az)
+	selected := f.selectFor(ctx, fam, name)
 	if len(selected) == 0 {
-		// Two different situations reach here, and they deserve different log
-		// levels.
-		//
-		// An OPTIONAL family served by no backend at all is the documented
-		// normal state — the operator chose not to declare an alerting store,
-		// the leg contributes nothing, and every build is expected to land
-		// here. Warning on it once per build per query would train the
-		// operator to ignore the level. Debug.
-		//
-		// Anything else is a requested zone no backend declares: a required
-		// family that IS served, just not for this zone. An empty filtered
-		// result is a legitimate empty graph rather than an error, so it still
-		// returns an empty vector — but it is otherwise indistinguishable from
-		// an estate that genuinely holds nothing, so it warns.
-		if fam.Optional() && len(f.table.Select(fam, nil)) == 0 {
-			slog.DebugContext(ctx, "optional upstream family is served by no backend",
-				"query_name", name,
-				"family", string(fam),
-			)
-			return model.Vector{}, nil
-		}
-		slog.WarnContext(ctx, "no upstream backend serves this query for the requested zones",
-			"query_name", name,
-			"family", string(fam),
-			"az", f.az,
-		)
 		return model.Vector{}, nil
 	}
-
-	parts := make([]model.Vector, len(selected))
-	g, gctx := errgroup.WithContext(ctx)
-	// The limit is the selection size, so the fan-out adds no unbounded
-	// concurrency of its own. Zone restriction usually resolves this to one or
-	// two backends; the build deadline remains the real ceiling.
-	g.SetLimit(len(selected))
-	for i, b := range selected {
-		g.Go(func() error {
-			q, ok := f.clients[b.Name()]
-			if !ok {
-				return fmt.Errorf("prom query %s: backend %q has no client", name, b.Name())
-			}
-			out, err := instantVia(gctx, q, b.Name(), name, query, ts)
-			if err != nil {
-				// gctx ends while ctx lives only because a sibling failed; that
-				// sibling is the failing backend and is counted on its own.
-				if !siblingCancelled(ctx, gctx, err) {
-					routerMetricsOf(f.metrics).IncBackendQueryFailure(b.Name())
-				}
-				// Naming the backend is the whole point: with six upstreams,
-				// "upstream unreachable" is not actionable.
-				return fmt.Errorf("backend %q: %w", b.Name(), err)
-			}
-			parts[i] = out
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
+	parts, err := fanout(ctx, f, selected, name, func(ctx context.Context, q Querier, backend string) (model.Vector, error) {
+		return instantVia(ctx, q, backend, name, query, ts)
+	})
+	if err != nil {
 		// Fail closed. A partial fan-out result is indistinguishable from a
 		// smaller estate: missing pods lose their edges, the connectivity prune
 		// then removes their nodes, claims and aggregates, and the response is
@@ -341,12 +290,94 @@ func (f *fanoutQuerier) issue(ctx context.Context, fam Family, name, query strin
 			"conflicts", conflicts,
 		)
 	}
-	if len(selected) > 1 {
-		if span := trace.SpanFromContext(ctx); span.IsRecording() {
-			span.SetAttributes(attribute.Int("kube_state_graph.backend_fanout", len(selected)))
-		}
-	}
+	markFanout(ctx, len(selected))
 	return merged, nil
+}
+
+// selectFor returns the backends that must answer family fam for this
+// querier's zones. An empty selection is logged here and answered with an
+// empty result by the caller.
+func (f *fanoutQuerier) selectFor(ctx context.Context, fam Family, name string) []Backend {
+	selected := f.table.Select(fam, f.az)
+	if len(selected) > 0 {
+		return selected
+	}
+	// Two different situations reach here, and they deserve different log
+	// levels.
+	//
+	// An OPTIONAL family served by no backend at all is the documented
+	// normal state — the operator chose not to declare an alerting store,
+	// the leg contributes nothing, and every build is expected to land
+	// here. Warning on it once per build per query would train the
+	// operator to ignore the level. Debug.
+	//
+	// Anything else is a requested zone no backend declares: a required
+	// family that IS served, just not for this zone. An empty filtered
+	// result is a legitimate empty graph rather than an error, so it still
+	// returns an empty result — but it is otherwise indistinguishable from
+	// an estate that genuinely holds nothing, so it warns.
+	if fam.Optional() && len(f.table.Select(fam, nil)) == 0 {
+		slog.DebugContext(ctx, "optional upstream family is served by no backend",
+			"query_name", name,
+			"family", string(fam),
+		)
+		return nil
+	}
+	slog.WarnContext(ctx, "no upstream backend serves this query for the requested zones",
+		"query_name", name,
+		"family", string(fam),
+		"az", f.az,
+	)
+	return nil
+}
+
+// fanout issues one call per selected backend and returns the results in
+// selection order (ascending backend name). Any backend error fails the whole
+// fan-out, naming the backend; a leg cancelled only because a sibling failed
+// is not counted as that backend's failure.
+func fanout[T any](ctx context.Context, f *fanoutQuerier, selected []Backend, name string, call func(ctx context.Context, q Querier, backend string) (T, error)) ([]T, error) {
+	parts := make([]T, len(selected))
+	g, gctx := errgroup.WithContext(ctx)
+	// The limit is the selection size, so the fan-out adds no unbounded
+	// concurrency of its own. Zone restriction usually resolves this to one or
+	// two backends; the build deadline remains the real ceiling.
+	g.SetLimit(len(selected))
+	for i, b := range selected {
+		g.Go(func() error {
+			q, ok := f.clients[b.Name()]
+			if !ok {
+				return fmt.Errorf("prom query %s: backend %q has no client", name, b.Name())
+			}
+			out, err := call(gctx, q, b.Name())
+			if err != nil {
+				// gctx ends while ctx lives only because a sibling failed; that
+				// sibling is the failing backend and is counted on its own.
+				if !siblingCancelled(ctx, gctx, err) {
+					routerMetricsOf(f.metrics).IncBackendQueryFailure(b.Name())
+				}
+				// Naming the backend is the whole point: with six upstreams,
+				// "upstream unreachable" is not actionable.
+				return fmt.Errorf("backend %q: %w", b.Name(), err)
+			}
+			parts[i] = out
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return parts, nil
+}
+
+// markFanout records on the caller's span how many backends answered, when
+// more than one did.
+func markFanout(ctx context.Context, n int) {
+	if n <= 1 {
+		return
+	}
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		span.SetAttributes(attribute.Int("kube_state_graph.backend_fanout", n))
+	}
 }
 
 // backendNames returns the selected backends' names, sorted — used by logs and
