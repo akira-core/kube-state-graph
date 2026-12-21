@@ -306,8 +306,11 @@ func settleNodeApplications(ctx context.Context, reads *nodeUsageReads) (degrade
 	if reads.appsErr == nil {
 		return false, nil
 	}
-	if ctx.Err() != nil {
-		return false, fmt.Errorf("node pod usage: applications: %w", reads.appsErr)
+	if cerr := ctx.Err(); cerr != nil {
+		if errors.Is(reads.appsErr, cerr) {
+			return false, fmt.Errorf("node pod usage: applications: %w", reads.appsErr)
+		}
+		return false, fmt.Errorf("node pod usage: applications: %w: %w", cerr, reads.appsErr)
 	}
 	if qe, ok := errors.AsType[*QueryError](reads.appsErr); ok {
 		slog.WarnContext(ctx, "node pod usage: application lookup failed; continuing without applications",
@@ -319,7 +322,9 @@ func settleNodeApplications(ctx context.Context, reads *nodeUsageReads) (degrade
 }
 
 // readNodeUsage runs the nine legs in one errgroup: the first error cancels the
-// rest. The series bound is checked after every leg returned, in the fixed leg
+// rest. Under ResolveApplications the discovery leg also starts the
+// Application wave in the same group; the wave never fails the group (see
+// startApplicationWave). The series bound is checked after every leg returned, in the fixed leg
 // order, so the error names the same leg whichever finished first. The node
 // network legs count interfaces, and a CNI that gives each pod its own
 // host-side interface (Calico cali*) makes that count grow with the pods seen

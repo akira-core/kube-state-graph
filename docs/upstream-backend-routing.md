@@ -484,7 +484,8 @@ apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequ
 - **Errors.** Fail closed: any query error fails the call, wrapped in a
   `*build.QueryError` naming the family, with no partial result. A partial
   answer could otherwise put a CronJob's Application on a Job that carries its
-  own.
+  own. A cancelled or expired context returns the context's error, even when
+  every read would be answered from the query-result cache.
 - **Window.** Each series is read as its last value in `(At - Window, At]`, as
   the graph build reads it, so a pod that left inside the window still
   resolves. When one controller reports several tracking-ids in the window, the

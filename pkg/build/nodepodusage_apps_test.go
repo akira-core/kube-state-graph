@@ -102,6 +102,7 @@ func TestResolveNodePodUsage_ApplicationsOffIssuesNoInstantQuery(t *testing.T) {
 	got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, nil), usageRequest())
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"shop/web": "", "kube-system/kube-proxy-x": ""}, applicationsOf(got))
+	assert.False(t, got.ApplicationsDegraded)
 	assert.Len(t, u.labels, 1)
 	assert.Len(t, u.ranges, 8)
 }
@@ -226,8 +227,9 @@ func (panickingQuerier) Instant(context.Context, string, string, time.Time) (mod
 }
 
 func TestResolveNodePodUsage_ApplicationsPanicFailsTheRequest(t *testing.T) {
-	_, err := build.ResolveNodePodUsage(t.Context(), fullUpstream().appsQuerierOver(t, panickingQuerier{}), appsRequest())
+	got, err := build.ResolveNodePodUsage(t.Context(), fullUpstream().appsQuerierOver(t, panickingQuerier{}), appsRequest())
 	require.Error(t, err)
+	assert.Zero(t, got)
 	assert.Contains(t, err.Error(), "panic")
 	assert.NotErrorAs(t, err, new(*build.QueryError), "a panic is not an upstream error and never degrades")
 }
@@ -289,8 +291,9 @@ func TestResolveNodePodUsage_ApplicationsDeadlineIsNotDegraded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	bq := &blockingQuerier{inner: promqlfake.New(fullAppsEstate()), hold: controllerHold()}
-	_, err := build.ResolveNodePodUsage(ctx, fullUpstream().appsQuerierOver(t, bq), appsRequest())
+	got, err := build.ResolveNodePodUsage(ctx, fullUpstream().appsQuerierOver(t, bq), appsRequest())
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Zero(t, got)
 	assert.NotZero(t, bq.cancelledCount())
 }
 
@@ -674,4 +677,31 @@ func TestResolveNodePodUsage_ApplicationsBindTheZoneOnce(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "web-app", applicationsOf(got)["shop/web"])
 	assert.Equal(t, []promql.Selector{{AZ: []string{"a"}, Env: []string{"prod"}, Cluster: []string{"c1"}}}, bq.sels)
+}
+
+// cancellingQuerier fails the pod-owner read with a plain upstream error after
+// cancelling the caller, so the wave fails with an error that is not the
+// context's.
+type cancellingQuerier struct {
+	inner  *promqlfake.Querier
+	cancel context.CancelFunc
+}
+
+func (c cancellingQuerier) Instant(ctx context.Context, name, query string, ts time.Time) (model.Vector, error) {
+	if name == string(promql.QPodOwner) {
+		c.cancel()
+		return nil, errors.New("boom")
+	}
+	return c.inner.Instant(ctx, name, query, ts)
+}
+
+// A caller that cancels while the wave fails gets the context's error, never
+// the wave's alone and never a degraded result.
+func TestResolveNodePodUsage_ApplicationsCancelledCallerGetsTheContextError(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	q := cancellingQuerier{inner: promqlfake.New(fullAppsEstate()), cancel: cancel}
+	got, err := build.ResolveNodePodUsage(ctx, fullUpstream().appsQuerierOver(t, q), appsRequest())
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, got)
 }

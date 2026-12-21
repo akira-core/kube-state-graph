@@ -8,7 +8,7 @@ Lets a Go consumer of the graph engine resolve the ArgoCD Application names of m
 
 ### Requirement: Batch lookup is an embedder-only query
 
-The engine SHALL expose a Go function that resolves the ArgoCD Application of every pod in a caller-supplied list without running a graph build. It SHALL have no HTTP route, and adding it SHALL NOT change any existing HTTP route or response body.
+The engine SHALL expose a Go function that resolves the ArgoCD Application of every pod in a caller-supplied list without running a graph build. It SHALL have no HTTP route, and the batch function's presence SHALL NOT change any existing HTTP route or response body. (The deterministic ReplicaSet → Deployment pick this change also makes is stated by the `cluster-topology-source` capability.)
 
 #### Scenario: No HTTP surface
 

@@ -548,6 +548,8 @@ application-metadata metric。
   任何 query。
 - 任何 query 失敗即整體失敗（fail closed），錯誤為命名 family 的
   `*build.QueryError`，不回傳部分結果。
+- context 被取消或逾時時回傳 context 的錯誤；即使每個 read 都會命中
+  query-result cache 也一樣。
 - 視窗語意與 graph build 相同：視窗內離開的 pod 仍可解析；同一 controller 在
   視窗內有多個 tracking-id 時取字典序最小者（不是最新者）；一個 ReplicaSet 有
   多個 Deployment owner 時也取名稱最小的 Deployment。

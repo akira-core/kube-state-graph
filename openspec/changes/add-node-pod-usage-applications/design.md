@@ -87,7 +87,7 @@ func resolveApplicationsByPair(ctx context.Context, q promql.Querier, window tim
 
 Two details of these rounds:
 
-- **Issuing name reads.** `issueNameReads` is a `k8sRead` method (`k8spairs.go:180`). It becomes a package-level function taking `(ctx, q, window, end, opts, sel, v, mu, reads)`, and the method forwards to it, as `issuePairReads` already does (`k8spairs.go:114-116`). `commitNameReads(reads)` is already package-level (`k8spairs.go:190`) and is reused as is. The batch then needs no `k8sRead` or `topologyPlan`. `fromRoots` / `fanOut` are not reused, because they read claims and nodes and may issue `app_metadata`.
+- **Issuing name reads.** `issueNameReads` is a `k8sRead` method (`k8spairs.go:180`). It becomes a package-level function taking `(ctx, q, window, end, opts, sel, v, mu, reads)`, and the method forwards to it, as `issuePairReads` already does (`k8spairs.go:114-116`). `commitNameReads(reads)` is already package-level (`k8spairs.go:190`) and is reused as is. The new one-element caller of `issuePairReads` made gosec report G602 on its post-wave loop, so that loop now indexes through `read := &reads[ri]`; behaviour is unchanged. The batch then needs no `k8sRead` or `topologyPlan`. `fromRoots` / `fanOut` are not reused, because they read claims and nodes and may issue `app_metadata`.
 - **Degrade flag.** `jobAnnotationsDegraded` is `false`, because the scoped engine fails closed: a read that failed returns an error, never a partial vector.
 
 `Options{LabelKeys: req.LabelKeys}` leaves the scope byte budget at `DefaultQoSScopeBatchBytes` (8192). The request exposes no budget.
@@ -142,12 +142,12 @@ Controller-name scopes are data-derived in both paths and chunked by `ChunkScope
   - It defers `recoverScopedPanic` into `appsErr`.
   - After `Wait`, the existing error, series-bound and outcome checks run first and unchanged (spec: "Outcomes are checked in a fixed order"). Then `appsErr` is settled exactly as `settleAppMetadataRead` settles the application-metadata read (`appmetadata_scope.go:131-143`):
     - `nil`: Applications are filled;
-    - the parent `ctx` is done: the context's error is returned (cancellation and deadline are not degraded);
+    - the parent `ctx` is done: the request fails with an error that wraps the context's error, and the wave's own error when that is a different one (cancellation and deadline are not degraded);
     - an `errors.As` `*QueryError`: every Application is left empty, `ApplicationsDegraded` is set, and one `slog.WarnContext` names its `Query`;
     - anything else (a recovered panic, a "no scoped rendering" error): the request fails with it.
   - Partial maps are never used, so a failed `kube_job_annotations` can never let the Job → CronJob hop fire.
 - **Usage-only pods** get no Application and no tail round. A pod only cAdvisor names is one that discovery's `kube_pod_info` read missed, typically inside VictoriaMetrics' `-search.latencyOffset` of now. The `kube_pod_owner` series from the same kube-state-metrics scrape is missing there too. A tail round after `Wait` would add a sequential round to the request's latency, for a pod it would almost never resolve.
-- **Assembly.** `assemblePods` takes the `map[promql.NamePair]string` and sets `Application` for each pod, `""` when absent. The map holds only immutable strings, so there is no aliasing concern.
+- **Assembly.** `assemblePods` reads `nodeUsageReads.apps` (a `map[promql.NamePair]string`) and sets `Application` for each pod, `""` when absent. The map holds only immutable strings, so there is no aliasing concern.
 
 **Alternatives:**
 
@@ -158,7 +158,7 @@ Controller-name scopes are data-derived in both paths and chunked by `ChunkScope
 ### D6. Tests
 
 - **Batch, unit:**
-  - on the recording, name-keyed fake `pkg/internal/promqlfake` (`QueriesFor`, as in `claimseed_test.go:203-212`), with `stubQuerier` (`claimseed_test.go:218`) only for the over-returning cross-pair case;
+  - on the recording, name-keyed fake `pkg/internal/promqlfake` (`QueriesFor`, as in `claimseed_test.go:203-212`); the fake applies each matcher on its own, so `namespace=~"dev|shop"` with `pod=~"a|b"` over-returns the cross rows by itself and the cross-pair case needs no `stubQuerier`;
   - rendered-query assertions for the `az` / `env` / `cluster` matchers with default and custom label keys, and no query outside family `ksm` (an `appmeta`-serving table included);
   - a plain `promql.Querier` giving the same result as a `QuerierSource`, and a fixed-name check through a real `Router`;
   - a failure of the second pod-owner chunk;
@@ -167,7 +167,7 @@ Controller-name scopes are data-derived in both paths and chunked by `ChunkScope
   - cross-pair drop;
   - QuerierSource binding;
   - fail-closed per family;
-  - cancellation;
+  - cancellation, including a cancelled caller over a warm query-result cache, whose hits never look at the context (the resolver checks the context after every round);
   - shuffled input;
   - `TestCachedSamplesNotMutated`-style isolation.
 - **Parity:** a new `TestResolvePodApplications_ThreeWayParity` checks `batch == single-pod == index` over the RS chain, the Job → CronJob hop, Job-own-annotation, a malformed tracking-id, an ownerless pod and two Deployment owner rows, reusing `assertLookupMatchesBatch`'s fixtures.
@@ -178,7 +178,7 @@ Controller-name scopes are data-derived in both paths and chunked by `ChunkScope
   - a two-zone `Router` asserting every Application query reaches only the request zone's backend, through one binding;
   - the `pod` label-key rejection with the opt-in on, and its acceptance with it off;
   - the captured single Warn, and a `kube_pod_owner`-only failure degrading;
-  - overlap (the pod-owner read issued while range legs are blocked);
+  - overlap (the pod-owner read issued while the range legs are held and before any of them returns);
   - the degrade, cancellation and outcome-order scenarios;
   - a querier without `Instant`.
 - **Integration:** extend `internal/integration/node_pod_usage_test.go` with timestamped `kube_pod_owner`, `kube_replicaset_owner`, `kube_deployment_annotations`, `kube_job_owner`, `kube_job_annotations` and `kube_cronjob_annotations` fixtures. Include a pod that left mid-range, using the `appmetadata_test.go` / `graph_e2e_test.go` chains as templates. Add a direct `ResolvePodApplications` case on the same data.

@@ -302,6 +302,31 @@ func TestResolveApplicationsByPair_Cancellation(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+// A cancelled caller gets the context's error even when every read would be a
+// cache hit, which never looks at the context.
+func TestResolvePodApplications_CancelledCallerOverAWarmCache(t *testing.T) {
+	tbl, err := promql.SingleBackendTable("http://vm:8428", "", "")
+	require.NoError(t, err)
+	c := &recordingClient{inner: promqlfake.New(batchAppEstate()), names: map[string]int{}}
+	router, err := promql.NewRouter(tbl, nil, func(promql.Backend) (promql.Querier, error) { return c, nil },
+		promql.WithQueryCache(10000, time.Hour))
+	require.NoError(t, err)
+	req := batchAppRequest(batchAppEstatePods...)
+	warm, err := ResolvePodApplications(t.Context(), router, req)
+	require.NoError(t, err)
+	require.NotEmpty(t, warm)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	got, err := ResolvePodApplications(ctx, router, req)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, got)
+
+	empty, err := ResolvePodApplications(ctx, router, batchAppRequest())
+	require.ErrorIs(t, err, context.Canceled, "an empty pod list is bounded by the context too")
+	assert.Nil(t, empty)
+}
+
 func TestResolveApplicationsByPair_RowOrderIsIrrelevant(t *testing.T) {
 	forward := batchAppEstate()
 	reversed := batchAppEstate()

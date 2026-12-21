@@ -59,6 +59,9 @@ func ResolvePodApplications(ctx context.Context, q promql.Querier, req PodApplic
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(p.pairs) == 0 {
 		return map[promql.NamePair]string{}, nil
 	}
@@ -210,6 +213,11 @@ func resolveApplicationsByPair(
 	if err := issuePairReads(ctx, q, window, end, opts, sel, &v, &mu, owners); err != nil {
 		return nil, err
 	}
+	// A cache hit never looks at the context, so a done caller is checked
+	// after every round as well as by the reads themselves.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	v.PodOwner = promql.KeepNamePairs(owners[0].rows, promql.PodLabel, pairs)
 
 	for _, stage := range []func() []nameRead{
@@ -221,6 +229,9 @@ func resolveApplicationsByPair(
 			continue
 		}
 		if err := issueNameReads(ctx, q, window, end, opts, sel, &v, &mu, reads); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		commitNameReads(reads)

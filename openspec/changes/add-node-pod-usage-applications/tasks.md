@@ -14,7 +14,7 @@
   - the index resolvers with `jobAnnotationsDegraded=false`;
   - projection to the request identity and `pairs`.
 
-  Verify with unit tests on `pkg/internal/promqlfake` (`stubQuerier` only for the over-returning cross-pair case) covering:
+  Verify with unit tests on `pkg/internal/promqlfake` (its per-matcher filtering over-returns the cross pairs, so no `stubQuerier` is needed) covering:
   - round counts: one when no pod has an owner, two on a read-ahead hit, three on a miss;
   - a cross pair neither resolved nor widening a controller scope;
   - fail-closed per family naming the query (`*QueryError`), including a failure of the second pod-owner chunk;
@@ -64,7 +64,7 @@
   - after the existing checks, the `settleAppMetadataRead`-style settle: fill, return the context's error, degrade on a `*QueryError` with one Warn naming the query, or fail on anything else.
 
   Verify with unit tests for:
-  - the pod-owner read issued while every range leg is blocked;
+  - the pod-owner read issued while the range legs are held, before any of them returns;
   - the idle node issuing no instant query;
   - the degrade on a `kube_job_annotations` failure (usage populated, every Application empty, no CronJob substitution) and on a `kube_pod_owner`-only failure, each with exactly one captured Warn;
   - a recovered panic failing the request;
