@@ -495,14 +495,21 @@ The topology reader SHALL resolve each pod's **controller owner** — the `kube_
 #### Scenario: Multiple controller owners pick deterministically
 
 - **WHEN** multiple controller owners are reported for a single `(cluster, namespace, pod)`
-- **THEN** the reader picks deterministically by the lexical order of `(kind, name)`, so the emitted entity is stable across rebuilds
+- **THEN** every `kind="ReplicaSet"` controller owner is first resolved to its owning Deployment (see "ReplicaSet skip"), and the reader then picks the lexically-smallest `(kind, name)` among the resolved owners, so the emitted entity is stable across rebuilds
+- **AND** a pod reported as owned by ReplicaSet `web-7d9` (owned by Deployment `web`) and by Job `own-job` emits `{kind:"Deployment", name:"web"}`
 
 #### Scenario: ReplicaSet skip
 
-- **WHEN** the selected controller owner has `kind="ReplicaSet"`
+- **WHEN** a controller owner has `kind="ReplicaSet"`
 - **THEN** the reader transparently skips the ReplicaSet and looks up `kube_replicaset_owner` keyed by `(cluster, namespace, replicaset=owner_name)`
-- **AND** if a series with `owner_kind="Deployment"` exists for that ReplicaSet, the emitted `owner` is `{kind:"Deployment", name:<deployment>}`
+- **AND** if a series with `owner_kind="Deployment"` exists for that ReplicaSet, the emitted `owner` is `{kind:"Deployment", name:<deployment>}`; when several such series exist, the lexically-smallest non-empty `owner_name` wins, independent of series order
 - **AND** if no `kube_replicaset_owner` series exists for it (a bare ReplicaSet with no owning Deployment), the emitted `owner` remains `{kind:"ReplicaSet", name:<replicaset>}`
+
+#### Scenario: ReplicaSet with several Deployment owners picks deterministically
+
+- **WHEN** `kube_replicaset_owner` reports two series with `owner_kind="Deployment"` for one `(cluster, namespace, replicaset)`, naming `web-b` and `web-a`
+- **THEN** the emitted `owner` is `{kind:"Deployment", name:"web-a"}` whatever order the two series arrive in
+- **AND** the pod's Application is resolved through Deployment `web-a`
 
 #### Scenario: Other owner kinds are surfaced verbatim
 

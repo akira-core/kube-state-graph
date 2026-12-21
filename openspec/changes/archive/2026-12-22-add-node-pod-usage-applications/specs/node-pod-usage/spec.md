@@ -159,7 +159,7 @@ Upstream observations for this query SHALL be recorded under fixed query names: 
 
 ### Requirement: Any query failure fails the request
 
-The request SHALL fail if any of its upstream queries fails, including a backend error during fan-out, and SHALL NOT return a partial result. A failed Application query is the one exception: it degrades the Application wave, as its own requirement states. The caller's context SHALL bound the whole request: its cancellation SHALL end the request's wait on every query, return the context's error and cancel every range query. A discovery query coalesced with another caller's identical query SHALL keep running for that caller.
+The request SHALL fail if any of its upstream queries fails, including a backend error during fan-out, and SHALL NOT return a partial result. A failed Application query is the one exception: it degrades the Application wave. The caller's context SHALL bound the whole request: its cancellation SHALL end the request's wait on every query, return the context's error and cancel every range query. A discovery query coalesced with another caller's identical query SHALL keep running for that caller.
 
 #### Scenario: Memory query fails
 
