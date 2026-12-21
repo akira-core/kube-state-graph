@@ -1,3 +1,19 @@
+# NOT breaking — batch pod Application lookup
+
+*Change: `add-node-pod-usage-applications`.*
+
+**What changed.** Two additions for embedders, neither with an HTTP route. `build.ResolvePodApplications(ctx, promql.Querier, build.PodApplicationsRequest)` resolves the ArgoCD Application of up to 1600 `(namespace, pod)` pairs of one cluster identity (`Cluster`, `AZ`, `Env` all required) with the graph build's controller-annotation chain, in one to three rounds of routed `ksm` instant queries, and fails closed on any query error; its validation failures wrap `build.ErrInvalidPodApplicationsRequest`. `build.ResolveNodePodUsage` gains an opt-in, `NodePodUsageRequest.ResolveApplications`, that fills a new `PodUsage.Application` for the discovered pods through the same rounds, issued beside the range queries; an upstream error there leaves every Application empty and sets the new `NodePodUsage.ApplicationsDegraded` instead of failing the request. With the opt-in on, the querier must also be a `promql.Querier` (a `*promql.Router` is) and neither label key may be `namespace` or `pod`. See [`upstream-backend-routing.md`](upstream-backend-routing.md#many-pods-applications).
+
+One graph-build rule is made deterministic. When a ReplicaSet reports several Deployment owners in the window, `data.owner` and `data.application` of its pods now follow the lexically-smallest Deployment, which `build.ResolvePodApplication` already picked; before, the last row the upstream returned won. Kubernetes gives a live ReplicaSet one Deployment owner, so a body changes only in that defensive case, and no golden moves.
+
+**Unchanged.** No HTTP route, flag, parameter, self-metric name, routing-table requirement or existing signature moves. `NodeUsageQuerier` is not widened and no mock is regenerated. With the opt-in off, `ResolveNodePodUsage` issues exactly the queries it did. The new fields are zero by default, so keyed literals compile unchanged.
+
+**Who is affected.** Nobody, unless they call the new function or set the opt-in. An embedder that passes `ResolveNodePodUsage` a querier implementing only `NodeUsageQuerier` gets `ErrInvalidNodePodUsageRequest` once it sets `ResolveApplications`. Clusters that track Argo CD by label rather than by the `argocd.argoproj.io/tracking-id` annotation resolve no Application, as in the graph.
+
+**Migration.** None. Rollback is a revert.
+
+---
+
 # BREAKING — node pod usage no longer reports Cilium `lxc*` interfaces
 
 *Change: `skip-lxc-node-interfaces`.*

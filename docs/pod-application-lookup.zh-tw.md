@@ -2,10 +2,12 @@
 
 > 適用範圍：`feat/pod-application-lookup` branch 新增的
 > `build.ResolvePodApplication`。本文件只涵蓋「給定一個 pod，查它屬於哪個
-> ArgoCD Application」這個 Go API，不涵蓋 `/v1/graph` 的批次解析。
+> ArgoCD Application」這個 Go API，以及第 13 節的批次版本
+> `build.ResolvePodApplications`；不涵蓋 `/v1/graph` 的解析。
 >
-> 規格來源：`openspec/specs/pod-application-lookup/spec.md`；
-> 實作：`pkg/build/podapplication.go`。
+> 規格來源：`openspec/specs/pod-application-lookup/spec.md`（批次版本：
+> `pod-application-batch-lookup`）；
+> 實作：`pkg/build/podapplication.go`（批次版本：`pkg/build/podapplications.go`）。
 
 ---
 
@@ -466,8 +468,8 @@ func TestLookup(t *testing.T) {
 
 ## 12. 限制與注意事項
 
-- **一次一個 pod。** 要查大量 pod 請改用 graph build（`Builder.Build` /
-  `kubegraph.Engine`），讀 `PodNode.Application()`。
+- **一次一個 pod。** 要查大量 pod 請改用 `build.ResolvePodApplications`
+  （見第 13 節），或跑 graph build 讀 `PodNode.Application()`。
 - **只處理 pod。** Service / PVC 的 Application（以及 PVC 從掛載 pod 繼承）
   不在此 API 範圍。
 - **沒有 HTTP route、沒有 `kubegraph` facade 方法。** 只能在 Go 程式內呼叫。
@@ -484,3 +486,70 @@ func TestLookup(t *testing.T) {
 - **不降級。** 與 build 不同，`kube_replicaset_annotations` /
   `kube_job_annotations` 查詢失敗會讓整個查詢失敗，而不是回空值 —— 避免把
   CronJob 的 Application 錯配給 Job。
+
+---
+
+## 13. 一次查多個 pod（`build.ResolvePodApplications`）
+
+`build.ResolvePodApplications` 以同一套規則，一次解析**同一個 cluster
+identity** 下多個 pod 的 Application。它不走 `QueryLabels`，而是發
+`/v1/k8s-graph` build 所用的 routed `ksm` instant query：不論 pod 數量多少都是
+1～3 個 round，每個 round 的 query 數量有上限（pod-owner round 最多 16 條）。
+
+```go
+apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequest{
+    Cluster: "c1",
+    AZ:      "zone-a",
+    Env:     "prod",
+    Pods: []promql.NamePair{
+        {Namespace: "shop", Name: "checkout-7d9-abc"},
+        {Namespace: "shop", Name: "db-0"},
+    },
+    At:     end,
+    Window: 5 * time.Minute,
+})
+// apps[promql.NamePair{Namespace: "shop", Name: "checkout-7d9-abc"}] == "shop-app"
+```
+
+### 13.1 `PodApplicationsRequest` 欄位
+
+| 欄位 | 必填 | 說明 |
+|---|---|---|
+| `Cluster` | 是 | 原始 `cluster` label。`unknown`（缺 `cluster` label 的 bucket）會被拒絕 |
+| `AZ` / `Env` | 是 | 與單一 pod 版本不同，兩者都必填，不做自動釘住 |
+| `Pods` | 否 | `(namespace, pod)` 列表；重複項只算一次；兩半都不可為空。空列表回傳空 map，不發任何 query |
+| `At` | 是 | 評估時間點 |
+| `Window` | 是 | 必須 > 0；每條 series 讀 `(At - Window, At]` 內的最後一個值 |
+| `LabelKeys` | 否 | az / env 的 label 名稱；不可為 `cluster`、`namespace` 或 `pod` |
+
+上限：最多 1600 個不重複 pair，且依 byte budget 與 100 值 alternation 上限切塊後
+最多 16 條 `kube_pod_owner` query。超過任一上限即拒絕；檢查用的切塊就是實際發出的
+切塊。
+
+### 13.2 Round 與路由
+
+1. 以 `(namespace, pod)` pair 讀 `kube_pod_owner`。兩條 alternation 彼此獨立，
+   可能匹配到未請求的交叉 pair，這些 row 會在計算任何後續範圍之前丟棄。
+2. 一起讀各 controller family，並預讀 ReplicaSet / Job 名稱去掉最後一段 `-` 後
+   推得的 Deployment / CronJob annotation。
+3. 只在預讀猜錯時，補讀實際的 Deployment / CronJob annotation。
+
+沒有 controller owner 的 pod 在第 1 round 後結束，所以總共 1～3 round。傳入
+`promql.QuerierSource`（`*promql.Router`）時只綁定一次 request zone，每個 round
+都走該 zone 的 `ksm` backend 與同一份路由表快照；傳入一般 `promql.Querier` 則原樣
+使用，靠 `az` / `env` / `cluster` matcher 得到相同答案。永遠不讀
+application-metadata metric。
+
+### 13.3 回傳值與錯誤
+
+- 回傳 `map[promql.NamePair]string`，只含解析出 Application 的 pod；成功時不為
+  `nil`。
+- 驗證失敗一律包 `build.ErrInvalidPodApplicationsRequest`（`errors.Is`），且不發
+  任何 query。
+- 任何 query 失敗即整體失敗（fail closed），錯誤為命名 family 的
+  `*build.QueryError`，不回傳部分結果。
+- context 被取消或逾時時回傳 context 的錯誤；即使每個 read 都會命中
+  query-result cache 也一樣。
+- 視窗語意與 graph build 相同：視窗內離開的 pod 仍可解析；同一 controller 在
+  視窗內有多個 tracking-id 時取字典序最小者（不是最新者）；一個 ReplicaSet 有
+  多個 Deployment owner 時也取名稱最小的 Deployment。

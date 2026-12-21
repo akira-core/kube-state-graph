@@ -31,7 +31,10 @@ type ownerRef struct{ kind, name string }
 func resolvePodOwners(ownerVec, rsOwnerVec model.Vector, mc *clusterResolver) map[podNameKey]ownerRef {
 	// ReplicaSet → owning Deployment, keyed by (cluster, namespace, replicaset).
 	// Only Deployment owners are retained; a ReplicaSet owned by anything else
-	// (or nothing) is left unresolved so the pod keeps the ReplicaSet.
+	// (or nothing) is left unresolved so the pod keeps the ReplicaSet. Several
+	// Deployment owner rows for one ReplicaSet resolve to the lexically-smallest
+	// name, the pick ResolvePodApplication makes, so the result never depends on
+	// row order.
 	rsToDeployment := make(map[podNameKey]string, len(rsOwnerVec))
 	for _, s := range rsOwnerVec {
 		if string(s.Metric["owner_kind"]) != "Deployment" {
@@ -44,7 +47,11 @@ func resolvePodOwners(ownerVec, rsOwnerVec model.Vector, mc *clusterResolver) ma
 		if rs == "" || dep == "" {
 			continue
 		}
-		rsToDeployment[podNameKey{cluster, ns, rs}] = dep
+		key := podNameKey{cluster, ns, rs}
+		if cur, ok := rsToDeployment[key]; ok && cur <= dep {
+			continue
+		}
+		rsToDeployment[key] = dep
 	}
 
 	owners := make(map[podNameKey]ownerRef, len(ownerVec))
