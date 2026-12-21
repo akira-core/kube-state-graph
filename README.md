@@ -517,13 +517,19 @@ note that `client_golang` v1.25 added an `Infos` return to `Query`,
 `QueryRange`, `LabelNames`, `LabelValues` and `Series` — see
 [`docs/BREAKING.md`](docs/BREAKING.md).
 
-Two lookups run without a graph build. `build.ResolvePodApplication` resolves
-one pod's ArgoCD Application. `build.ResolveNodePodUsage` returns every pod that
+Three lookups run without a graph build. `build.ResolvePodApplication` resolves
+one pod's ArgoCD Application, and `build.ResolvePodApplications` the
+Applications of up to 1600 pods of one cluster in one to three rounds of
+queries. `build.ResolveNodePodUsage` returns every pod that
 ran on one node over a time range with its CPU, memory and network trend, plus
 the node's own root-cgroup CPU, memory and per-interface network, read from
-cAdvisor through `promql.Router` range queries. Neither has an HTTP route. See
-[`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)
-for the request and its errors, and
+cAdvisor through `promql.Router` range queries; with `ResolveApplications` set
+it also names each pod's ArgoCD Application, degrading to none on an upstream
+error. None has an HTTP route. See
+[`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)
+for the two Application lookups and
+[its range query section](docs/upstream-backend-routing.md#range-query) for the
+node usage request and its errors, and
 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)
 for the cAdvisor labelling it needs.
 

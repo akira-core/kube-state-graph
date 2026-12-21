@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/prometheus/common/model"
+
+	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
 // usagePodKey identifies a pod name on the node; incarnations share it.
@@ -73,6 +75,7 @@ func assemblePods(discovered map[usagePodKey]*podFacts, reads nodeUsageReads) []
 			MemoryWorkingSetBytes:         pointsOrEmpty(series[1][k]),
 			NetworkReceiveBytesPerSecond:  []UsagePoint{},
 			NetworkTransmitBytesPerSecond: []UsagePoint{},
+			Application:                   reads.apps[promql.NamePair{Namespace: k.namespace, Name: k.pod}],
 		}
 		if f, ok := discovered[k]; ok {
 			pu.UIDs = slices.Sorted(maps.Keys(f.uids))

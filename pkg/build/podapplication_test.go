@@ -270,6 +270,25 @@ func TestResolvePodApplication_MatchesBatchResolver(t *testing.T) {
 	t.Run("controller chain", func(t *testing.T) {
 		assertLookupMatchesBatch(t, podAppFixture())
 	})
+	t.Run("ReplicaSet with two Deployment owners", func(t *testing.T) {
+		batch := assertLookupMatchesBatch(t, twoDeploymentOwnersFixture())
+		m := model.Metric{"az": "zone-a", "env": "prod", "cluster": "c1"}
+		mc := newClusterResolver(promql.LabelKeys{})
+		assert.Equal(t, "a-app", batch[podNameKey{mc.bucket(promql.QPodOwner, m), "shop", "dual-1"}])
+	})
+}
+
+// twoDeploymentOwnersFixture is a ReplicaSet reporting two Deployment owners,
+// the larger one last, so a last-row-wins collapse would disagree with the
+// lookup's lexically-smallest pick.
+func twoDeploymentOwnersFixture() *labelStore {
+	s := &labelStore{}
+	s.add("kube_pod_owner", podOwner("prod", "c1", "dual-1", "ReplicaSet", "dual-rs"))
+	s.add("kube_replicaset_owner", scoped("prod", "c1", map[string]string{"replicaset": "dual-rs", "owner_kind": "Deployment", "owner_name": "web-a"}))
+	s.add("kube_replicaset_owner", scoped("prod", "c1", map[string]string{"replicaset": "dual-rs", "owner_kind": "Deployment", "owner_name": "web-b"}))
+	s.add("kube_deployment_annotations", annotation("prod", "c1", "deployment", "web-a", "a-app:apps/Deployment:shop/web-a"))
+	s.add("kube_deployment_annotations", annotation("prod", "c1", "deployment", "web-b", "b-app:apps/Deployment:shop/web-b"))
+	return s
 }
 
 // assertLookupMatchesBatch feeds one fixture to the topology build's resolver

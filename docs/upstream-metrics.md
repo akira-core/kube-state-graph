@@ -22,6 +22,9 @@ no query. See [Application metadata](#application-metadata).
 The node pod usage lookup (`build.ResolveNodePodUsage`, a Go API with no HTTP
 route) reads four cAdvisor series. They are not graph inputs; see
 [cAdvisor (node pod usage lookup only)](#cadvisor-node-pod-usage-lookup-only).
+With `ResolveApplications` set it also reads the controller-annotation chain
+below (`kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner` and the six
+`kube_*_annotations` families) for the pods it discovered.
 
 Install-side companions:
 
@@ -835,11 +838,21 @@ The lookup then reports:
 | `build.ErrNoUsageSeries` | `kube_pod_info` lists pods on the node, but neither the pod CPU nor the pod memory query matched a series: the cAdvisor series are missing from the `kubelet` store or lack a label above |
 
 A missing root cgroup or missing network series alone is not an error: those
-series are returned empty. Any query failure fails the lookup, as does a usage
-query returning more series than the request's bound (default 1000). Every pod
+series are returned empty. Any discovery or usage query failure fails the
+lookup, as does a usage query returning more series than the request's bound
+(default 1000). Every pod
 name seen over the range counts, and so does every node interface: Calico and
 Cilium give each pod its own host-side interface. The bound is checked in a
 fixed query order, so the error always names the same query.
+
+With `ResolveApplications` set, an upstream error on the Application queries
+does not fail the lookup: every `PodUsage.Application` is left empty,
+`NodePodUsage.ApplicationsDegraded` is set and one Warn names the query. Those
+queries are the graph's controller-annotation chain, so they need the same
+`--metric-annotations-allowlist` entries per controller kind
+(`deployments`, `statefulsets`, `daemonsets`, `replicasets`, `jobs`,
+`cronjobs` = `[argocd.argoproj.io/tracking-id]`); a kind not allowlisted
+resolves no Application, with no error and no degrade marker.
 
 To check a store, every name should appear with a `node` label:
 

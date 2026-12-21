@@ -316,6 +316,39 @@ func TestParseTopology_PodOwnerDeterministic(t *testing.T) {
 	assert.Equal(t, forward.Pods[0].Owner().Name, reverse.Pods[0].Owner().Name, "order-independent")
 }
 
+// TestParseTopology_ReplicaSetDeploymentOwnerDeterministic — when one
+// ReplicaSet reports several Deployment owners, the lexically-smallest
+// Deployment wins regardless of the upstream vector order, the pick
+// ResolvePodApplication makes, so the owner and the Application it resolves
+// through are stable across rebuilds.
+func TestParseTopology_ReplicaSetDeploymentOwnerDeterministic(t *testing.T) {
+	pod := model.Sample{Metric: model.Metric{"cluster": "c", "namespace": "n", "pod": "p", "uid": "u", "node": "w0"}}
+	owner := model.Sample{Metric: model.Metric{"cluster": "c", "namespace": "n", "pod": "p", "owner_kind": "ReplicaSet", "owner_name": "rs", "owner_is_controller": "true"}}
+	rsOwner := func(dep model.LabelValue) model.Sample {
+		return model.Sample{Metric: model.Metric{"cluster": "c", "namespace": "n", "replicaset": "rs", "owner_kind": "Deployment", "owner_name": dep}}
+	}
+	annotation := func(dep, trackingID model.LabelValue) model.Sample {
+		return model.Sample{Metric: model.Metric{"cluster": "c", "namespace": "n", "deployment": dep, argoTrackingIDLabel: trackingID}}
+	}
+	annotations := sampleVec(annotation("web-a", "a-app:apps/Deployment:n/web-a"), annotation("web-b", "b-app:apps/Deployment:n/web-b"))
+
+	for name, rsOwners := range map[string]model.Vector{
+		"smaller first": sampleVec(rsOwner("web-a"), rsOwner("web-b")),
+		"smaller last":  sampleVec(rsOwner("web-b"), rsOwner("web-a")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tp := parseTopology(topologyVectors{
+				Pod: sampleVec(pod), PodOwner: sampleVec(owner), ReplicaSetOwner: rsOwners,
+				DeploymentAnnotations: annotations,
+			}, promql.LabelKeys{})
+			require.Len(t, tp.Pods, 1)
+			require.NotNil(t, tp.Pods[0].Owner())
+			assert.Equal(t, graph.Owner{Kind: "Deployment", Name: "web-a"}, *tp.Pods[0].Owner())
+			assert.Equal(t, "a-app", tp.Pods[0].Application())
+		})
+	}
+}
+
 // TestParseTopology_PodContainersAttribute — the container list is resolved
 // from kube_pod_container_info onto the typed Containers attribute (never
 // labels), ordered by (name, image); a pod with no container series carries
