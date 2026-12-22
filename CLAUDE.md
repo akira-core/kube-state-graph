@@ -260,7 +260,8 @@ commit the regenerated files. CI's `mocks-drift` job will fail otherwise.
 
 Spec-driven changes live under `openspec/changes/<name>/` with four artifacts
 in dependency order: **proposal → design + specs → tasks**. The
-`/opsx:*` commands and the `openspec` CLI manage the lifecycle.
+`openspec-*` skills and the `openspec` CLI manage the lifecycle. Neither is
+vendored in this repo; install them globally.
 
 Common openspec commands:
 
@@ -273,12 +274,12 @@ openspec archive "<name>"                           # promote to openspec/specs/
 ```
 
 Before archiving, check the implementation against the change with the
-`/opsx:verify` skill; the CLI has no `verify` subcommand.
+`openspec-verify-change` skill; the CLI has no `verify` subcommand.
 
 The capability specs under `openspec/specs/` are the current statement of
 behaviour. When making non-trivial behaviour changes, start a new change and write its delta specs under
 `openspec/changes/<name>/specs/<capability>/spec.md` before touching code;
-`openspec archive` (or `/opsx:sync`) promotes them into
+`openspec archive` (or the `openspec-sync-specs` skill) promotes them into
 `openspec/specs/<capability>/spec.md`.
 
 ## Repository conventions
