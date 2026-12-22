@@ -32,7 +32,7 @@ non-obvious ones:
 make init                 # one-shot bootstrap: modules + golangci-lint + govulncheck
 make init-tools           # only the host tools, at the versions pinned in the Makefile (golangci-lint v2.15.0, govulncheck v1.9.0); `make lint` prefers $(GOBIN)/golangci-lint over any other on PATH
 make init-hooks           # optional: point core.hooksPath at .githooks/ (pre-commit gofmt+lint+quick-test, pre-push `make ci`)
-make ci                   # full CI mirror: lint vuln test check-docs verify-mocks + containment checks
+make ci                   # local CI mirror: lint vuln test check-docs verify-mocks + containment checks; not the embedder-go or image-build jobs
 make mocks                # after editing an interface listed in .mockery.yaml; commit <pkg>/mocks/ (CI: mocks-drift)
 make docs                 # after editing swag @-annotations or a handler signature; commit docs/ (CI: docs-drift)
 
