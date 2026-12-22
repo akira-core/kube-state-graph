@@ -32,7 +32,7 @@ non-obvious ones:
 make init                 # one-shot bootstrap: modules + golangci-lint + govulncheck
 make init-tools           # only the host tools, at the versions pinned in the Makefile (golangci-lint v2.15.0, govulncheck v1.9.0); `make lint` prefers $(GOBIN)/golangci-lint over any other on PATH
 make init-hooks           # optional: point core.hooksPath at .githooks/ (pre-commit gofmt+lint+quick-test, pre-push `make ci`)
-make ci                   # full CI mirror: lint vuln test check-docs verify-mocks + containment checks
+make ci                   # local CI mirror: lint vuln test check-docs verify-mocks + containment checks; not the embedder-go or image-build jobs
 make mocks                # after editing an interface listed in .mockery.yaml; commit <pkg>/mocks/ (CI: mocks-drift)
 make docs                 # after editing swag @-annotations or a handler signature; commit docs/ (CI: docs-drift)
 
@@ -260,7 +260,8 @@ commit the regenerated files. CI's `mocks-drift` job will fail otherwise.
 
 Spec-driven changes live under `openspec/changes/<name>/` with four artifacts
 in dependency order: **proposal → design + specs → tasks**. The
-`/opsx:*` commands and the `openspec` CLI manage the lifecycle.
+`openspec-*` skills and the `openspec` CLI manage the lifecycle. Neither is
+vendored in this repo; install them globally.
 
 Common openspec commands:
 
@@ -273,12 +274,12 @@ openspec archive "<name>"                           # promote to openspec/specs/
 ```
 
 Before archiving, check the implementation against the change with the
-`/opsx:verify` skill; the CLI has no `verify` subcommand.
+`openspec-verify-change` skill; the CLI has no `verify` subcommand.
 
 The capability specs under `openspec/specs/` are the current statement of
 behaviour. When making non-trivial behaviour changes, start a new change and write its delta specs under
 `openspec/changes/<name>/specs/<capability>/spec.md` before touching code;
-`openspec archive` (or `/opsx:sync`) promotes them into
+`openspec archive` (or the `openspec-sync-specs` skill) promotes them into
 `openspec/specs/<capability>/spec.md`.
 
 ## Repository conventions

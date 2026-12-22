@@ -6,7 +6,8 @@ disable-model-invocation: true
 
 # Pre-push check
 
-Run every gate the GitHub Actions pipeline (`.github/workflows/ci.yml`) runs,
+Run the gates of the GitHub Actions pipeline (`.github/workflows/ci.yml`) except
+`embedder-go` (needs Go 1.27.1) and `image-build` (run `make docker-build`),
 plus `go vet`, and report each one separately. `make ci` stops at the first
 failure; this skill does not, so one run shows every broken gate.
 
@@ -19,7 +20,7 @@ failure; this skill does not, so one run shows every broken gate.
    |---|---|---|
    | vet | `make vet` | — |
    | route containment | `make check-route-containment` | route-containment |
-   | parser containment | `make check-parser-containment` | check |
+   | parser containment | `make check-parser-containment` | route-containment |
    | lint | `make lint` | lint |
    | vuln | `make vuln` | vuln |
    | mocks drift | `make verify-mocks` | mocks-drift |

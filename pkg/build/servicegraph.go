@@ -749,9 +749,8 @@ func parseWithResolver(vec model.Vector, res *sgResolver, routes routeIndex, red
 		// whose authoritative cluster is the resolved pod's, not the label's.
 		// Falls back to the trace label when the client side is not a topology
 		// pod. The "://" then resolves to a single service node in THIS cluster
-		// (iff it holds the service), per the same-cluster rule. Edge
-		// labels.cluster is unaffected (still the raw trace label, per the
-		// edge-cluster rule).
+		// (iff it holds the service), per the same-cluster rule. The edge's own
+		// labels.cluster is computed separately (srcClusterLabel below).
 		//
 		// clientPod is also the trigger signal for the unknown-server peer-label
 		// enrichment: it is non-nil ONLY when the client side resolved to a REAL
