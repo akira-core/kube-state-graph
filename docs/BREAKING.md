@@ -2,9 +2,9 @@
 
 *Change: `remove-app-metadata`.*
 
-**What changed.** The optional application-metadata metric is gone, and with it the six group fields it filled: `data.namespace_owner`, `data.namespace_group`, `data.namespace_group_owner` and `data.namespace_alias` on `namespace` groups, and `data.deployed_by` and `data.deployed_at` on `application` groups, on `/v1/graph`, `/v1/storage-graph` and `/v1/k8s-graph`. Every body equals the one the previous release produced with the metric unset. These are response-field removals inside v1: all six were `omitempty` and absent unless an operator configured the metric. `data.application` and the `application` groups are unaffected, because they come from the ArgoCD tracking-id annotations. `ALERTS` is again the only query whose upstream error does not fail a storage or k8s build.
+**What changed.** The optional application-metadata metric is gone. `--app-metadata-metric` and `--app-metadata-labels` are removed, so passing either stops startup with `flag provided but not defined`. `KSG_APP_METADATA_METRIC` and `KSG_APP_METADATA_LABELS` are no longer read: a server configured only through them starts normally and, with no log line, stops returning the data they produced.
 
-`--app-metadata-metric` and `--app-metadata-labels` are removed, so passing either stops startup with `flag provided but not defined`. `KSG_APP_METADATA_METRIC` and `KSG_APP_METADATA_LABELS` are no longer read: a server configured only through them starts normally and, with no log line, stops returning the data they produced.
+**Response fields.** The six group fields the metric filled are gone: `data.namespace_owner`, `data.namespace_group`, `data.namespace_group_owner` and `data.namespace_alias` on `namespace` groups, and `data.deployed_by` and `data.deployed_at` on `application` groups, on `/v1/graph`, `/v1/storage-graph` and `/v1/k8s-graph`. Every body equals the one the previous release produced with the metric unset. These are response-field removals inside v1: all six were `omitempty` and absent unless an operator configured the metric. `data.application` and the `application` groups are unaffected, because they come from the ArgoCD tracking-id annotations. `ALERTS` is again the only query whose upstream error does not fail a storage or k8s build.
 
 **Routing table.** The `appmeta` upstream query family is removed, leaving six. A table that names it is rejected with `unknown family "appmeta"` and the backend's name: fatal at startup, and on a hot reload the previous table keeps serving. A label query (`Router.QueryLabels`) declaring family `appmeta` fails the same way and issues no query, so a metric read like that has to be declared under another family the table serves.
 
@@ -14,7 +14,7 @@
 
 **Migration.** In this order, which the release you are running also accepts:
 
-1. Unset `--app-metadata-metric` / `--app-metadata-labels` and `KSG_APP_METADATA_METRIC` / `KSG_APP_METADATA_LABELS`.
+1. Unset `--app-metadata-metric` / `--app-metadata-labels` and `KSG_APP_METADATA_METRIC` / `KSG_APP_METADATA_LABELS`. A forgotten flag stops the upgraded server; a forgotten variable is ignored without a log line.
 2. Remove `appmeta` from the routing table, and drop any backend that served only it (a backend with no family is rejected). A hot reload applies it.
 3. Upgrade.
 

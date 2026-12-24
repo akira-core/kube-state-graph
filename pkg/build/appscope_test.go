@@ -580,6 +580,7 @@ func TestApplicationSeed_OtherRootKindsIssueNoRecovery(t *testing.T) {
 				assert.NotContains(t, is.Query, trackingLabel+"=~", is.Name)
 				assert.NotContains(t, is.Query, trackingLabel+`="`, is.Name)
 				assert.NotContains(t, is.Query, "owner_name=~", is.Name)
+				assert.NotContains(t, is.Query, `owner_name="`, is.Name)
 			}
 		})
 	}
