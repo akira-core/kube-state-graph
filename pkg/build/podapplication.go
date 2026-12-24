@@ -49,11 +49,10 @@ var ErrAmbiguousPod = errors.New("pod application lookup: pod matches more than 
 // the same rules the topology build applies to every pod: controller owner
 // (ReplicaSet collapsed to its Deployment), that controller's tracking-id
 // annotation, and the Job → CronJob hop when the Job carries none of its own.
-// The application-metadata metric plays no part: the lookup never reads it and
-// never issues an appmeta query. It returns "" and a nil error when the pod
-// resolves no Application, an ownerless pod included. Any upstream error fails
-// the lookup — unlike the build, nothing degrades, because a skipped leg could
-// substitute the CronJob's Application for a Job's.
+// It returns "" and a nil error when the pod resolves no Application, an
+// ownerless pod included. Any upstream error fails the lookup — unlike the
+// build, nothing degrades, because a skipped leg could substitute the CronJob's
+// Application for a Job's.
 //
 // The pod-owner query runs first. Its rows alone pin az / env for every later
 // query.

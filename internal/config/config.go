@@ -73,15 +73,6 @@ type Config struct {
 	// and required to differ.
 	AZLabel  string
 	EnvLabel string
-	// AppMetadataMetric names the application-metadata series
-	// (--app-metadata-metric / KSG_APP_METADATA_METRIC). Empty disables the
-	// feature: no query is issued.
-	AppMetadataMetric string
-	// AppMetadataLabels is a comma-separated field=label list overriding any
-	// subset of the eight default bindings (--app-metadata-labels /
-	// KSG_APP_METADATA_LABELS). Empty keeps every default. It is an error
-	// without AppMetadataMetric.
-	AppMetadataLabels string
 	// NetAppVolumeKeyRewrite is the ordered list of `<pattern>=<replacement>`
 	// rewrite rules deriving the Harvest match token from a PVC's bound
 	// PersistentVolume name (--netapp-volume-key-rewrite, repeatable;
@@ -222,8 +213,6 @@ func Parse(args []string, lookup LookupEnvFunc) (Config, error) {
 	fs.DurationVar(&cfg.BackendsReloadInterval, "backends-reload-interval", cfg.BackendsReloadInterval, "How often to re-read --backends-file. Set to 0 to disable hot reload.")
 	fs.StringVar(&cfg.AZLabel, "az-label", cfg.AZLabel, "Upstream label the ?az= request parameter is matched against on every topology query.")
 	fs.StringVar(&cfg.EnvLabel, "env-label", cfg.EnvLabel, "Upstream label the ?env= request parameter is matched against on every topology query.")
-	fs.StringVar(&cfg.AppMetadataMetric, "app-metadata-metric", cfg.AppMetadataMetric, "Per-pod application-metadata metric. Empty disables the feature.")
-	fs.StringVar(&cfg.AppMetadataLabels, "app-metadata-labels", cfg.AppMetadataLabels, "Comma-separated field=label overrides for the application-metadata metric. Fields: app, user, ns_owner, namespace, deploy_time, ns_group, ns_group_owner, ns_alias. Omitted fields keep their defaults.")
 	fs.Var(&volumeKeyRewriteFlag{dst: &cfg.NetAppVolumeKeyRewrite}, "netapp-volume-key-rewrite", "Ordered `<regex>=<replacement>` rule deriving the Harvest match token from a PVC's bound PV name. Repeat for several rules, applied in order. Unset uses `-=_`. Splits on the first `=`; write \\x3d for a literal one.")
 	fs.IntVar(&cfg.NetAppQoSScopeBatchBytes, "netapp-qos-scope-batch-bytes", cfg.NetAppQoSScopeBatchBytes, "Byte budget for one data-derived alternation: a scoped QoS query's `volume`, a storage-graph pod/node/controller-name read's scope, an application recovery's tracking-id or owner-name alternation, or a storage-rooted volume_labels read's aggregate / cluster / token set. A larger set is split across several queries; a literal alternation is also split at 100 values, independently of this budget.")
 	fs.IntVar(&cfg.UpstreamMaxConcurrency, "upstream-max-concurrency", cfg.UpstreamMaxConcurrency, "Maximum upstream queries in flight to each backend store, shared by every request. Excess queries wait until their build deadline. 0 disables the bound.")
@@ -321,8 +310,6 @@ func applyEnv(cfg *Config, lookup LookupEnvFunc) error {
 	getStr("KSG_LOG_LEVEL", &cfg.LogLevel)
 	getStr("KSG_AZ_LABEL", &cfg.AZLabel)
 	getStr("KSG_ENV_LABEL", &cfg.EnvLabel)
-	getStr("KSG_APP_METADATA_METRIC", &cfg.AppMetadataMetric)
-	getStr("KSG_APP_METADATA_LABELS", &cfg.AppMetadataLabels)
 	// Semicolon-separated, not comma-separated: a regular expression may
 	// legitimately contain a comma (`a{2,3}`) but a semicolon is far rarer, and
 	// the flag form exists for anything the separator cannot express.
@@ -474,98 +461,11 @@ func (c Config) Validate() error {
 			"netapp-qos-scope-batch-bytes (KSG_NETAPP_QOS_SCOPE_BATCH_BYTES) must be > 0, got %d",
 			c.NetAppQoSScopeBatchBytes)
 	}
-	if _, err := c.AppMetadata(); err != nil {
-		return err
-	}
 	return nil
 }
 
 // labelNameRE is the PromQL label-name grammar.
 var labelNameRE = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-
-// appMetadataDefaults are the eight field=label bindings an operator keeps
-// by omitting them from --app-metadata-labels, in the order a label collision
-// names the earlier field first.
-var appMetadataDefaults = []struct{ field, label string }{
-	{"app", promql.DefaultAppMetadataAppLabel},
-	{"user", promql.DefaultAppMetadataUserLabel},
-	{"ns_owner", promql.DefaultAppMetadataNSOwnerLabel},
-	{"namespace", promql.DefaultAppMetadataNamespaceLabel},
-	{"deploy_time", promql.DefaultAppMetadataDeployTimeLabel},
-	{"ns_group", promql.DefaultAppMetadataNSGroupLabel},
-	{"ns_group_owner", promql.DefaultAppMetadataNSGroupOwnerLabel},
-	{"ns_alias", promql.DefaultAppMetadataNSAliasLabel},
-}
-
-// appMetadataRemovedFields are logical fields that no longer exist. Naming one
-// in --app-metadata-labels is a startup error that says so, distinct from the
-// unknown-field error. The set lives here, not in pkg/promql: an embedder
-// never parses these flags.
-var appMetadataRemovedFields = map[string]struct{}{
-	"pod": {},
-}
-
-// AppMetadata resolves the application-metadata source. A nil source with a
-// nil error means the feature is off. Parsing lives here: an embedder
-// constructs promql.AppMetadataSource directly and never reads these flags.
-func (c Config) AppMetadata() (*promql.AppMetadataSource, error) {
-	if c.AppMetadataMetric == "" {
-		if strings.TrimSpace(c.AppMetadataLabels) != "" {
-			return nil, errors.New("app-metadata-labels (KSG_APP_METADATA_LABELS) requires app-metadata-metric (KSG_APP_METADATA_METRIC)")
-		}
-		return nil, nil
-	}
-	labels := make(map[string]string, len(appMetadataDefaults))
-	for _, d := range appMetadataDefaults {
-		labels[d.field] = d.label
-	}
-	if strings.TrimSpace(c.AppMetadataLabels) != "" {
-		seen := make(map[string]struct{}, len(appMetadataDefaults))
-		for _, part := range strings.Split(c.AppMetadataLabels, ",") {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				return nil, errors.New("app-metadata-labels: empty entry")
-			}
-			field, label, ok := strings.Cut(part, "=")
-			field = strings.TrimSpace(field)
-			label = strings.TrimSpace(label)
-			if !ok || field == "" {
-				return nil, fmt.Errorf("app-metadata-labels: entry %q has no field=label separator", part)
-			}
-			if _, removed := appMetadataRemovedFields[field]; removed {
-				return nil, fmt.Errorf("app-metadata-labels: field %q was removed", field)
-			}
-			if _, known := labels[field]; !known {
-				return nil, fmt.Errorf("app-metadata-labels: unknown field %q", field)
-			}
-			if _, dup := seen[field]; dup {
-				return nil, fmt.Errorf("app-metadata-labels: field %q is repeated", field)
-			}
-			seen[field] = struct{}{}
-			labels[field] = label
-		}
-	}
-	for _, d := range appMetadataDefaults {
-		if labels[d.field] == "" {
-			return nil, fmt.Errorf("app-metadata-labels: field %q has an empty label", d.field)
-		}
-	}
-	src := &promql.AppMetadataSource{
-		Metric:       c.AppMetadataMetric,
-		App:          labels["app"],
-		User:         labels["user"],
-		NSOwner:      labels["ns_owner"],
-		Namespace:    labels["namespace"],
-		DeployTime:   labels["deploy_time"],
-		NSGroup:      labels["ns_group"],
-		NSGroupOwner: labels["ns_group_owner"],
-		NSAlias:      labels["ns_alias"],
-	}
-	if err := src.Validate(promql.LabelKeys{AZ: c.AZLabel, Env: c.EnvLabel}); err != nil {
-		return nil, fmt.Errorf("app-metadata (KSG_APP_METADATA_METRIC / KSG_APP_METADATA_LABELS): %w", err)
-	}
-	return src, nil
-}
 
 // volumeKeyRewriteFlag collects repeated --netapp-volume-key-rewrite values in
 // declaration order. The FIRST occurrence discards the default (nil) rather

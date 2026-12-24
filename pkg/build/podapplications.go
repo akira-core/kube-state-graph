@@ -47,8 +47,7 @@ type PodApplicationsRequest struct {
 // The result maps each requested pod that resolves a non-empty Application to
 // it; a pod resolving none is absent. It is never nil on success. Any upstream
 // error fails the call with no partial result: a skipped kube_job_annotations
-// read could otherwise substitute the CronJob's Application for a Job's. The
-// application-metadata metric plays no part.
+// read could otherwise substitute the CronJob's Application for a Job's.
 //
 // When q is a promql.QuerierSource the zone is bound ONCE, so every round
 // reaches the same routing snapshot and only the request zone's ksm backends;

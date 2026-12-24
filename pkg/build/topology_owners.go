@@ -267,10 +267,8 @@ func resolveJobCronJobOwners(vec model.Vector, mc *clusterResolver) map[jobKey]s
 }
 
 // resolvePodApplications builds the (cluster, namespace, pod) → ArgoCD
-// Application index. Each pod is joined from its already-resolved controller
-// owner to the controller-annotation index; the application-metadata metric
-// supplies no pod's Application.
-// ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
+// Application index by joining each pod's already-resolved controller owner to
+// the controller-annotation index. ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
 // applies, never on the pods a controller spawns, so the controller is the
 // only annotation source — no pod-level label is read.
 //

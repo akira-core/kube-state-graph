@@ -105,9 +105,8 @@ func assertOnlyKubernetesFamilies(t *testing.T, q *promqlfake.Querier) {
 }
 
 // Every root shape reads nothing outside the Kubernetes families, on the whole
-// planEstate() with the application-metadata metric configured.
+// planEstate().
 func TestBuildK8s_ReadsOnlyKubernetesFamilies(t *testing.T) {
-	src := defaultAppMetadata()
 	for name, roots := range map[string]graph.StorageRoots{
 		"node root":        k8sRootsOf(t, graph.StorageRootNode, "worker-1"),
 		"podless node":     k8sRootsOf(t, graph.StorageRootNode, "worker-3"),
@@ -117,9 +116,7 @@ func TestBuildK8s_ReadsOnlyKubernetesFamilies(t *testing.T) {
 		"unscheduled root": k8sRootsOf(t, graph.StorageRootPod, "shop/unscheduled-0"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			fx := planEstate()
-			fx[promql.QAppMetadata] = model.Vector{appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice")}
-			_, q := buildK8sOver(t, fx, Options{AppMetadata: &src}, roots)
+			_, q := buildK8sOver(t, planEstate(), Options{}, roots)
 			assertOnlyKubernetesFamilies(t, q)
 		})
 	}

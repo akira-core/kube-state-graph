@@ -549,8 +549,8 @@ func (c *recordingClient) Instant(ctx context.Context, name, query string, ts ti
 	return c.inner.Instant(ctx, name, query, ts)
 }
 
-// Through a real Router whose one backend serves every family, appmeta
-// included, the lookup reaches the upstream only under fixed ksm query names.
+// Through a real Router whose one backend serves every family, the lookup
+// reaches the upstream only under fixed ksm query names.
 func TestResolvePodApplications_FixedKSMNamesThroughARouter(t *testing.T) {
 	tbl, err := promql.SingleBackendTable("http://vm:8428", "", "")
 	require.NoError(t, err)
@@ -633,7 +633,7 @@ func TestResolvePodApplications_ThreeWayParity(t *testing.T) {
 
 				one := podAppRequest(pair.Name)
 				one.Env = req.Env
-				single, err := ResolvePodApplication(t.Context(), servedAppMeta(&labelStore{series: s.series}), one)
+				single, err := ResolvePodApplication(t.Context(), &labelStore{series: s.series}, one)
 				require.NoError(t, err)
 				assert.Equal(t, single, batch[pair], "pod %s: batch against single-pod lookup", pair.Name)
 				if want != "" {

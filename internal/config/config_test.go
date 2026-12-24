@@ -1,7 +1,6 @@
 package config
 
 import (
-	"reflect"
 	"testing"
 	"time"
 
@@ -9,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/akira-core/kube-state-graph/pkg/build"
-	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
 func TestParse_DefaultsValid(t *testing.T) {
@@ -242,293 +240,30 @@ func TestParse_LabelKeysRejected(t *testing.T) {
 	}
 }
 
-func TestParse_AppMetadataUnset(t *testing.T) {
-	cfg, err := Parse(nil, func(string) (string, bool) { return "", false })
-	require.NoError(t, err)
-	src, err := cfg.AppMetadata()
-	require.NoError(t, err)
-	assert.Nil(t, src)
-}
-
-func TestParse_AppMetadataPartialOverrideKeepsDefaults(t *testing.T) {
-	cfg, err := Parse([]string{
-		"--app-metadata-metric=argocd_app_pod_info",
-		"--app-metadata-labels=app=application,user=deployer",
-	}, func(string) (string, bool) { return "", false })
-	require.NoError(t, err)
-	src, err := cfg.AppMetadata()
-	require.NoError(t, err)
-	assert.Equal(t, &promql.AppMetadataSource{
-		Metric:       "argocd_app_pod_info",
-		App:          "application",
-		User:         "deployer",
-		NSOwner:      "owner",
-		Namespace:    "namespace",
-		DeployTime:   promql.DefaultAppMetadataDeployTimeLabel,
-		NSGroup:      promql.DefaultAppMetadataNSGroupLabel,
-		NSGroupOwner: promql.DefaultAppMetadataNSGroupOwnerLabel,
-		NSAlias:      promql.DefaultAppMetadataNSAliasLabel,
-	}, src)
-}
-
-// Spec "Configured metric is read", through the environment alone.
-func TestParse_AppMetadataFromEnvOnly(t *testing.T) {
-	lookup := func(k string) (string, bool) {
-		switch k {
-		case "KSG_APP_METADATA_METRIC":
-			return "argocd_app_pod_info", true
-		case "KSG_APP_METADATA_LABELS":
-			return "ns_owner=team", true
-		default:
-			return "", false
-		}
-	}
-	cfg, err := Parse(nil, lookup)
-	require.NoError(t, err)
-	src, err := cfg.AppMetadata()
-	require.NoError(t, err)
-	assert.Equal(t, &promql.AppMetadataSource{
-		Metric:       "argocd_app_pod_info",
-		App:          promql.DefaultAppMetadataAppLabel,
-		User:         promql.DefaultAppMetadataUserLabel,
-		NSOwner:      "team",
-		Namespace:    promql.DefaultAppMetadataNamespaceLabel,
-		DeployTime:   promql.DefaultAppMetadataDeployTimeLabel,
-		NSGroup:      promql.DefaultAppMetadataNSGroupLabel,
-		NSGroupOwner: promql.DefaultAppMetadataNSGroupOwnerLabel,
-		NSAlias:      promql.DefaultAppMetadataNSAliasLabel,
-	}, src)
-}
-
-func TestParse_AppMetadataFlagOverridesEnv(t *testing.T) {
-	lookup := func(k string) (string, bool) {
-		switch k {
-		case "KSG_APP_METADATA_METRIC":
-			return "from_env", true
-		case "KSG_APP_METADATA_LABELS":
-			return "app=from_env", true
-		default:
-			return "", false
-		}
-	}
-	cfg, err := Parse([]string{
-		"--app-metadata-metric=from_flag",
-		"--app-metadata-labels=ns_owner=workload",
-	}, lookup)
-	require.NoError(t, err)
-	src, err := cfg.AppMetadata()
-	require.NoError(t, err)
-	assert.Equal(t, "from_flag", src.Metric)
-	assert.Equal(t, "workload", src.NSOwner)
-	assert.Equal(t, "argocd_app", src.App)
-}
-
-func TestParse_AppMetadataLabelOverrides(t *testing.T) {
+// The application-metadata settings were removed. A flag stops startup as an
+// unknown one; a leftover variable is not read, so it changes nothing. The
+// variables hold values the old validation rejected, which proves it.
+func TestParse_RemovedAppMetadataSettings(t *testing.T) {
 	noEnv := func(string) (string, bool) { return "", false }
 
-	t.Run("two fields only", func(t *testing.T) {
-		cfg, err := Parse([]string{
-			"--app-metadata-metric=argocd_app_pod_info",
-			"--app-metadata-labels=deploy_time=last_deployed,ns_alias=ns_display",
-		}, noEnv)
-		require.NoError(t, err)
-		src, err := cfg.AppMetadata()
-		require.NoError(t, err)
-		assert.Equal(t, "last_deployed", src.DeployTime)
-		assert.Equal(t, "ns_display", src.NSAlias)
-		assert.Equal(t, promql.DefaultAppMetadataUserLabel, src.User)
-		assert.Equal(t, promql.DefaultAppMetadataNSGroupLabel, src.NSGroup)
-	})
+	for _, tc := range []struct{ arg, want string }{
+		{"--app-metadata-metric=argocd_app_pod_info", "flag provided but not defined: -app-metadata-metric"},
+		{"--app-metadata-labels=app=application", "flag provided but not defined: -app-metadata-labels"},
+	} {
+		_, err := Parse([]string{tc.arg}, noEnv)
+		require.Error(t, err, tc.arg)
+		assert.Contains(t, err.Error(), tc.want)
+	}
 
-	t.Run("rebind the colliding default", func(t *testing.T) {
-		cfg, err := Parse([]string{
-			"--app-metadata-metric=argocd_app_pod_info",
-			"--app-metadata-labels=user=namespace_alias,ns_alias=ns_display",
-		}, noEnv)
-		require.NoError(t, err)
-		src, err := cfg.AppMetadata()
-		require.NoError(t, err)
-		assert.Equal(t, "namespace_alias", src.User)
-		assert.Equal(t, "ns_display", src.NSAlias)
-	})
-}
-
-// Scenarios "The removed-field error is not the unknown-field error" and "A
-// field may bind the label `pod`".
-func TestParse_AppMetadataRemovedField(t *testing.T) {
-	noEnv := func(string) (string, bool) { return "", false }
-
-	_, err := Parse([]string{"--app-metadata-metric=m", "--app-metadata-labels=pod=pod"}, noEnv)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `field "pod" was removed`)
-	assert.NotContains(t, err.Error(), "unknown")
-
-	_, err = Parse([]string{"--app-metadata-metric=m", "--app-metadata-labels=application=argocd_app"}, noEnv)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `unknown field "application"`)
-	assert.NotContains(t, err.Error(), "removed")
-
-	cfg, err := Parse([]string{"--app-metadata-metric=m", "--app-metadata-labels=ns_alias=pod"}, noEnv)
+	plain, err := Parse(nil, noEnv)
 	require.NoError(t, err)
-	src, err := cfg.AppMetadata()
+	leftover := map[string]string{
+		"KSG_APP_METADATA_METRIC": "9 not a metric name",
+		"KSG_APP_METADATA_LABELS": "pod=pod",
+	}
+	got, err := Parse(nil, func(k string) (string, bool) { v, ok := leftover[k]; return v, ok })
 	require.NoError(t, err)
-	assert.Equal(t, "pod", src.NSAlias, "the label name pod is not reserved")
-}
-
-func TestParse_AppMetadataRejected(t *testing.T) {
-	noEnv := func(string) (string, bool) { return "", false }
-	cases := []struct {
-		name string
-		args []string
-		want []string
-	}{
-		{
-			name: "illegal metric name",
-			args: []string{"--app-metadata-metric=9bad"},
-			want: []string{"KSG_APP_METADATA_METRIC", "9bad"},
-		},
-		{
-			name: "illegal label name",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=app=foo.bar"},
-			want: []string{"app", "foo.bar"},
-		},
-		{
-			name: "unknown field",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=application=argocd_app"},
-			want: []string{"application"},
-		},
-		{
-			name: "repeated field",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=app=a,app=b"},
-			want: []string{"app", "repeated"},
-		},
-		{
-			name: "duplicate labels",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=app=shared,user=shared"},
-			want: []string{"shared", "app", "user"},
-		},
-		{
-			name: "label collides with cluster",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=ns_alias=cluster"},
-			want: []string{"ns_alias", "cluster"},
-		},
-		{
-			name: "removed field",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=pod=workload"},
-			want: []string{"pod", "removed"},
-		},
-		{
-			name: "removed field naming a colliding label is still the removed-field error",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=pod=cluster"},
-			want: []string{"pod", "removed"},
-		},
-		{
-			name: "removed field repeated",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=pod=a,pod=b"},
-			want: []string{"pod", "removed"},
-		},
-		{
-			name: "unknown field before a removed one: unknown wins",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=bogus=x,pod=y"},
-			want: []string{"unknown field", "bogus"},
-		},
-		{
-			name: "removed field before an unknown one: removed wins",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=pod=y,bogus=x"},
-			want: []string{"pod", "removed"},
-		},
-		{
-			name: "removed field with no metric: requires-metric wins",
-			args: []string{"--app-metadata-labels=pod="},
-			want: []string{"KSG_APP_METADATA_LABELS", "KSG_APP_METADATA_METRIC"},
-		},
-		{
-			name: "label collides with the zone key",
-			args: []string{"--az-label=zone", "--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=ns_owner=zone"},
-			want: []string{"ns_owner", "zone"},
-		},
-		{
-			name: "default namespace-owner label collides with the zone key",
-			args: []string{"--az-label=owner", "--app-metadata-metric=argocd_app_pod_info"},
-			want: []string{"ns_owner", "owner"},
-		},
-		{
-			name: "label collides with the env key",
-			args: []string{"--env-label=tier", "--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=user=tier"},
-			want: []string{"user", "tier"},
-		},
-		{
-			name: "labels without a metric",
-			args: []string{"--app-metadata-labels=app=application"},
-			want: []string{"KSG_APP_METADATA_LABELS", "KSG_APP_METADATA_METRIC"},
-		},
-		{
-			name: "user collides with the namespace-alias default",
-			args: []string{"--app-metadata-metric=argocd_app_pod_info", "--app-metadata-labels=user=namespace_alias"},
-			want: []string{"namespace_alias", "user", "ns_alias"},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := Parse(tc.args, noEnv)
-			require.Error(t, err)
-			for _, want := range tc.want {
-				assert.Contains(t, err.Error(), want)
-			}
-		})
-	}
-}
-
-// The field names are listed in five places: appMetadataDefaults, the
-// literal in Config.AppMetadata, and promql's struct, OrDefault and Validate.
-// Each subtest fails when one of them misses a field the others carry.
-func TestAppMetadataFieldListsAgree(t *testing.T) {
-	const metric = "argocd_app_pod_info"
-	noEnv := func(string) (string, bool) { return "", false }
-
-	t.Run("every struct label field is defaulted and configurable", func(t *testing.T) {
-		src := reflect.ValueOf(promql.AppMetadataSource{Metric: metric}.OrDefault())
-		labelFields := 0
-		for i := range src.NumField() {
-			name := src.Type().Field(i).Name
-			if name == "Metric" {
-				continue
-			}
-			labelFields++
-			assert.NotEmpty(t, src.Field(i).String(), "OrDefault leaves %s empty", name)
-		}
-		assert.Len(t, appMetadataDefaults, labelFields)
-	})
-
-	t.Run("defaults agree with OrDefault", func(t *testing.T) {
-		cfg, err := Parse([]string{"--app-metadata-metric=" + metric}, noEnv)
-		require.NoError(t, err)
-		src, err := cfg.AppMetadata()
-		require.NoError(t, err)
-		assert.Equal(t, promql.AppMetadataSource{Metric: metric}.OrDefault(), *src)
-	})
-
-	for _, d := range appMetadataDefaults {
-		t.Run(d.field, func(t *testing.T) {
-			override := "override_" + d.field
-			cfg, err := Parse([]string{"--app-metadata-metric=" + metric, "--app-metadata-labels=" + d.field + "=" + override}, noEnv)
-			require.NoError(t, err)
-			src, err := cfg.AppMetadata()
-			require.NoError(t, err)
-			v := reflect.ValueOf(*src)
-			hits := 0
-			for i := range v.NumField() {
-				if v.Field(i).String() == override {
-					hits++
-				}
-			}
-			assert.Equal(t, 1, hits, "override of %s reaches exactly one struct field", d.field)
-
-			_, err = Parse([]string{"--app-metadata-metric=" + metric, "--app-metadata-labels=" + d.field + "=cluster"}, noEnv)
-			require.Error(t, err, "Validate does not check %s", d.field)
-			assert.Contains(t, err.Error(), d.field)
-		})
-	}
+	assert.Equal(t, plain, got)
 }
 
 // --- backend routing configuration ---------------------------------------

@@ -21,14 +21,12 @@ import (
 // every topology leg once, unrestricted, over a fake of fx.
 func unscopedVectors(t *testing.T, fx map[promql.Query]model.Vector, opts Options) topologyVectors {
 	t.Helper()
-	opts = opts.withAppMetadataDefaults()
 	var v topologyVectors
 	v.VolumeKey = opts.volumeKey()
-	v.AppMetadataSource = opts.AppMetadata
 	q := promqlfake.New(fx)
-	for _, l := range topologyLegs(&v, opts.AppMetadata) {
+	for _, l := range topologyLegs(&v) {
 		out, err := q.Instant(t.Context(), string(l.query),
-			renderTopologyQuery(l.query, opts.AppMetadata, time.Minute, opts.LabelKeys, promql.Selector{}), vlrEnd)
+			promql.Render(l.query, time.Minute, opts.LabelKeys, promql.Selector{}), vlrEnd)
 		require.NoError(t, err)
 		*l.dst = out
 	}
@@ -74,7 +72,6 @@ func reorderedSlots(v *topologyVectors) map[string]struct {
 		"kube_statefulset_annotations":          {&v.StatefulSetAnnotations, byName("statefulset")},
 		"kube_daemonset_annotations":            {&v.DaemonSetAnnotations, byName("daemonset")},
 		"kube_cronjob_annotations":              {&v.CronJobAnnotations, byName("cronjob")},
-		"app_metadata":                          {&v.AppMetadata, byName("namespace")},
 	}
 }
 
@@ -103,14 +100,8 @@ func shuffleAcrossKeys(rows model.Vector, key func(model.Metric) string, rng *ra
 // slot across its keys, with each key's own rows kept in order (they come from
 // one query), must not move a byte of the body.
 func TestParseTopology_IsOrderInsensitiveAcrossKeys(t *testing.T) {
-	src := defaultAppMetadata()
-	opts := Options{AppMetadata: &src}
+	opts := Options{}
 	fx := planEstate()
-	fx[promql.QAppMetadata] = model.Vector{
-		appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice"),
-		appMetaRow("shop", "web-0", "storefront", "team-a", "bob"),
-		appMetaRow("platform", "redis-0", "redis-app", "team-p", "carol"),
-	}
 	b := New(promqlfake.New(fx), opts, nil, nil)
 
 	body := func(v topologyVectors) string {
@@ -122,8 +113,8 @@ func TestParseTopology_IsOrderInsensitiveAcrossKeys(t *testing.T) {
 
 	base := unscopedVectors(t, fx, opts)
 	reference := body(base)
-	require.Contains(t, reference, `"team-a"`, "a vacuous body would prove nothing")
-	require.Contains(t, reference, `"bob"`, "the deployer of the chain-resolved Application is drawn")
+	require.Contains(t, reference, `"storefront"`, "a vacuous body would prove nothing")
+	require.Contains(t, reference, `"reports"`, "the CronJob-resolved Application is drawn")
 
 	for seed := uint64(1); seed <= 12; seed++ {
 		rng := rand.New(rand.NewPCG(seed, seed*7919))
