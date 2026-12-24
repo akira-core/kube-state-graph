@@ -13,17 +13,12 @@ The engine SHALL expose a label query that a Go consumer issues against the live
 #### Scenario: Request fields
 
 - **WHEN** a caller builds a label query
-- **THEN** the request carries a **metric name** (any Prometheus metric name), a **query family** (exactly one of the seven declared families, supplied by the caller), an optional **availability zone** (at most one value), an optional set of **label filters** (label key to label value, matched for equality), a required **evaluation instant**, an optional **lookback window**, and an optional **result limit**
+- **THEN** the request carries a **metric name** (any Prometheus metric name), a **query family** (exactly one of the six declared families, supplied by the caller), an optional **availability zone** (at most one value), an optional set of **label filters** (label key to label value, matched for equality), a required **evaluation instant**, an optional **lookback window**, and an optional **result limit**
 
 #### Scenario: Metric outside the graph engine's own query set
 
 - **WHEN** a caller requests metric `node_memory_MemAvailable_bytes`, family `ksm`, with no zone and no label filters
 - **THEN** the query is issued to every backend serving `ksm` and the matching series' label sets are returned, even though no declared graph query names that metric
-
-#### Scenario: Application-metadata family accepted
-
-- **WHEN** a caller requests metric `argocd_app_pod_info`, family `appmeta`, against a table serving `appmeta`
-- **THEN** the query is issued to every backend serving `appmeta` and the matching series' label sets are returned
 
 ### Requirement: Family and zone are single-valued
 
@@ -100,7 +95,7 @@ The label query SHALL select its backends by the **caller-declared** family, app
 
 ### Requirement: Declared family is validated
 
-The declared family SHALL be validated against the seven declared family names; an unrecognised family SHALL be a request error, never a fan-out to every backend.
+The declared family SHALL be validated against the six declared family names; an unrecognised family SHALL be a request error, never a fan-out to every backend.
 
 #### Scenario: Unrecognised family is rejected
 
@@ -114,7 +109,7 @@ A supplied zone SHALL be applied exactly as the routing capability applies the `
 #### Scenario: Zone contract per family
 
 - **WHEN** a caller supplies a zone
-- **THEN** `ksm`, `kubelet`, `alerts` and `appmeta` are routed by zone AND carry an `az` matcher, rendered with the deployment's configured `az` label key
+- **THEN** `ksm`, `kubelet` and `alerts` are routed by zone AND carry an `az` matcher, rendered with the deployment's configured `az` label key
 - **AND** `harvest` is routed by zone and carries **no** `az` matcher — the per-zone store boundary is the zone filter
 - **AND** `servicegraph` and `probe` are not zone-routed and carry no `az` matcher, so a zone supplied for either is a request error naming the family, because a caller who asked to narrow and received unnarrowed data has no way to tell
 
@@ -142,11 +137,6 @@ A supplied zone SHALL be applied exactly as the routing capability applies the `
 
 - **WHEN** the deployment binds the `az` dimension to the upstream label `zone` and a caller issues a label query naming family `ksm` and zone `zone-a`
 - **THEN** the issued query carries the matcher `zone="zone-a"`, not `az="zone-a"`
-
-#### Scenario: Zone rendered as a matcher on application metadata
-
-- **WHEN** a caller issues a label query naming family `appmeta` and zone `zone-a`
-- **THEN** the query is issued only to the `appmeta` backends covering `zone-a`, and the query string carries the `az` matcher for `zone-a`
 
 ### Requirement: Label filters are exact matches only
 

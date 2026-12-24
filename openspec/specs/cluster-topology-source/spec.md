@@ -838,17 +838,6 @@ The topology reader SHALL resolve each pod's **ArgoCD Application** from the `an
 - **WHEN** the upstream contains `kube_pod_owner` series but none of the six controller-annotation families for the window
 - **THEN** the reader produces a valid topology with no `application` on any pod and does not fail the build
 
-#### Scenario: Application-metadata metric never names a pod Application
-
-- **WHEN** the application-metadata metric is configured and carries a row whose `pod` label equals pod `checkout-1`'s name and whose `app` field is `shop-v2`, and the pod's Deployment carries tracking-id `storefront:apps/Deployment:shop/checkout`
-- **THEN** the emitted pod entity has `application="storefront"` and its `owner` is `{kind:"Deployment", name:"checkout"}`
-- **AND** every pod's Application is the same whether the metric is unset, configured, unserved, or its query failed
-
-#### Scenario: Ownerless pod named by a metric row resolves no Application
-
-- **WHEN** no `kube_pod_owner` series with `owner_is_controller="true"` exists for a pod and an application-metadata row's `pod` label equals that pod's name and its `app` field is `shop-v2`
-- **THEN** the emitted pod entity has a nil `application` (`data.application` omitted entirely)
-
 ### Requirement: Job to CronJob hop for the pod Application
 
 When a pod's resolved owner kind is `Job` and the controller-annotation index holds no entry for that Job, the reader SHALL resolve the Job's owning CronJob via `kube_job_owner` and look the index up again for that CronJob. The hop SHALL be **resolution-only**: it SHALL NOT change the pod's `owner` attribute or its `controller` compound group.
@@ -912,21 +901,16 @@ The pod Application name SHALL be the part of the tracking-id **before the first
 
 ### Requirement: Unsupported owner kinds resolve no pod Application
 
-A pod whose resolved controller owner is of a kind with no kube-state-metrics annotation family SHALL resolve no Application from the controller chain, and so no Application at all, because the application-metadata metric SHALL NOT supply one. The reader SHALL NOT fail the build, SHALL keep the pod's `owner` attribute, and SHALL NOT emit an empty string.
+A pod whose resolved controller owner is of a kind with no kube-state-metrics annotation family SHALL resolve no Application. The reader SHALL NOT fail the build, SHALL keep the pod's `owner` attribute, and SHALL NOT emit an empty string.
 
 #### Scenario: Kinds without an annotation family
 
 - **WHEN** a pod's resolved owner is a `ReplicationController` (no `kube_replicationcontroller_annotations` exists), a `Node` (static / mirror pods), or any third-party CRD controller such as argo-rollouts `Rollout` or OpenKruise `CloneSet`
-- **THEN** the pod resolves no Application from the controller chain
+- **THEN** the pod resolves no Application
 
 #### Scenario: Owner kind with no annotation family
 
 - **WHEN** a pod's resolved owner is `{kind:"Rollout", name:"canary"}` or `{kind:"ReplicationController", name:"legacy"}`
-- **THEN** the emitted pod entity keeps that `owner`, has a nil `application`, and the build does not fail
-
-#### Scenario: Metric row does not rescue an unsupported owner kind
-
-- **WHEN** a pod's resolved owner is `{kind:"Rollout", name:"canary"}` and the application-metadata metric carries a row whose `pod` label equals the pod's name and whose `app` field is `canary-app`
 - **THEN** the emitted pod entity keeps that `owner`, has a nil `application`, and the build does not fail
 
 ### Requirement: K8s node Ready-status attribute
@@ -1099,7 +1083,7 @@ When a PVC entity has **no** ArgoCD Application resolved from its own annotation
 - **WHEN** the "Service and PVC ArgoCD Application resolution" path produced no Application for a PVC — the `kube_persistentvolumeclaim_annotations` series is absent, unmatched, has an empty `annotation_argocd_argoproj_io_tracking_id` label, or that label's leading segment is empty
 - **THEN** for every `pod-mounts-pvc` edge incident to the PVC (source = a pod entity, target = the PVC entity), the mounting pod's own resolved Application (see "Pod ArgoCD Application attribute") is a candidate
 - **AND** a mounting pod with no resolved Application contributes no candidate
-- **AND** each candidate is the mounting pod's controller-chain Application; the application-metadata metric never contributes a candidate, because it never names a pod Application
+- **AND** each candidate is the mounting pod's controller-chain Application
 
 #### Scenario: Inherited Application is indistinguishable on the wire
 
@@ -1148,11 +1132,6 @@ When a PVC entity has **no** ArgoCD Application resolved from its own annotation
 
 - **WHEN** a PVC inherits Application `checkout` from its mounting pod at build time
 - **THEN** the PVC node's `application` attribute is `checkout` in the response under any filter projection, because inheritance is resolved over the full graph before projection and is not recomputed per request
-
-#### Scenario: Inheritance ignores the application-metadata metric
-
-- **WHEN** PVC `data-1` carries no Application of its own and is mounted only by a pod whose controller chain resolves no Application, while an application-metadata row's `pod` label equals that pod's name and its `app` field is `shop-v2`
-- **THEN** the PVC carries no Application, nests under its namespace group, and the build does not fail
 
 ### Requirement: PVC PersistentVolume name and NetApp SVM labels
 

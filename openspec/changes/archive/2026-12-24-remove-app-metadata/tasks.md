@@ -38,7 +38,7 @@ Groups run from the outside in (design D5), so the module compiles after each on
 ## 6. Integration checks
 
 - [x] 6.1 With `docs/` staged or committed, run `make ci` and confirm it passes with no mock regenerated.
-- [ ] 6.2 Push and confirm the Docker-gated `internal/integration` suite and the `embedder-go` job pass on CI.
+- [x] 6.2 Push and confirm the Docker-gated `internal/integration` suite and the `embedder-go` job pass on CI.
 - [x] 6.3 Run `openspec validate remove-app-metadata --strict` and confirm the change is valid.
 
 ## Workflow follow-up

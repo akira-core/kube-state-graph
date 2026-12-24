@@ -910,7 +910,7 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 #### Scenario: No controller or claim carries the Application
 
 - **WHEN** a client sends `?application=typo`, and no controller-annotation or claim-annotation series in the selected estate carries a tracking-id naming `typo`
-- **THEN** stage 1 and the claim-annotation read issue their queries, no stage-2, stage-3, claim-binding, pod or application-metadata query is issued, and the body is empty
+- **THEN** stage 1 and the claim-annotation read issue their queries, no stage-2, stage-3, claim-binding or pod query is issued, and the body is empty
 
 #### Scenario: Only the recovered pods' bindings are read
 
@@ -967,25 +967,10 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 - **WHEN** a stage-1 `kube_job_annotations` chunk fails with an upstream error while every other query succeeds
 - **THEN** the build returns an error, the request is mapped as an upstream failure naming `kube_job_annotations`, and no body is returned
 
-#### Scenario: A pod named only by the metric is seeded and drawn
-
-- **WHEN** the metric is configured and served, a client sends `?application=canary-app`, no controller or claim carries a tracking-id naming `canary-app`, and an application-metadata row carries `app="canary-app"` with a `pod` label value equal to pod `shop/canary-0` (owned by a `Rollout`), which mounts claim `shop/canary-data`
-- **THEN** no application-metadata query restricted on the configured `app` label is issued, `canary-0` and `canary-data` are not tracked, no claim-binding or pod query is issued, and the body is empty
-
-#### Scenario: A seeded pod whose resolved Application differs is dropped
-
-- **WHEN** the metric is configured and served, a client sends `?application=x`, pod `shop/web-0` is controlled by a StatefulSet carrying tracking-id `x:apps/StatefulSet:shop/web`, and an application-metadata row in namespace `shop` carries `app="w"` with a `pod` label value equal to `web-0`
-- **THEN** the recovery loads `web-0`, it resolves `data.application="x"` through its controller, it is a root, and the body's nodes, edges, `data.application` and `data.parent` values equal those of the same request with the metric unset
-
-#### Scenario: Unserved metric issues no seed
-
-- **WHEN** the metric is configured but no backend serves `appmeta`, and a client sends `?application=checkout`
-- **THEN** no application-metadata query is issued and the body equals that of a deployment with the metric unset
-
 #### Scenario: The two tracked sets and their sources
 
 - **WHEN** the root kind is `application`
-- **THEN** the first set is fed by one candidate source: the pods owned by a controller whose ArgoCD tracking-id names one of the root Applications, recovered in three stages; no application-metadata row adds a pod to it
+- **THEN** the first set is fed by one candidate source: the pods owned by a controller whose ArgoCD tracking-id names one of the root Applications, recovered in three stages
 - **AND** the second set is the claims carrying a root Application of their own, read from `kube_persistentvolumeclaim_annotations` restricted on `annotation_argocd_argoproj_io_tracking_id` exactly as stage 1 restricts the controller families
 
 #### Scenario: Recovered pods' bindings name the tracked claims
@@ -1030,18 +1015,12 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 - **THEN** it is chunked deterministically under the shared byte budget, one query per chunk, results merged in chunk order, each chunk issued under the bare family name
 - **AND** a chunk error on any recovery family — the six controller-annotation families, `kube_persistentvolumeclaim_annotations`, `kube_replicaset_owner`, `kube_job_owner` and `kube_pod_owner` — fails the build, as "Storage build fails closed on upstream query errors" requires, and caller-originated cancellation fails the request whatever the family
 
-#### Scenario: The application-metadata seed runs beside stage 1
-
-- **WHEN** the metric is configured and served, and a client sends `?application=checkout`
-- **THEN** no application-metadata query restricted on the configured `app` label is issued, no application-metadata query runs beside stage 1 or before pods and claims are loaded, and the only application-metadata read is the namespace-restricted read of "Storage build reads the application-metadata metric by namespace"
-- **AND** the body's nodes, edges, `data.application` and `data.parent` values equal those of the same request with the metric unset, since the metric feeds neither tracked set
-
 #### Scenario: Only request-derived reads are bounded
 
 - **WHEN** stage 1 or the claim-annotation read would take more than the fixed maximum number of queries
 - **THEN** the request is rejected 400 with `reason: "invalid_scope"` before any upstream query is issued, as "Every root kind is tracked from its own tier to its claims" requires of every root set
 - **AND** stages 2 and 3, derived from upstream data, are not bounded
-- **AND** no other bound applies to an `application=` root set: a root set within the maximum for stage 1 and the claim-annotation read is admitted whether or not the application-metadata metric is configured
+- **AND** no other bound applies to an `application=` root set: a root set within the maximum for stage 1 and the claim-annotation read is admitted
 
 #### Scenario: Recovery series are tallied with the by-reference read
 
@@ -1330,7 +1309,7 @@ The body SHALL retain a node iff it lies on a **complete** storage-flow path tha
 
 ### Requirement: Attributes and compound groups carry over
 
-Every retained real node SHALL carry the same `data` attributes it carries in `/v1/graph`, except `data.containers`, and the body SHALL include the same synthesised compound groups with the same `data.parent` rules and the same group metadata values — `namespace_owner`, `namespace_group`, `namespace_group_owner`, `namespace_alias`, `deployed_by` and `deployed_at` (graph-api "Namespace and application group metadata"). Namespace and ArgoCD Application SHALL NOT be tiers of the flow.
+Every retained real node SHALL carry the same `data` attributes it carries in `/v1/graph`, except `data.containers`, and the body SHALL include the same synthesised compound groups with the same `data.parent` rules. Namespace and ArgoCD Application SHALL NOT be tiers of the flow.
 
 #### Scenario: Pod keeps its attributes and groups
 
@@ -1356,11 +1335,6 @@ Every retained real node SHALL carry the same `data` attributes it carries in `/
 
 - **WHEN** a retained claim enters the chain at `netapp/ontap-prod/svm/svm_big` (no aggregate) and its ceiling resolved
 - **THEN** the PVC node carries `data.qos` with the resolved fields, exactly as it does in `/v1/graph`
-
-#### Scenario: Group metadata matches the graph endpoint
-
-- **WHEN** `/v1/graph` and `/v1/storage-graph` for the same window and zone both render namespace group `us-dev-c1/namespace/shop` and application group `us-dev-c1/namespace/shop/application/checkout`
-- **THEN** both bodies carry the same `data.namespace_owner`, `data.namespace_group`, `data.namespace_group_owner` and `data.namespace_alias` on the namespace group and the same `data.deployed_by` and `data.deployed_at` on the application group
 
 #### Scenario: The carried attributes and groups
 
@@ -1465,7 +1439,7 @@ The reusable graph engine SHALL expose the storage-graph build in-process with t
 
 ### Requirement: Storage build fails closed on upstream query errors
 
-A `/v1/storage-graph` build SHALL fail when ANY upstream query it issues returns an error — whatever the family, and whichever chunk, phase, stage or backend of that family failed — with two exceptions, `ALERTS` and the application-metadata read (`app_metadata`), and apart from them the endpoint SHALL NOT return a body with a silently missing family. `GET /v1/graph` SHALL keep every existing error class unchanged.
+A `/v1/storage-graph` build SHALL fail when ANY upstream query it issues returns an error — whatever the family, and whichever chunk, phase, stage or backend of that family failed — with one exception, `ALERTS`, and apart from it the endpoint SHALL NOT return a body with a silently missing family. `GET /v1/graph` SHALL keep every existing error class unchanged.
 
 #### Scenario: A volume-label failure fails the storage request
 
@@ -1507,16 +1481,9 @@ A `/v1/storage-graph` build SHALL fail when ANY upstream query it issues returns
 - **WHEN** a client sends `GET /v1/graph` and the `volume_labels` query fails with an upstream error
 - **THEN** the server returns 200, with its error classes unchanged and no `pvc-to-netapp-aggr` edge
 
-#### Scenario: An application-metadata failure fails the storage request
+#### Scenario: Cancellation and deadline on the ALERTS read are not degraded
 
-- **WHEN** the metric is configured and served, one chunk, cluster scope or backend of the namespace-restricted application-metadata read fails with an upstream error, and every other query succeeds
-- **THEN** the server returns 200 with the body of the same build with the metric unset: no namespace group carries `data.namespace_owner`, `data.namespace_group`, `data.namespace_group_owner` or `data.namespace_alias`, no application group carries `data.deployed_by` or `data.deployed_at`, and every node, edge, `data.application` and `data.parent` is unchanged
-- **AND** the rows of the chunks, cluster scopes and backends that succeeded are discarded with the failed one, never applied in part
-- **AND** one Warn naming `query=app_metadata` is logged, naming neither the configured metric nor a backend URL, as the `app-metadata-source` capability's "Graph-build degrade on the metric" defines, and no 502 `upstream query failed: app_metadata` is returned
-
-#### Scenario: Cancellation and deadline on the application-metadata read are not degraded
-
-- **WHEN** the caller cancels a storage build, or its `--build-timeout` expires, while the application-metadata read is in flight
+- **WHEN** the caller cancels a storage build, or its `--build-timeout` expires, while the `ALERTS` query is in flight
 - **THEN** the request maps to the existing `canceled` mapping (499) or to 504 `timeout` respectively, exactly as for any other query, and no degraded body is returned
 
 #### Scenario: Families that degrade on the graph endpoint fail closed here
@@ -1524,7 +1491,6 @@ A `/v1/storage-graph` build SHALL fail when ANY upstream query it issues returns
 - **WHEN** a storage build's query of a family `/v1/graph` reads as OPTIONAL or degrading fails — `volume_labels` (every read), the six `qos_*` workload families (every chunk), the two `qos_policy_fixed_max_throughput_*` families, `aggr_new_status`, `aggr_space_used`, `aggr_space_total`, `node_new_status`, `node_labels`, `node_cpu_busy`, `node_total_ops`, `node_total_latency`, `node_total_data`, `kubelet_volume_stats_used_bytes`, `kubelet_volume_stats_capacity_bytes`, `kube_replicaset_annotations` and `kube_job_annotations` (by-reference read and application recovery alike)
 - **THEN** the build fails, because a storage body with a silently missing family is indistinguishable from a smaller estate — a filer with no flow, an aggregate with no I/O
 - **AND** the per-family log-and-continue, per-chunk degrade and degraded-family hop-suppression rules of the `netapp-storage-graph` and `cluster-topology-source` capabilities apply to `/v1/graph` builds only
-- **AND** `app_metadata`, which degrades on `/v1/graph` too, is not in this list: it feeds only the six group metadata fields and can change no node, edge, `data.application`, `data.parent` or root membership, so it degrades here as on `/v1/graph`
 
 #### Scenario: The failure is mapped as a required-leg failure
 
@@ -1560,50 +1526,6 @@ A `/v1/storage-graph` build SHALL fail when ANY upstream query it issues returns
 
 - **WHEN** `--end-align=30s` and a client sends `GET /v1/storage-graph?start=2026-05-01T12:00:10Z&end=2026-05-01T12:05:10Z&az=zone-a&env=prod`
 - **THEN** every upstream query is evaluated at `2026-05-01T12:05:00Z` over a 5m window
-
-### Requirement: Storage build reads the application-metadata metric by namespace
-
-When the `app-metadata-source` metric is configured and served, every storage build SHALL read it after pods and claims are loaded, once per loaded cluster: restricted to that cluster and, on the configured `namespace` label, to the namespaces its loaded pods and claims carry, composed with the request matchers. A namespace SHALL NOT be read in a cluster that did not load it.
-
-#### Scenario: Namespaces of pods and claims are read whole
-
-- **WHEN** a storage build loads pods in namespace `shop` and an unmounted root claim in namespace `archive`
-- **THEN** one application-metadata read carries that cluster's `cluster` matcher and the configured namespace label restricted to `archive|shop`, and returns every row of those namespaces in that cluster, whatever its `pod` label holds
-
-#### Scenario: A namespace is read only in the cluster that loaded it
-
-- **WHEN** a storage build loads pods in namespace `shop` of cluster `c1` and namespace `pay` of cluster `c2`, and cluster `c2` also has a namespace `shop`
-- **THEN** one read carries `cluster="c1"` restricted to `shop`, another carries `cluster="c2"` restricted to `pay`, and no row of `c2`'s `shop` namespace is read
-
-#### Scenario: Pod Application and group metadata come from the read
-
-- **WHEN** the read returns a row of namespace `shop` naming Application `shop-v2`, owner `team-a` and user `alice`, and loaded pod `shop/web-0` resolves `shop-v2` through its controller chain
-- **THEN** the `shop` namespace group carries `data.namespace_owner="team-a"` and the `shop-v2` application group carries `data.deployed_by="alice"`, while `web-0`'s `data.application="shop-v2"` comes from its controller chain, never from the row
-
-#### Scenario: A row never sets a pod's Application
-
-- **WHEN** the read returns a row of namespace `shop` naming Application `other` whose `pod` label value equals loaded pod `web-0`, and `web-0`'s controller chain resolves `shop-v2`
-- **THEN** `web-0` carries `data.application="shop-v2"`, and a loaded pod whose controller chain resolves no Application carries no `data.application` whatever the rows name
-
-#### Scenario: No loaded namespace issues no read
-
-- **WHEN** a storage build loads no pod and no claim
-- **THEN** no application-metadata query is issued
-
-#### Scenario: Unset or unserved metric issues no read
-
-- **WHEN** the metric is unset, or no backend serves `appmeta`
-- **THEN** no application-metadata query is issued, no group carries any of the six group metadata fields, and every pod resolves its Application through the controller chain exactly as when the metric is served
-
-#### Scenario: The namespace restriction is data-derived
-
-- **WHEN** the loaded namespaces exceed what one query can carry
-- **THEN** the restriction is chunked, never widened, and never rejected
-
-#### Scenario: A failed read degrades
-
-- **WHEN** any chunk, cluster scope or backend of the read fails with an upstream error
-- **THEN** the whole application-metadata vector is discarded, including the rows of every chunk, cluster scope and backend that succeeded, one Warn naming `query=app_metadata` is logged, and the build continues as "Storage build fails closed on upstream query errors" allows for `app_metadata`, while a cancelled caller or an expired build deadline still fails the request with 499 or 504
 
 ### Requirement: Storage-graph I/O rollup parameter
 
@@ -1866,7 +1788,7 @@ With `io_delta=true`, every tier above and below the claim SHALL carry the four 
 
 ### Requirement: Storage-graph I/O delta reaches only the change fields
 
-`io_delta=true` SHALL add only the six change fields inside `data.metrics` of `storage-flow` edges and the six QoS workload delta reads of "QoS workload delta"; it SHALL NOT change the node and edge sets, any other attribute or field, or any other upstream query. Every delta read SHALL fail the build on error, as every storage-build query except `ALERTS` and the application-metadata read does.
+`io_delta=true` SHALL add only the six change fields inside `data.metrics` of `storage-flow` edges and the six QoS workload delta reads of "QoS workload delta"; it SHALL NOT change the node and edge sets, any other attribute or field, or any other upstream query. Every delta read SHALL fail the build on error, as every storage-build query except `ALERTS` does.
 
 #### Scenario: Topology is independent of the switch
 
