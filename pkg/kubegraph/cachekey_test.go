@@ -140,6 +140,8 @@ func TestCacheKey_DifferentRequests(t *testing.T) {
 			storageKey + "&io_delta=true",
 			storageKey + "&aggr=aggr2",
 			storageBare + "&aggr=ontap/aggr1",
+			storageBare + "&aggr=ontap2/aggr1",
+			storageBare + "&aggr=ontap/aggr1&aggr=ontap2/aggr1",
 			storageBare + "&svm=aggr1",
 			storageBare + "&ontap_cluster=aggr1",
 			storageBare + "&ontap_node=aggr1",
@@ -148,6 +150,8 @@ func TestCacheKey_DifferentRequests(t *testing.T) {
 			storageBare + "&application=aggr1",
 			storageBare + "&pod=a/b",
 			storageBare + "&pvc=a/b",
+			storageBare + "&pvc=a/c",
+			storageBare + "&pvc=a/b&pvc=a/c",
 			storageBare + "&pod=a/c",
 			// The parameters the k8s requests below carry.
 			k8sKey,

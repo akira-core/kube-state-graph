@@ -2,6 +2,7 @@ package build
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,9 +16,9 @@ import (
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
-// Spec: "Deadline passes during route resolution". The resolver
-// outlives the build and still answers without an error, which is what
-// a swallowed store error looks like from here.
+// Spec: "Deadline passes during route resolution". The resolver outlives the
+// build and still answers without an error, which is what a swallowed store
+// error looks like from here. Both ways the prescan drives a resolver.
 func TestBuild_ContextEndedDuringRouteResolution(t *testing.T) {
 	cases := map[string]struct {
 		timeout time.Duration
@@ -36,23 +37,31 @@ func TestBuild_ContextEndedDuringRouteResolution(t *testing.T) {
 		},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			testlog.Capture(t)
-			ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
-			defer cancel()
-			resolver := &fakeRouteResolver{fn: func(RouteRequest) (RouteDestination, RouteOutcome, error) {
-				tc.end(ctx, cancel)
-				return RouteDestination{}, RouteNoGateway, nil
-			}}
+		for _, path := range []string{"per key", "batch"} {
+			t.Run(path+"/"+name, func(t *testing.T) {
+				testlog.Capture(t)
+				ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+				defer cancel()
+				var asked atomic.Int64
+				fn := func(RouteRequest) (RouteDestination, RouteOutcome, error) {
+					asked.Add(1)
+					tc.end(ctx, cancel)
+					return RouteDestination{}, RouteNoGateway, nil
+				}
+				var resolver RouteResolver = &fakeRouteResolver{fn: fn}
+				if path == "batch" {
+					resolver = &batchScopedResolver{scope: &fakeBatchScope{fakeRouteResolver: fakeRouteResolver{fn: fn}}}
+				}
 
-			g, err := New(promqlfake.New(routedPeers(1)), Options{RouteResolver: resolver}, nil, nil).
-				Build(ctx, time.Minute, vlrEnd, promql.Selector{})
+				g, err := New(promqlfake.New(routedPeers(1)), Options{RouteResolver: resolver}, nil, nil).
+					Build(ctx, time.Minute, vlrEnd, promql.Selector{})
 
-			require.Error(t, err)
-			assert.Nil(t, g)
-			assert.Equal(t, tc.want, AsReason(err))
-			require.Len(t, resolver.requests(), 1, "resolution was reached")
-		})
+				require.Error(t, err)
+				assert.Nil(t, g)
+				assert.Equal(t, tc.want, AsReason(err))
+				assert.EqualValues(t, 1, asked.Load(), "resolution was reached")
+			})
+		}
 	}
 }
 
@@ -63,7 +72,7 @@ type endAfter struct {
 	promql.Querier
 
 	family promql.Query
-	end    context.CancelFunc
+	end    func()
 }
 
 func (q endAfter) Instant(ctx context.Context, name, query string, ts time.Time) (model.Vector, error) {
@@ -95,6 +104,25 @@ func TestBuildStorage_ContextEndedBetweenWaves(t *testing.T) {
 				require.Nil(t, g)
 				require.Equal(t, ReasonCanceled, AsReason(err))
 			}
+		})
+	}
+}
+
+// The same scenario with a deadline: the answer arrives after it has passed.
+func TestBuildStorage_DeadlinePassedBetweenWaves(t *testing.T) {
+	for _, family := range []promql.Query{
+		promql.QVolumeLabels, promql.QPVCInfo, promql.QPVCBindings, promql.QPodInfo,
+	} {
+		t.Run(string(family), func(t *testing.T) {
+			testlog.Capture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			q := endAfter{Querier: promqlfake.New(planEstate()), family: family, end: func() { <-ctx.Done() }}
+			g, err := New(q, Options{}, nil, nil).BuildStorage(ctx, time.Minute, vlrEnd, vlrSel,
+				vlrScope(t, graph.StorageRootAggr, []string{"aggr1"}).Roots)
+			require.Error(t, err)
+			assert.Nil(t, g)
+			assert.Equal(t, ReasonTimeout, AsReason(err))
 		})
 	}
 }

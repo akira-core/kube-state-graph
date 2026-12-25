@@ -151,7 +151,7 @@ const (
 // outcome>, nil) when the config yields no destination; and a non-nil error
 // only for infrastructure failures (store unreachable, tool failure, timeout).
 // Every non-hit — miss or error — degrades to the caller's existing
-// external-node fallback; route resolution can never fail a build.
+// external-node fallback; a resolution failure can never fail a build.
 type RouteResolver interface {
 	ResolveRoute(ctx context.Context, req RouteRequest) (RouteDestination, RouteOutcome, error)
 }

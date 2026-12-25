@@ -54,7 +54,7 @@ Route resolution SHALL NOT let its per-build cost grow without bound on the requ
 
 ### Requirement: Process-wide route-engine limit
 
-The route engine SHALL bound, across every concurrent build in the process, the number of translations and matcher invocations in progress at once, sized from the number of CPUs the process may use. A caller waiting for capacity SHALL stop waiting when its context ends and SHALL then receive an error carrying no routing outcome, so the endpoint degrades to an external node with the engine-error diagnostic reason and no miss is cached or used to gate the ingress LB Service fallback.
+The route engine SHALL bound, across every concurrent build in the process, the number of translations and matcher invocations in progress at once, sized from the number of CPUs the process may use. A caller waiting for capacity SHALL stop waiting when its context ends and SHALL then receive an error carrying no routing outcome, so no miss is cached or used to gate the ingress LB Service fallback.
 
 #### Scenario: Concurrent builds share one ceiling
 
@@ -102,3 +102,38 @@ A route resolver MAY offer a batch entry point that receives a build's whole rou
 
 - **WHEN** the reader passes its per-call route timeout to the batch entry point
 - **THEN** each key's preparation (probe, configuration load, gateway selection, translation) and each RouteConfiguration's matcher invocation is bounded by that timeout independently
+
+### Requirement: Ingress chain preconditions
+
+The chain SHALL be emitted only when ALL hold: (1) the destination carries a recovered ingress identity; (2) that identity differs from the backend destination's `(namespace, service)` in the selected cluster; (3) the selected ingress cluster holds the ingress Service in topology; (4) that Service has at least one backing pod in the selected cluster's endpoints. Each failure SHALL degrade to the pre-existing direct shape.
+
+#### Scenario: Why the identity and backing-pod preconditions exist
+
+- **WHEN** precondition 2 or 4 fails
+- **THEN** the direct shape is kept, because a destination that IS the ingress entry point needs no chain, and an empty middle would disconnect the caller from the backend
+
+#### Scenario: Degradation leaves no trace
+
+- **WHEN** a chain precondition fails
+- **THEN** the degrade is observable via a debug-level diagnostic only: it emits no external node, does not count toward external-fallback reasons, and leaves no partially-materialised ingress node or edge
+- **AND** the degrade does not fail the build
+
+#### Scenario: A backend topology miss keeps the external path
+
+- **WHEN** the selected cluster does not hold the **backend** Service in topology
+- **THEN** the existing "selected cluster lacks the Service" external path applies and the ingress Service is never materialised
+
+### Requirement: Ingress LB Service fallback resolution
+
+A fallback destination SHALL yield `(cluster, namespace, service)` in the engine-selected ingress cluster, reported under a distinct engine outcome separate from `hit`, and the reader SHALL resolve it through the SAME same-cluster Service-node resolution as a routed hit, ignoring the request's host, path, and derived listener port. A route-resolution failure SHALL still NEVER fail a build.
+
+#### Scenario: Resolution of the fallback destination
+
+- **WHEN** a fallback destination is resolved
+- **THEN** it is anchored on the selected ingress cluster: AT MOST ONE service node iff that cluster holds the Service in topology (a topology miss follows the existing "selected cluster lacks the Service" external path), the same cross-cluster `service-selects-pod` fan-out over its family (narrowed by "Locked-cluster fan-out for the LB fallback"), and a `pod-calls-service` edge that MAY cross clusters
+- **AND** the destination's port and subset are absent/discarded
+
+#### Scenario: Deliberately coarse semantics
+
+- **WHEN** the fallback answers
+- **THEN** it answers only "which ingress LB Service owns this IP", and **No new node type, no new edge type, no new node attribute, and no new `labels` key** are introduced

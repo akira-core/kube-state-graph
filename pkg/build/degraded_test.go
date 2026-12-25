@@ -211,6 +211,7 @@ func TestBuild_DegradedInputs_UnroutedQueryIsNotDegraded(t *testing.T) {
 		backends []promql.Backend
 		sel      promql.Selector
 		unrouted promql.Family
+		warns    bool
 	}{
 		"alerts served by no backend": {
 			backends: []promql.Backend{promql.NewBackend("vm", "http://vm:8428", noAlerts, nil, "", "")},
@@ -223,11 +224,12 @@ func TestBuild_DegradedInputs_UnroutedQueryIsNotDegraded(t *testing.T) {
 			},
 			sel:      promql.Selector{AZ: []string{"zone-a"}},
 			unrouted: promql.FamilyHarvest,
+			warns:    true,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			testlog.Capture(t)
+			logs := testlog.Capture(t)
 			table, err := promql.NewTable(tc.backends)
 			require.NoError(t, err)
 			store := promqlfake.New(planEstate())
@@ -242,6 +244,7 @@ func TestBuild_DegradedInputs_UnroutedQueryIsNotDegraded(t *testing.T) {
 				require.NotEqual(t, tc.unrouted, fam, "%s reached a store", is.Name)
 			}
 			assert.Nil(t, g.DegradedInputs)
+			assert.Equal(t, tc.warns, strings.Contains(logs.String(), "no upstream backend serves this query for the requested zones"))
 		})
 	}
 }

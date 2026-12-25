@@ -439,7 +439,7 @@ var errRouteCallTimeout = errors.New("route resolution exceeded its per-call tim
 // resolveRouteQueries answers the prescan's keys against the injected
 // RouteResolver with bounded concurrency, each call bounded by perCallTimeout
 // (zero = inherit ctx only). Errors and misses are recorded in the index —
-// never returned — so route resolution can never fail a build; the
+// never returned — so a resolution failure can never fail a build; the
 // parse logs the per-endpoint reason off the recorded entry.
 //
 // Concurrency cannot change the index's CONTENTS: entries are keyed by routeKey

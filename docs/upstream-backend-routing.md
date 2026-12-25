@@ -437,7 +437,8 @@ run by the tests.
   root set above the per-request cap, `invalid_scope`).
 - **Upgrades are safe.** The key starts with `kubegraph.BodyVersion`, which is
   raised in every release that can change a body for the same request and data,
-  so bodies stored before the upgrade are not read after it.
+  so bodies stored before the upgrade are not read after it. To start with an
+  empty cache on every upgrade anyway, put the module version in your namespace.
 
 `DegradedInputs` reports failed reads only. It cannot tell you that:
 

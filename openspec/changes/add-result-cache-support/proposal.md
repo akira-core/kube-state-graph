@@ -39,7 +39,7 @@ Out of scope:
 
 - `upstream-query-cache`: "Cache bounds and eviction" and "Cache observability" gain the oversized-result counter.
 - `upstream-backend-routing`: "Embedded engine enables limit, cache and alignment by default" states that a negative lifetime disables the cache.
-- `pod-service-graph`: "Route-resolution degradation", "Bounded route-resolution work per build", "Batched route matching per RouteConfiguration" and "Process-wide route-engine limit" separate a resolution failure, which degrades, from the build's own context ending, which fails the build.
+- `pod-service-graph`: "Route-resolution degradation", "Bounded route-resolution work per build", "Batched route matching per RouteConfiguration", "Process-wide route-engine limit", "Ingress chain preconditions" and "Ingress LB Service fallback resolution" separate a resolution failure, which degrades, from the build's own context ending, which fails the build.
 
 ## Impact
 

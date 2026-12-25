@@ -73,9 +73,10 @@ func TestGraph_DegradedInputsAreNotServed(t *testing.T) {
 	}
 }
 
-// Spec: "HTTP responses are unchanged". The store answers the last query
-// without an error after the deadline, so only the build's own check can end
-// it; the caller sees what it saw when the handler made the check.
+// Spec: "HTTP responses are unchanged". The store answers a query without an
+// error after the deadline, so no failed query ends the build. The handler
+// checks the deadline too, so this pins the response and that the two checks
+// count one rejected build, not which of them fired; pkg/build tests its own.
 func TestGraph_BuildThatOutlivesItsDeadlineIsATimeout(t *testing.T) {
 	rec, s := graphOver(t, func(c *config.Config) { c.BuildTimeout = 50 * time.Millisecond },
 		func(ctx context.Context, name string) (model.Vector, error) {
