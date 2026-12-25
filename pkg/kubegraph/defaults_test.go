@@ -138,10 +138,15 @@ func TestEngine_QueryCacheTTL(t *testing.T) {
 	}
 }
 
-// peakQuerier records the largest number of calls in flight at once.
+// peakQuerier records the largest number of calls in flight at once. It leaves
+// the count(up) probe out: that query never waits for a slot, so it may run
+// beside a full limit.
 type peakQuerier struct{ inflight, peak atomic.Int64 }
 
-func (p *peakQuerier) Instant(context.Context, string, string, time.Time) (model.Vector, error) {
+func (p *peakQuerier) Instant(_ context.Context, name, _ string, _ time.Time) (model.Vector, error) {
+	if name == string(promql.QUpProbe) {
+		return model.Vector{}, nil
+	}
 	n := p.inflight.Add(1)
 	defer p.inflight.Add(-1)
 	for peak := p.peak.Load(); n > peak && !p.peak.CompareAndSwap(peak, n); peak = p.peak.Load() {
