@@ -91,35 +91,6 @@ func parseTopology(v topologyVectors, keys promql.LabelKeys) Topology {
 	// managed workload object, never the pods it spawns — reusing the controller
 	// owner resolved above, so the Deployment case needs no extra owner hop.
 	podContainers := resolvePodContainers(v.PodContainerInfo, mc)
-	// A pod's Application comes from the controller chain only; the
-	// application-metadata metric supplies the six namespace / Application
-	// group fields and nothing else.
-	//
-	// Group metadata is assigned only when the vector was actually read under
-	// a configured source. A nil vector (the leg was not issued, or it
-	// degraded) leaves the graph maps nil, which is the metric-unset shape; an
-	// empty non-nil vector yields non-nil empty maps.
-	var namespaceMetadata map[graph.NamespaceRef]graph.NamespaceMeta
-	var applicationMetadata map[graph.ApplicationRef]graph.ApplicationMeta
-	var missingAppMetadata []missingAppLabel
-	if v.AppMetadataSource != nil && v.AppMetadata != nil {
-		idx := resolveAppMetadata(v.AppMetadata, *v.AppMetadataSource, mc)
-		namespaceMetadata = namespaceMetadataOf(idx)
-		applicationMetadata = applicationMetadataOf(idx)
-		if idx.unparsedDeployTimes > 0 {
-			slog.Debug("app_metadata_deploy_time_unparsed", "count", idx.unparsedDeployTimes)
-		}
-		if idx.nsSkipped > 0 || idx.appSkipped > 0 {
-			slog.Debug("app_metadata_rows_skipped",
-				"namespace_missing", idx.nsSkipped,
-				"app_missing", idx.appSkipped)
-		}
-		// A build that read no row has nothing to say about the labels; the
-		// router and the query cache return an empty non-nil vector for it.
-		if len(v.AppMetadata) > 0 {
-			missingAppMetadata = idx.missingLabels(*v.AppMetadataSource)
-		}
-	}
 	podApplications := resolvePodApplications(
 		podOwners,
 		resolveControllerApplications(v, mc),
@@ -602,11 +573,8 @@ func parseTopology(v topologyVectors, keys promql.LabelKeys) Topology {
 		ServiceApplications: serviceApplications,
 		ClustersObserved:    clusterList,
 		ClusterIdentities:   mc.snapshot(),
-		NamespaceMetadata:   namespaceMetadata,
-		ApplicationMetadata: applicationMetadata,
 		clusters:            mc,
 		ontapZones:          ontapZonesOf(v, mc.keys),
-		appMetadataMissing:  missingAppMetadata,
 	}
 }
 

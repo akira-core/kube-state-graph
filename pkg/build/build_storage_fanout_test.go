@@ -9,12 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 
 	"github.com/akira-core/kube-state-graph/pkg/graph"
 	"github.com/akira-core/kube-state-graph/pkg/internal/promqlfake"
-	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
 var updateFanOut = flag.Bool("update-storage-fanout", false, "rewrite pkg/build/testdata/storage_fanout.golden")
@@ -36,16 +34,14 @@ func allFanOut(q *promqlfake.Querier) []string {
 
 // TestBuildStorage_FanOutUnchanged pins the /v1/storage-graph fan-out for pod
 // and node roots: every query a build issues over planEstate(), its rendered
-// string included, Harvest and the application-metadata read among them. The
-// Kubernetes-only read plan is allowed to group, reorder and read ahead;
-// the storage plan is not, so any edit that moves one of these lines is an
-// edit to /v1/storage-graph and has to be a deliberate one. The flag is not
-// the repo's routine `-update`,
-// so a golden refresh elsewhere cannot rewrite this guard; refresh with
+// string included, Harvest among them. The Kubernetes-only read plan is allowed
+// to group, reorder and read ahead; the storage plan is not, so any edit that
+// moves one of these lines is an edit to /v1/storage-graph and has to be a
+// deliberate one. The flag is not the repo's routine `-update`, so a golden
+// refresh elsewhere cannot rewrite this guard; refresh with
 // `go test ./pkg/build -run TestBuildStorage_FanOutUnchanged -update-storage-fanout`
 // only for an INTENDED storage change.
 func TestBuildStorage_FanOutUnchanged(t *testing.T) {
-	src := defaultAppMetadata()
 	cases := []struct {
 		name  string
 		kind  graph.StorageRootKind
@@ -64,13 +60,8 @@ func TestBuildStorage_FanOutUnchanged(t *testing.T) {
 
 	var sb strings.Builder
 	for _, tc := range cases {
-		fx := planEstate()
-		fx[promql.QAppMetadata] = model.Vector{
-			appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice"),
-			appMetaRow("platform", "redis-0", "redis-app", "team-p", "carol"),
-		}
-		q := promqlfake.New(fx)
-		_, err := New(q, Options{AppMetadata: &src}, nil, nil).
+		q := promqlfake.New(planEstate())
+		_, err := New(q, Options{}, nil, nil).
 			BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, vlrScope(t, tc.kind, tc.roots).Roots)
 		require.NoError(t, err, tc.name)
 

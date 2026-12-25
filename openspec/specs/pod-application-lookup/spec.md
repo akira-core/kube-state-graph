@@ -11,7 +11,7 @@ run a whole graph build or re-implement those rules.
 
 ### Requirement: On-demand pod Application resolution through ksm queries only
 
-The engine SHALL expose a Go function that resolves the ArgoCD Application of exactly one pod through the routed label query, without running a graph build. Every upstream query SHALL declare the `ksm` family and carry the request's cluster and namespace. The lookup SHALL NOT read the application-metadata metric and SHALL NOT issue an `appmeta` query.
+The engine SHALL expose a Go function that resolves the ArgoCD Application of exactly one pod through the routed label query, without running a graph build. Every upstream query SHALL declare the `ksm` family and carry the request's cluster and namespace.
 
 #### Scenario: Every query is a routed ksm query
 
@@ -23,21 +23,15 @@ The engine SHALL expose a Go function that resolves the ArgoCD Application of ex
 - **WHEN** a caller resolves a pod with an empty zone
 - **THEN** the request is accepted and the pod-owner query is issued to every backend serving `ksm`
 
-#### Scenario: No application-metadata query is issued
-
-- **WHEN** a caller resolves pod `web-abc` in zone `zone-a`, cluster `c1`, namespace `shop`, the routing table serves `appmeta`, and the application-metadata metric holds a row whose `pod` label equals `web-abc`
-- **THEN** no label query declares family `appmeta` and the application-metadata metric is never read
-
 ### Requirement: Pod lookup request fields
 
-A lookup request SHALL carry a cluster, a namespace, a pod name, an evaluation instant and a positive lookback window, and MAY carry an availability zone, an environment and label keys. A request SHALL NOT carry an application-metadata source. A request missing a required field SHALL fail before any upstream query is issued.
+A lookup request SHALL carry a cluster, a namespace, a pod name, an evaluation instant and a positive lookback window, and MAY carry an availability zone, an environment and label keys. A request missing a required field SHALL fail before any upstream query is issued.
 
 #### Scenario: Request shape
 
 - **WHEN** a caller builds a lookup request
 - **THEN** it carries a required **cluster** (the raw `cluster` label value), a required **namespace** and **pod name**, and a required **evaluation instant** and positive **lookback window**
 - **AND** it may carry an optional **availability zone**, an optional **environment**, and optional **label keys** naming the zone and environment labels
-- **AND** it carries no application-metadata source
 
 #### Scenario: Missing cluster is rejected
 
@@ -46,12 +40,7 @@ A lookup request SHALL carry a cluster, a namespace, a pod name, an evaluation i
 
 ### Requirement: Resolution matches the graph build through the controller chain
 
-The lookup SHALL return the same Application the graph build attaches to the pod node for the same upstream data. The lookup SHALL resolve only through the controller-annotation chain; an application-metadata row naming the pod SHALL NOT supply or change its Application.
-
-#### Scenario: Metric row does not decide the Application
-
-- **WHEN** the routing table serves `appmeta`, the application-metadata metric holds rows whose `pod` label equals `web-abc` with `app` values `shop-b` and `shop-a`, and pod `web-abc`'s Deployment carries tracking-id `web-app:apps/Deployment:shop/web`
-- **THEN** the lookup returns `web-app` and issues no `appmeta` query
+The lookup SHALL return the same Application the graph build attaches to the pod node for the same upstream data. The lookup SHALL resolve only through the controller-annotation chain.
 
 #### Scenario: Controller chain decides
 
@@ -60,7 +49,7 @@ The lookup SHALL return the same Application the graph build attaches to the pod
 
 #### Scenario: Ownerless pod resolves no Application
 
-- **WHEN** pod `static-1` has no controller owner, so the pod-owner query returns no rows, and the application-metadata metric holds a row whose `pod` label equals `static-1` with `app="infra"`
+- **WHEN** pod `static-1` has no controller owner, so the pod-owner query returns no rows
 - **THEN** the lookup returns an empty Application and no error
 - **AND** it issues no query after the pod-owner query
 
@@ -153,7 +142,7 @@ For each of zone and environment the request omits, the pod-owner query SHALL ca
 
 #### Scenario: Ownerless pod pins nothing
 
-- **WHEN** a caller resolves an ownerless pod with no zone, so the pod-owner query returns no rows, and application-metadata rows naming the pod carry both `az="zone-a"` and `az="zone-b"`
+- **WHEN** a caller resolves an ownerless pod with no zone, so the pod-owner query returns no rows
 - **THEN** the call returns an empty Application and no error, not the ambiguity error
 - **AND** it issues no query after the pod-owner query
 

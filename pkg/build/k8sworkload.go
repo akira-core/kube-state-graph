@@ -16,20 +16,14 @@ import (
 
 // readK8sWorkload is the whole read of a Kubernetes-only build (k8sPlan) for a
 // pod or node root. It replaces, under kubernetesOnly, the node or pod seed,
-// readWorkloadClaims and the pod, node, controller and application-metadata
-// waves, and writes the same topologyVectors slots, so parseTopology, assemble
-// and freeze are untouched.
+// readWorkloadClaims and the pod, node and controller waves, and writes the same
+// topologyVectors slots, so parseTopology, assemble and freeze are untouched.
 //
 // The storage build's chain waits on each wave in full before the next starts,
-// which costs a Kubernetes graph of a node seven sequential upstream rounds. Two
-// facts make most of that chain unnecessary:
-//
-//   - Mounter completion never adds a claim. It keeps only rows whose claim is
-//     already tracked, so the tracked set is final once the root pods' bindings
-//     are filtered.
-//   - A mounter shares its claim's namespace and cluster, because a pod can mount
-//     only a claim of its own namespace. So the application-metadata scope is
-//     fixed by the root pods and the tracked claims alone.
+// which costs a Kubernetes graph of a node seven sequential upstream rounds. Most
+// of that chain is unnecessary because mounter completion never adds a claim: it
+// keeps only rows whose claim is already tracked, so the tracked set is final
+// once the root pods' bindings are filtered.
 //
 // So the rounds follow real dependencies:
 //
@@ -37,7 +31,7 @@ import (
 //	r1  seed kube_pod_info{node}                           r1  bindings || kube_pod_info || kube_pod_owner of the roots
 //	r2  incarnation || bindings || pod_owner               r2  (= node root r3)
 //	r3  mounter completion || claim families
-//	    || app_metadata || kube_node_*
+//	    || kube_node_*
 //	    || controllers, first stage
 //	r4+ only for mounters no earlier read loaded: their pod_info / pod_owner,
 //	    then their controllers and nodes, then any Deployment / CronJob the
@@ -45,8 +39,8 @@ import (
 //
 // What a pod, a claim or a controller IS comes from the same helpers the storage
 // build uses (podsNewestOn, keepPodBindings, trackedClaimKeys, controllerScope,
-// deploymentScope, nodeScope, appMetadataScopesOf), so the two endpoints cannot
-// disagree about it; only the order of the reads differs.
+// deploymentScope, nodeScope), so the two endpoints cannot disagree about it;
+// only the order of the reads differs.
 //
 // It closes nothing itself: readTopology wraps it so bindingsDone, pvcInfoDone
 // and pvcAnnotationsDone close on every return path, which is what lets the
@@ -246,8 +240,7 @@ type claimTarget struct {
 }
 
 // fanOut is the round that depends on the root pods alone: mounter completion
-// and the claim families by the tracked claims, the application-metadata metric
-// by the root pods' and the claims' namespaces, the Kubernetes nodes the root
+// and the claim families by the tracked claims, the Kubernetes nodes the root
 // pods run on, and the first stage of their controllers. Nothing in it waits on
 // another member, so they are one round.
 func (r *k8sRead) fanOut(tracked map[claimKey]struct{}, rootInfo, rootOwner model.Vector) error {
@@ -270,21 +263,11 @@ func (r *k8sRead) fanOut(tracked map[claimKey]struct{}, rootInfo, rootOwner mode
 		}
 	}
 
-	scopes := r.appMetadataScopes(rootInfo, tracked)
 	nodes := r.nodeReads(rootInfo, r.plan.nodeRoots)
 	controllers := r.ctrl.firstStage(r.v, rootOwner)
 
-	var appRows model.Vector
 	err := r.parallel(promql.QPodInfo,
 		func(ctx context.Context) error { return r.issuePairReads(ctx, claimReads) },
-		func(ctx context.Context) (err error) {
-			if len(scopes) == 0 {
-				return nil
-			}
-			appRows, err = issueAppMetadata(ctx, r.q, r.window, r.end, r.opts, r.sel, r.v, r.mu, scopes)
-			appRows, err = settleAppMetadataRead(ctx, appRows, err)
-			return err
-		},
 		func(ctx context.Context) error { return r.issueNameReads(ctx, nodes) },
 		func(ctx context.Context) error { return r.issueNameReads(ctx, controllers) },
 	)
@@ -303,27 +286,9 @@ func (r *k8sRead) fanOut(tracked map[claimKey]struct{}, rootInfo, rootOwner mode
 		r.tallyDropped(read.query, len(read.rows)-len(kept))
 		*targets[i].slot = kept
 	}
-	if len(scopes) > 0 {
-		r.v.AppMetadata = appRows
-	}
 	commitNameReads(nodes)
 	commitNameReads(controllers)
 	return nil
-}
-
-// appMetadataScopes is the namespace restriction of the application-metadata
-// read, fixed by the root pods and the tracked claims: a mounter
-// shares its claim's cluster and namespace, so no later round can add one.
-func (r *k8sRead) appMetadataScopes(rootInfo model.Vector, tracked map[claimKey]struct{}) []appMetadataClusterScope {
-	if !appMetadataActive(r.opts.AppMetadata, r.q) {
-		return nil
-	}
-	pairs := appendClusterNamespaces(make([]clusterNamespace, 0, len(rootInfo)+len(tracked)), rootInfo)
-	// claimKeyOf already bucketed each tracked claim's cluster.
-	for k := range tracked {
-		pairs = append(pairs, clusterNamespace{cluster: k.cluster, namespace: k.namespace})
-	}
-	return appMetadataScopesOf(pairs)
 }
 
 // nodeReads is the four kube_node_* families restricted to the Kubernetes nodes

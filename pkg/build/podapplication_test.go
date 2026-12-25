@@ -335,7 +335,7 @@ func assertLookupMatchesBatch(t *testing.T, s *labelStore) map[podNameKey]string
 		for _, az := range []string{"zone-a", ""} {
 			req := podAppRequest(pod)
 			req.AZ = az
-			got, err := ResolvePodApplication(t.Context(), servedAppMeta(&labelStore{series: s.series}), req)
+			got, err := ResolvePodApplication(t.Context(), &labelStore{series: s.series}, req)
 			require.NoError(t, err)
 			assert.Equal(t, want, got, "pod %s az %q", pod, az)
 		}
@@ -413,99 +413,15 @@ func TestResolvePodApplication_Zone(t *testing.T) {
 		assert.True(t, ok, "absent zone is matched by an az=\"\" filter")
 		assert.Empty(t, az)
 	})
-}
 
-// appMetaQuerier is a labelStore that also answers FamilyServer. servesAppMeta
-// false is an unserved appmeta family. A plain *labelStore does not implement
-// the interface, which the lookup treats as unserved too.
-type appMetaQuerier struct {
-	*labelStore
-	servesAppMeta bool
-}
-
-func (q appMetaQuerier) Serves(f promql.Family) bool {
-	return f == promql.FamilyAppMeta && q.servesAppMeta
-}
-
-func appMetaLookupSource() promql.AppMetadataSource {
-	src := defaultAppMetadata()
-	src.Namespace = "k8s_namespace"
-	return src
-}
-
-func appMetaPodRow(pod, app, az string) map[string]string {
-	return map[string]string{
-		"az": az, "env": "prod", "cluster": "c1",
-		"k8s_namespace": "shop", "k8s_pod": pod, "argocd_app": app,
-	}
-}
-
-func servedAppMeta(s *labelStore) appMetaQuerier {
-	return appMetaQuerier{labelStore: s, servesAppMeta: true}
-}
-
-// A table that serves appmeta is no reason to read it: the lookup resolves
-// through the controller chain only, whatever the metric holds.
-func TestResolvePodApplication_NoAppMetadata(t *testing.T) {
-	src := appMetaLookupSource()
-
-	t.Run("Metric row does not decide the Application", func(t *testing.T) {
+	// Spec: "Ownerless pod pins nothing".
+	t.Run("ownerless pod pins nothing", func(t *testing.T) {
 		s := &labelStore{}
-		s.add("kube_pod_owner", podOwner("prod", "c1", "web-abc", "ReplicaSet", "web-7d9"))
-		s.add("kube_replicaset_owner", scoped("prod", "c1", map[string]string{
-			"replicaset": "web-7d9", "owner_kind": "Deployment", "owner_name": "web",
-		}))
-		s.add("kube_deployment_annotations", annotation("prod", "c1", "deployment", "web", "web-app:apps/Deployment:shop/web"))
-		s.add(src.Metric, appMetaPodRow("web-abc", "shop-b", "zone-a"))
-		s.add(src.Metric, appMetaPodRow("web-abc", "shop-a", "zone-a"))
-		got, err := ResolvePodApplication(t.Context(), servedAppMeta(s), podAppRequest("web-abc"))
-		require.NoError(t, err)
-		assert.Equal(t, "web-app", got)
-		assert.Equal(t, []string{"kube_pod_owner", "kube_replicaset_owner", "kube_deployment_annotations"}, s.metrics())
-	})
-
-	t.Run("No application-metadata query is issued", func(t *testing.T) {
-		s := &labelStore{}
-		s.add("kube_pod_owner", podOwner("prod", "c1", "web-abc", "Deployment", "web"))
-		s.add("kube_deployment_annotations", annotation("prod", "c1", "deployment", "web", "web-app"))
-		s.add(src.Metric, appMetaPodRow("web-abc", "metric-app", "zone-a"))
-		_, err := ResolvePodApplication(t.Context(), servedAppMeta(s), podAppRequest("web-abc"))
-		require.NoError(t, err)
-		for _, req := range s.reqs {
-			assert.Equal(t, promql.FamilyKSM, req.Family)
-			assert.NotEqual(t, src.Metric, req.Metric)
-		}
-	})
-
-	t.Run("Ownerless pod resolves no Application", func(t *testing.T) {
-		s := &labelStore{}
-		s.add(src.Metric, appMetaPodRow("static-1", "infra", "zone-a"))
-		got, err := ResolvePodApplication(t.Context(), servedAppMeta(s), podAppRequest("static-1"))
-		require.NoError(t, err)
-		assert.Empty(t, got)
-		assert.Equal(t, []string{"kube_pod_owner"}, s.metrics(), "only the pod-owner query is issued")
-	})
-
-	t.Run("Ownerless pod pins nothing", func(t *testing.T) {
-		s := &labelStore{}
-		s.add(src.Metric, appMetaPodRow("static-1", "infra", "zone-a"))
-		s.add(src.Metric, appMetaPodRow("static-1", "infra", "zone-b"))
 		req := podAppRequest("static-1")
 		req.AZ = ""
-		got, err := ResolvePodApplication(t.Context(), servedAppMeta(s), req)
-		require.NoError(t, err, "no ambiguity error: the metric rows are never read")
+		got, err := ResolvePodApplication(t.Context(), s, req)
+		require.NoError(t, err, "no owner row, so nothing to be ambiguous about")
 		assert.Empty(t, got)
 		assert.Equal(t, []string{"kube_pod_owner"}, s.metrics())
-	})
-
-	t.Run("An application-metadata outage cannot fail the lookup", func(t *testing.T) {
-		s := &labelStore{}
-		s.fail = src.Metric
-		s.add("kube_pod_owner", podOwner("prod", "c1", "web-abc", "Deployment", "web"))
-		s.add("kube_deployment_annotations", annotation("prod", "c1", "deployment", "web", "web-app"))
-		got, err := ResolvePodApplication(t.Context(), servedAppMeta(s), podAppRequest("web-abc"))
-		require.NoError(t, err)
-		assert.Equal(t, "web-app", got)
-		assert.Equal(t, []string{"kube_pod_owner", "kube_deployment_annotations"}, s.metrics())
 	})
 }

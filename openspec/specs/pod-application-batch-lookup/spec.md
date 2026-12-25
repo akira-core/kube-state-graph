@@ -106,15 +106,6 @@ Every query SHALL be a `ksm`-family instant query evaluated at the request's ins
 - **WHEN** the querier answers instant queries but does not route by zone
 - **THEN** every query is sent through it with the same matchers, and the result is the same as through a zone-routing querier holding the same data
 
-### Requirement: The application-metadata metric is never read
-
-The batch lookup SHALL NOT read the application-metadata metric and SHALL NOT issue an `appmeta` query. A row of that metric naming a requested pod SHALL NOT supply or change its Application.
-
-#### Scenario: Metric row naming the pod
-
-- **WHEN** the routing table serves `appmeta` and the application-metadata metric holds a row whose `pod` label equals a requested pod with `app="infra"`
-- **THEN** no query declares family `appmeta` and the pod's Application comes only from its controller chain
-
 ### Requirement: Pods are read by pair in a fixed round order
 
 The lookup SHALL read the requested pods' `kube_pod_owner` rows by `(namespace, pod)` pair first. It SHALL then read the controller families those rows name, by controller name. It SHALL issue at most one further round, for the Deployment and CronJob annotations the first controller round revealed and did not already read. An issued round SHALL read only names no earlier round of the same family read.

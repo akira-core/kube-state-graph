@@ -45,7 +45,7 @@ var (
 // arbitrary metric, one declared family, optional single zone, and a set of
 // exact label equalities. Sample values are never returned.
 //
-// Family is required and must be one of the seven declared families. AZ is the
+// Family is required and must be one of the six declared families. AZ is the
 // only named dimension because it decides which store is asked; every other
 // label is a filter. At is required — pkg/promql holds no clock, and a zero
 // instant is a caller bug rather than "now".

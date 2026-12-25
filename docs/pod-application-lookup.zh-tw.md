@@ -16,14 +16,12 @@
 `build.ResolvePodApplication` 會針對**一個**已知名稱的 pod，透過
 `promql.Router.QueryLabels` 對上游 VictoriaMetrics 發出循序的 label query，
 算出該 pod 的 ArgoCD Application 名稱。Controller chain 是 2～4 條 `ksm`
-family query（依 owner 種類而定）；lookup **只**發 `ksm` family 的 query，
-不讀 application-metadata metric，也不發 `appmeta` query。
+family query（依 owner 種類而定）；lookup **只**發 `ksm` family 的 query。
 
 - **不需要跑整個 graph build**，也不需要 HTTP server。
 - Controller chain 與 graph build 為 `PodNode.Application()` 套用的規則相同
   （兩條路徑共用 `resolveOwnerApplication`、`ownerLess`、`betterTrackingID`、
-  `controllerAnnotationFamilies`）。兩條路徑都只走 controller chain：
-  application-metadata metric 不供應任何 pod 的 Application。
+  `controllerAnnotationFamilies`）。兩條路徑都只走 controller chain。
 - 與 build 不同：**任何一條上游 query 失敗，整個查詢就失敗**，不會降級成空值。
 - 沒有 controller owner 的 pod 回傳空字串與 `nil` error，在 pod-owner query 之後
   就結束，不再發任何 query。
@@ -65,9 +63,7 @@ import (
 ## 3. 前置條件（上游資料）
 
 Controller chain 只讀 kube-state-metrics（KSM）的 series，走 `ksm` family。
-Lookup 不讀 application-metadata metric（`appmeta` family），路由表有沒有
-backend 服務 `appmeta` 與 lookup 無關。`cluster` 固定；az / env 用第 8 節的
-`LabelKeys`。
+`cluster` 固定；az / env 用第 8 節的 `LabelKeys`。
 
 | Series | 用途 | 需要額外設定？ |
 |---|---|---|
@@ -114,9 +110,8 @@ if err != nil {
 }
 ```
 
-`SingleBackendTable` 產生一個名為 `default`、服務全部七個 family（含選用的
-`appmeta`）、不分 zone 的 backend。Basic auth 帶在第二、三個參數。Lookup 不需要
-服務 `appmeta` 的 backend。
+`SingleBackendTable` 產生一個名為 `default`、服務全部六個 family、不分 zone 的
+backend。Basic auth 帶在第二、三個參數。
 
 ### 4.2 多 backend（依 zone 路由）
 
@@ -289,7 +284,7 @@ family → 回傳 `""`、不報錯、**不發** annotation query。
 ### 8.2 每條 query 帶的 label
 
 `ksm` query 都固定帶：`cluster`、`namespace`，以及 az / env（規則見 8.3）。
-Lookup 不發 `appmeta` query。各 query 額外帶：
+各 query 額外帶：
 
 | Query | 額外 label 等式 |
 |---|---|
@@ -537,8 +532,7 @@ apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequ
 沒有 controller owner 的 pod 在第 1 round 後結束，所以總共 1～3 round。傳入
 `promql.QuerierSource`（`*promql.Router`）時只綁定一次 request zone，每個 round
 都走該 zone 的 `ksm` backend 與同一份路由表快照；傳入一般 `promql.Querier` 則原樣
-使用，靠 `az` / `env` / `cluster` matcher 得到相同答案。永遠不讀
-application-metadata metric。
+使用，靠 `az` / `env` / `cluster` matcher 得到相同答案。
 
 ### 13.3 回傳值與錯誤
 

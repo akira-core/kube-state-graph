@@ -54,11 +54,9 @@ func annotationRecoveryFamilies() []annotationRecovery {
 
 // readScopedApplications recovers the pods owned by controllers whose
 // tracking-id names a root Application, as the (cluster, namespace, pod) their
-// kube_pod_owner rows carry. The application-metadata metric plays no part in
-// the recovery: it carries no per-pod join. It returns identities only: the
-// pods are read by the existing by-reference waves, and the projection decides
-// which of them are roots. An empty root set returns nothing and issues
-// nothing.
+// kube_pod_owner rows carry. It returns identities only: the pods are read by
+// the existing by-reference waves, and the projection decides which of them are
+// roots. An empty root set returns nothing and issues nothing.
 func readScopedApplications(
 	ctx context.Context,
 	q promql.Querier,

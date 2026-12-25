@@ -295,8 +295,7 @@ func resolveNodeApplications(ctx context.Context, req NodePodUsageRequest, p nod
 		Options{LabelKeys: req.LabelKeys}, nodeUsageSelector(req), pairs, nil)
 }
 
-// settleNodeApplications classifies the Application wave's outcome the way
-// settleAppMetadataRead classifies the application-metadata read: a done
+// settleNodeApplications classifies the Application wave's outcome: a done
 // request context fails with it, an upstream query error degrades to no
 // Application at all (never the part that resolved, which could put a
 // CronJob's Application on a Job that has its own) with one Warn naming the

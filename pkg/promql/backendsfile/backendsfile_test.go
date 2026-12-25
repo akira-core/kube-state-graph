@@ -115,6 +115,23 @@ backends:
 	assert.Contains(t, err.Error(), `unknown family "netapp"`)
 }
 
+// appMetaBackend is a backend entry written for a release that still had the
+// appmeta family. Appended to a valid table it is the only invalid part.
+const appMetaBackend = `
+  - name: meta
+    url: http://vm-meta:8428
+    families: [appmeta]
+`
+
+// The removed family fails like any other unknown name, naming the backend
+// that declares it.
+func TestParse_RejectsRemovedAppMetaFamily(t *testing.T) {
+	_, err := Parse([]byte(yamlTable+appMetaBackend), noEnv())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `backend "meta"`)
+	assert.Contains(t, err.Error(), `unknown family "appmeta"`)
+}
+
 // `alerts` is accepted with NO schema change — the parser has no family list of
 // its own, it delegates every name to promql.ParseFamily. A pre-overlay file
 // that never mentions alerts stays valid, which is the whole reason the family
@@ -138,16 +155,15 @@ backends:
 	assert.Equal(t, []string{"vmalert-a"},
 		backendNamesOf(tbl.Select(promql.FamilyAlerts, []string{"zone-a"})),
 		"the alerts family is zone-routed like ksm")
-	assert.Equal(t, []promql.Family{promql.FamilyAppMeta}, tbl.Unserved(),
-		"serving alerts leaves only the unlisted appmeta family unserved")
+	assert.Empty(t, tbl.Unserved(), "serving alerts leaves no optional family unserved")
 }
 
 // A file written before the alert overlay existed must keep loading: the
-// five required families are covered and both optional families are unserved.
+// five required families are covered and the optional one is unserved.
 func TestParse_PreOverlayFileStillLoads(t *testing.T) {
 	tbl, err := Parse([]byte(yamlTable), noEnv())
 	require.NoError(t, err)
-	assert.Equal(t, []promql.Family{promql.FamilyAlerts, promql.FamilyAppMeta}, tbl.Unserved())
+	assert.Equal(t, []promql.Family{promql.FamilyAlerts}, tbl.Unserved())
 	assert.Empty(t, tbl.Select(promql.FamilyAlerts, nil))
 }
 

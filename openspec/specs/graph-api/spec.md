@@ -1278,7 +1278,7 @@ Every `data` object for a `type="pod"`, `type="service"`, or `type="pvc"` node S
 
 - **WHEN** a `type="pod"` node's Application is resolved
 - **THEN** it comes only from the annotation series of the pod's **controller** (`kube_deployment_annotations`, `kube_statefulset_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations`, `kube_cronjob_annotations` — see "Pod ArgoCD Application attribute")
-- **AND** the `app-metadata-source` capability's metric is never a source of a pod's Application, on any endpoint, whatever its rows' `pod` label holds
+- **AND** no other series is a source of a pod's Application, on any endpoint
 
 #### Scenario: Service and PVC application source
 
@@ -1362,12 +1362,6 @@ Every `data` object for a `type="pod"`, `type="service"`, or `type="pvc"` node S
 
 - **WHEN** the same pod (same Application and container set) is produced by two consecutive builds for the same time bucket
 - **THEN** the pod node's `data.application` and `data.containers` are byte-identical between the two builds, with `data.containers` ordered by `(name, image)`
-
-#### Scenario: Pod node carries the metric's application
-
-- **WHEN** the application-metadata metric carries a row with `app="shop-v2"` in a pod's cluster and namespace, whose `pod` label equals that pod's name, and the pod's Deployment's tracking-id resolves to `checkout`
-- **THEN** the corresponding `type="pod"` node carries `data.application: "checkout"` and nests under the `<cluster>/namespace/<ns>/application/checkout` group
-- **AND** no `<cluster>/namespace/<ns>/application/shop-v2` group is synthesised for it
 
 ### Requirement: Namespace-filter retention of cluster-scoped infra nodes
 
@@ -2070,55 +2064,6 @@ A `type="pvc"` node's `data` MAY carry a typed `qos` object — the declared QoS
 
 - **WHEN** the response contains nodes of any type other than `pvc`
 - **THEN** none of them carries a `qos` field
-
-### Requirement: Namespace and application group metadata
-
-For each value the `app-metadata-source` capability resolves, a `namespace` group SHALL carry `data.namespace_owner`, `data.namespace_group`, `data.namespace_group_owner` and `data.namespace_alias` for its `(cluster, namespace)`, and an `application` group `data.deployed_by` and `data.deployed_at` for its `(cluster, namespace, application)`. All are `omitempty` strings outside `labels`, which stay `{}`; no other node type carries any.
-
-#### Scenario: Namespace group carries its owner
-
-- **WHEN** the metric resolves owner `team-a` for namespace `shop` in cluster `us-dev-c1` and the response contains that namespace group
-- **THEN** the node `us-dev-c1/namespace/shop` carries `data.namespace_owner: "team-a"` and `data.labels` is `{}`
-
-#### Scenario: Application group carries its deployer
-
-- **WHEN** the metric resolves deployer `alice` for Application `checkout` in namespace `shop` of cluster `us-dev-c1`
-- **THEN** the node `us-dev-c1/namespace/shop/application/checkout` carries `data.deployed_by: "alice"`
-
-#### Scenario: Group exists only when the view needs it
-
-- **WHEN** the metric resolves an owner for namespace `idle` but the projected view holds no pod, service or PVC in `idle`
-- **THEN** the response contains no `idle` namespace group
-
-#### Scenario: Unresolved values are omitted
-
-- **WHEN** a namespace group or application group has no resolved value for one of its fields, or the metric is unset
-- **THEN** its `data` object carries no key for that field, and with the metric unset the body is byte-identical to the pre-change shape
-
-#### Scenario: Application group from the controller chain still gets its deployer
-
-- **WHEN** every pod of Application `checkout` resolved it through the controller chain and a metric row carries `app="checkout"`, `user="alice"` in the same cluster and namespace
-- **THEN** the `checkout` application group carries `data.deployed_by: "alice"`
-
-#### Scenario: Real nodes never carry the group fields
-
-- **WHEN** the response contains pod, service, PVC, K8s node, external or NetApp nodes
-- **THEN** none of their `data` objects carries `namespace_owner`, `namespace_group`, `namespace_group_owner`, `namespace_alias`, `deployed_by` or `deployed_at`
-
-#### Scenario: Namespace group carries its group, group owner and alias
-
-- **WHEN** the metric resolves group `commerce` with group owner `bob` and alias `Shop` for namespace `shop` in cluster `us-dev-c1`
-- **THEN** the node `us-dev-c1/namespace/shop` carries `data.namespace_group: "commerce"`, `data.namespace_group_owner: "bob"` and `data.namespace_alias: "Shop"`, and `data.labels` is `{}`
-
-#### Scenario: Application group carries its deploy time
-
-- **WHEN** the metric resolves deployer `alice` and deploy time `2025-10-08T13:14:15Z` for Application `checkout` in namespace `shop` of cluster `us-dev-c1`
-- **THEN** the node `us-dev-c1/namespace/shop/application/checkout` carries `data.deployed_by: "alice"` and `data.deployed_at: "2025-10-08T13:14:15Z"`
-
-#### Scenario: A metric without the new labels keeps the previous body
-
-- **WHEN** the metric is configured and none of its rows carries a `deploy_time`, `namespace_group`, `namespace_group_owner` or `namespace_alias` label
-- **THEN** no group carries `namespace_group`, `namespace_group_owner`, `namespace_alias` or `deployed_at`, and the body equals that of the same build before this change
 
 ### Requirement: Boot warning when a configured key source yields no keys
 
