@@ -73,6 +73,7 @@ The cache SHALL be bounded by a total budget (`--query-cache-max-series` / `KSG_
 
 - **WHEN** a single query returns more series than the whole budget
 - **THEN** the caller receives the full result and nothing is inserted or evicted
+- **AND** the oversized-result counter moves by one
 
 #### Scenario: Cache disabled
 
@@ -161,12 +162,22 @@ The readiness probe and the outside-retention `up{}` probe SHALL always reach up
 
 ### Requirement: Cache observability
 
-The server SHALL expose self-metrics for the cache: counters of hits, misses, coalesced waits and evictions, and a gauge of resident series. These SHALL be new metric names; no existing self-metric SHALL gain a label. A hit SHALL NOT record an upstream query-duration or query-failure observation, since no upstream query was issued.
+The server SHALL expose self-metrics for the cache: counters of hits, misses, coalesced waits, evictions and results too large to cache, and a gauge of resident series. These SHALL be new metric names; no existing self-metric SHALL gain a label. A hit SHALL NOT record an upstream query-duration or query-failure observation, since no upstream query was issued.
 
 #### Scenario: Hit counted without an upstream observation
 
 - **WHEN** a query is served from the cache
 - **THEN** the hit counter increments and `kube_state_graph_upstream_query_duration_seconds` records no new observation for it
+
+#### Scenario: Oversized results are visible
+
+- **WHEN** the same query, whose result costs more than the whole budget, is issued twice in a row
+- **THEN** both are sent upstream and `kube_state_graph_query_cache_oversized_total` moves by two, while the eviction counter does not move
+
+#### Scenario: Disabled cache counts nothing
+
+- **WHEN** the cache is disabled and a query returns any number of series
+- **THEN** the oversized-result counter does not move
 
 ### Requirement: Range queries bypass the cache and coalescing
 
