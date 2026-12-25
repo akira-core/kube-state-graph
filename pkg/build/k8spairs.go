@@ -162,14 +162,15 @@ func issuePairReads(
 		return err
 	}
 	for ri := range reads {
-		reads[ri].rows = nil
+		read := &reads[ri]
+		read.rows = nil
 		if len(chunks[ri]) == 0 {
 			continue
 		}
 		for _, part := range parts[ri] {
-			reads[ri].rows = append(reads[ri].rows, part...)
+			read.rows = append(read.rows, part...)
 		}
-		markScopeIssued(v, mu, reads[ri].query)
+		markScopeIssued(v, mu, read.query)
 	}
 	return nil
 }
@@ -178,11 +179,27 @@ func issuePairReads(
 // under the shared byte budget. A read whose scope is empty is neither issued
 // nor tallied.
 func (r *k8sRead) issueNameReads(ctx context.Context, reads []nameRead) error {
+	return issueNameReads(ctx, r.q, r.window, r.end, r.opts, r.sel, r.v, r.mu, reads)
+}
+
+// issueNameReads is k8sRead.issueNameReads for a caller without a k8sRead: the
+// Kubernetes-only build's controller rounds and ResolvePodApplications share it.
+func issueNameReads(
+	ctx context.Context,
+	q promql.Querier,
+	window time.Duration,
+	end time.Time,
+	opts Options,
+	sel promql.Selector,
+	v *topologyVectors,
+	mu *sync.Mutex,
+	reads []nameRead,
+) error {
 	families := make([]scopedFamily, 0, len(reads))
 	for i := range reads {
 		families = append(families, scopedFamily{query: reads[i].query, dst: &reads[i].rows, scope: reads[i].scope})
 	}
-	return issueScopedFamilies(ctx, r.q, r.window, r.end, r.opts, r.sel, r.v, r.mu, families)
+	return issueScopedFamilies(ctx, q, window, end, opts, sel, v, mu, families)
 }
 
 // commitNameReads appends the rows of reads to their slots. It runs on the build

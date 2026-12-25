@@ -213,6 +213,25 @@ func TestReloader_InvalidFileKeepsTheLiveTable(t *testing.T) {
 	assert.Zero(t, m.count(promql.ReloadResultOK))
 }
 
+// A table that still declares the removed appmeta family is rejected on reload:
+// the previous table keeps serving and the log names the family.
+func TestReloader_AppMetaTableKeepsTheLiveTable(t *testing.T) {
+	path := writeTable(t, twoBackends)
+	m := &recordingMetrics{}
+	var logs bytes.Buffer
+	r, rl := newTestReloader(t, path, m, slog.New(slog.NewTextHandler(&logs, nil)))
+	before := r.Table()
+
+	require.NoError(t, os.WriteFile(path, []byte(twoBackends+appMetaBackend), 0o600))
+	rl.Once()
+
+	assert.Same(t, before, r.Table(), "the previous table still serves")
+	assert.Equal(t, 1, m.count(promql.ReloadResultError))
+	assert.Zero(t, m.count(promql.ReloadResultOK))
+	assert.Contains(t, logs.String(), "unknown family")
+	assert.Contains(t, logs.String(), "appmeta")
+}
+
 // The digest is not advanced on a rejected file, so the same broken content is
 // re-reported every interval rather than failing once and going quiet.
 func TestReloader_BrokenFileIsReReportedEveryTick(t *testing.T) {

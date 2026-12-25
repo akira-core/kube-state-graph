@@ -458,8 +458,6 @@ func shuffleStorageGraph(r *rand.Rand, g *Graph) *Graph {
 	r.Shuffle(len(edges), func(i, j int) { edges[i], edges[j] = edges[j], edges[i] })
 	out := NewGraph(nodes, edges, g.BuiltAt)
 	out.ClusterIdentities = g.ClusterIdentities
-	out.NamespaceMetadata = g.NamespaceMetadata
-	out.ApplicationMetadata = g.ApplicationMetadata
 	return out
 }
 

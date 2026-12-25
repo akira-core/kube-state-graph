@@ -344,9 +344,7 @@ func TestRender_EmptySelectorMatchesBaseline(t *testing.T) {
 
 	got := map[Query]string{}
 	for q := range queryDims {
-		if q == QAppMetadata || IsNodeUsageQuery(q) {
-			// QAppMetadata is a logical name: the issued query names the
-			// configured metric and is pinned by the RenderAppMetadata tests.
+		if IsNodeUsageQuery(q) {
 			// The eight node-usage queries are range-only and need a node:
 			// RenderNodeUsage renders them and its tests pin the strings. Render
 			// returns "" for all of them.

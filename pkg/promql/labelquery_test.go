@@ -61,15 +61,31 @@ func assertNoUpstreamCall(t *testing.T, fakes map[string]*fakeBackend) {
 
 // --- 3. request type and validation --------------------------------------
 
+// The removed `appmeta` name is an unknown family like any other, with or
+// without a zone.
 func TestQueryLabels_UnknownFamilyErrorsWithoutCall(t *testing.T) {
-	tbl := twoZoneTable(t)
-	fakes := fakesFor(tbl)
-	r := routerForTable(t, tbl, fakes)
+	for name, tc := range map[string]struct {
+		family Family
+		metric string
+		az     string
+	}{
+		"never declared":    {family: "metrics", metric: "kube_pod_info"},
+		"removed appmeta":   {family: "appmeta", metric: "argocd_app_pod_info"},
+		"appmeta with zone": {family: "appmeta", metric: "argocd_app_pod_info", az: "zone-a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tbl := twoZoneTable(t)
+			fakes := fakesFor(tbl)
+			r := routerForTable(t, tbl, fakes)
 
-	_, err := r.QueryLabels(t.Context(), labelQueryAt(Family("metrics"), "kube_pod_info"))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `unknown family "metrics"`)
-	assertNoUpstreamCall(t, fakes)
+			q := labelQueryAt(tc.family, tc.metric)
+			q.AZ = tc.az
+			_, err := r.QueryLabels(t.Context(), q)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `unknown family "`+string(tc.family)+`"`)
+			assertNoUpstreamCall(t, fakes)
+		})
+	}
 }
 
 func TestQueryLabels_MetricNameGrammar(t *testing.T) {
@@ -267,7 +283,7 @@ func TestQueryLabels_HarvestAZRoutesWithoutAMatcher(t *testing.T) {
 
 func TestQueryLabels_AZMatcherUsesConfiguredKey(t *testing.T) {
 	tbl := twoZoneTable(t)
-	for _, fam := range []Family{FamilyKSM, FamilyKubelet, FamilyAlerts, FamilyAppMeta} {
+	for _, fam := range []Family{FamilyKSM, FamilyKubelet, FamilyAlerts} {
 		t.Run(string(fam), func(t *testing.T) {
 			fakes := fakesFor(tbl)
 			r := routerForTable(t, tbl, fakes)
@@ -277,9 +293,6 @@ func TestQueryLabels_AZMatcherUsesConfiguredKey(t *testing.T) {
 			}
 			if fam == FamilyAlerts {
 				metric = "ALERTS"
-			}
-			if fam == FamilyAppMeta {
-				metric = "app_metadata"
 			}
 			q := labelQueryAt(fam, metric)
 			q.AZ = "zone-a"
@@ -303,7 +316,6 @@ func TestQueryLabels_EmptyAZAppliesNoRestriction(t *testing.T) {
 		FamilyServiceGraph: "traces_service_graph_request_total",
 		FamilyProbe:        "up",
 		FamilyAlerts:       "ALERTS",
-		FamilyAppMeta:      "app_metadata",
 	}
 	for _, fam := range Families {
 		t.Run(string(fam), func(t *testing.T) {
@@ -544,7 +556,7 @@ func TestQueryLabels_DuplicateAcrossCatchAllAndZoneAppearsOnce(t *testing.T) {
 
 func TestQueryLabels_UnservedFamilyErrorsWithoutCall(t *testing.T) {
 	tbl := ksmTable(t)
-	require.Equal(t, []Family{FamilyAlerts, FamilyAppMeta}, tbl.Unserved())
+	require.Equal(t, []Family{FamilyAlerts}, tbl.Unserved())
 	fakes := fakesFor(tbl)
 	r := routerForTable(t, tbl, fakes)
 

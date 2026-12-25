@@ -31,7 +31,10 @@ type ownerRef struct{ kind, name string }
 func resolvePodOwners(ownerVec, rsOwnerVec model.Vector, mc *clusterResolver) map[podNameKey]ownerRef {
 	// ReplicaSet → owning Deployment, keyed by (cluster, namespace, replicaset).
 	// Only Deployment owners are retained; a ReplicaSet owned by anything else
-	// (or nothing) is left unresolved so the pod keeps the ReplicaSet.
+	// (or nothing) is left unresolved so the pod keeps the ReplicaSet. Several
+	// Deployment owner rows for one ReplicaSet resolve to the lexically-smallest
+	// name, the pick ResolvePodApplication makes, so the result never depends on
+	// row order.
 	rsToDeployment := make(map[podNameKey]string, len(rsOwnerVec))
 	for _, s := range rsOwnerVec {
 		if string(s.Metric["owner_kind"]) != "Deployment" {
@@ -44,7 +47,11 @@ func resolvePodOwners(ownerVec, rsOwnerVec model.Vector, mc *clusterResolver) ma
 		if rs == "" || dep == "" {
 			continue
 		}
-		rsToDeployment[podNameKey{cluster, ns, rs}] = dep
+		key := podNameKey{cluster, ns, rs}
+		if cur, ok := rsToDeployment[key]; ok && cur <= dep {
+			continue
+		}
+		rsToDeployment[key] = dep
 	}
 
 	owners := make(map[podNameKey]ownerRef, len(ownerVec))
@@ -260,10 +267,8 @@ func resolveJobCronJobOwners(vec model.Vector, mc *clusterResolver) map[jobKey]s
 }
 
 // resolvePodApplications builds the (cluster, namespace, pod) → ArgoCD
-// Application index. Each pod is joined from its already-resolved controller
-// owner to the controller-annotation index; the application-metadata metric
-// supplies no pod's Application.
-// ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
+// Application index by joining each pod's already-resolved controller owner to
+// the controller-annotation index. ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
 // applies, never on the pods a controller spawns, so the controller is the
 // only annotation source — no pod-level label is read.
 //

@@ -1,7 +1,9 @@
 package build
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 
 	"github.com/akira-core/kube-state-graph/pkg/graph"
 	"github.com/akira-core/kube-state-graph/pkg/internal/promqlfake"
+	"github.com/akira-core/kube-state-graph/pkg/internal/testlog"
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
@@ -18,11 +21,77 @@ import (
 // plan keeps each family's own class.
 func TestTopologyPlan_FailsClosed(t *testing.T) {
 	storage := storagePlan(graph.StorageRoots{})
-	src := defaultAppMetadata()
 	var v topologyVectors
-	for _, l := range topologyLegs(&v, &src) {
+	for _, l := range topologyLegs(&v) {
 		assert.False(t, fullPlan.failsClosed(l.query), "fullPlan keeps %s's own class", l.query)
 		assert.Equal(t, l.query != promql.QAlerts, storage.failsClosed(l.query), "storagePlan / %s", l.query)
+	}
+}
+
+// Spec: "Cancellation and deadline on the ALERTS read are not degraded". ALERTS
+// is the one family the storage and Kubernetes builds may degrade, so a caller
+// that leaves, or a build deadline that passes, while it is in flight must still
+// fail the build with its own reason.
+func TestBuild_AlertsReadKeepsCallerCancellation(t *testing.T) {
+	endpoints := map[string]func(t *testing.T, ctx context.Context, q promql.Querier) error{
+		"storage": func(t *testing.T, ctx context.Context, q promql.Querier) error {
+			_, err := New(q, Options{}, nil, nil).BuildStorage(ctx, time.Minute, vlrEnd, vlrSel,
+				vlrScope(t, graph.StorageRootPod, []string{"shop/orders-0"}).Roots)
+			return err
+		},
+		"k8s": func(t *testing.T, ctx context.Context, q promql.Querier) error {
+			_, err := New(q, Options{}, nil, nil).BuildK8s(ctx, time.Minute, vlrEnd, vlrSel,
+				k8sRootsOf(t, graph.StorageRootPod, "shop/orders-0"))
+			return err
+		},
+	}
+	// stop ends ctx while the ALERTS read is running and returns what that read
+	// then reports.
+	cases := map[string]struct {
+		timeout time.Duration
+		stop    func(ctx context.Context, cancel context.CancelFunc) error
+		want    Reason
+	}{
+		"canceled": {
+			timeout: time.Minute,
+			stop: func(ctx context.Context, cancel context.CancelFunc) error {
+				cancel()
+				return ctx.Err()
+			},
+			want: ReasonCanceled,
+		},
+		"timeout": {
+			timeout: 200 * time.Millisecond,
+			stop: func(ctx context.Context, _ context.CancelFunc) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			want: ReasonTimeout,
+		},
+	}
+	for endpoint, build := range endpoints {
+		for name, tc := range cases {
+			t.Run(endpoint+"/"+name, func(t *testing.T) {
+				buf := testlog.Capture(t)
+				ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+				defer cancel()
+				q := promqlfake.New(planEstate())
+				var reached atomic.Bool
+				q.Fail = func(query, _ string) error {
+					if query != string(promql.QAlerts) {
+						return nil
+					}
+					reached.Store(true)
+					return tc.stop(ctx, cancel)
+				}
+
+				err := build(t, ctx, q)
+				require.Error(t, err)
+				require.True(t, reached.Load(), "the ALERTS read was in flight")
+				assert.Equal(t, tc.want, AsReason(err))
+				assert.NotContains(t, buf.String(), "optional topology query failed")
+			})
+		}
 	}
 }
 

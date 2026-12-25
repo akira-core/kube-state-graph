@@ -75,15 +75,9 @@ func TestBuildK8s_HoldsOnlyKubernetesElements(t *testing.T) {
 
 // Spec: "Kubernetes attributes and grouping match the storage graph".
 func TestBuildK8s_Attributes(t *testing.T) {
-	src := defaultAppMetadata()
-	fx := planEstate()
-	fx[promql.QAppMetadata] = model.Vector{
-		appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice"),
-		appMetaRow("shop", "orders-1", "shop-v2", "team-a", "alice"),
-	}
 	// Both nodes are roots, so every pod on worker-1 and worker-2 is drawn,
 	// claim-mounting or not.
-	g, _ := buildK8sOver(t, fx, Options{AppMetadata: &src}, k8sRootsOf(t, graph.StorageRootNode, "worker-1", "worker-2"))
+	g, _ := buildK8sOver(t, planEstate(), Options{}, k8sRootsOf(t, graph.StorageRootNode, "worker-1", "worker-2"))
 	byID := func(id string) graph.GraphNode {
 		n := g.NodesByID[id]
 		require.NotNil(t, n, id)
@@ -103,9 +97,6 @@ func TestBuildK8s_Attributes(t *testing.T) {
 		assert.Equal(t, graph.Owner{Kind: "Job", Name: "nightly-28901"}, *pod.Owner())
 		assert.Equal(t, "reports", pod.Application())
 	})
-	t.Run("metric supplies no pod Application", func(t *testing.T) {
-		assert.NotEqual(t, "shop-v2", byID(uid("uid-o0")).Application())
-	})
 	t.Run("node attributes", func(t *testing.T) {
 		node := byID(graph.K8sNodeID(k8sCluster, "worker-1"))
 		assert.Equal(t, "Ready", node.ReadyStatus())
@@ -118,11 +109,6 @@ func TestBuildK8s_Attributes(t *testing.T) {
 		for id, n := range g.NodesByID {
 			assert.NotEmpty(t, n.Status(), "%s carries data.status", id)
 		}
-	})
-	t.Run("group metadata", func(t *testing.T) {
-		assert.Equal(t, "team-a", g.NamespaceMetadata[graph.NamespaceRef{Cluster: k8sCluster, Namespace: "shop"}].Owner)
-		assert.Equal(t, "alice", g.ApplicationMetadata[graph.ApplicationRef{Cluster: k8sCluster, Namespace: "shop", Application: "shop-v2"}].DeployedBy,
-			"the deployer is keyed by the row's own app, whether or not a pod resolves it")
 	})
 }
 
@@ -139,10 +125,8 @@ func TestBuildK8s_ClaimInheritsFromUndrawnMounter(t *testing.T) {
 // Spec: "Fails closed on any upstream error except ALERTS", and "No NetApp
 // coverage warning".
 func TestBuildK8s_FailsClosed(t *testing.T) {
-	src := defaultAppMetadata()
 	roots := k8sRootsOf(t, graph.StorageRootPod, "shop/orders-0", "shop/web-0")
 	fx := planEstate()
-	fx[promql.QAppMetadata] = model.Vector{appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice")}
 
 	for _, failing := range []promql.Query{
 		promql.QKubeletVolumeUsedBytes,
@@ -158,7 +142,7 @@ func TestBuildK8s_FailsClosed(t *testing.T) {
 				}
 				return nil
 			}
-			_, err := New(q, Options{AppMetadata: &src}, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
+			_, err := New(q, Options{}, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
 			require.Error(t, err)
 			be, ok := errors.AsType[*Error](err)
 			require.True(t, ok)
@@ -166,39 +150,6 @@ func TestBuildK8s_FailsClosed(t *testing.T) {
 			assert.Equal(t, string(failing), be.Query)
 		})
 	}
-
-	// Spec: "K8s graph degrades instead of failing" — the metric feeds only
-	// the six group fields, so its read degrades beside ALERTS.
-	t.Run("app_metadata degrades", func(t *testing.T) {
-		buf := testlog.Capture(t)
-		scope := vlrScope(t, graph.StorageRootPod, []string{"shop/orders-0", "shop/web-0"})
-		body := func(q promql.Querier, opts Options) (*graph.Graph, cytoscape.Body) {
-			g, err := New(q, opts, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
-			require.NoError(t, err)
-			return g, cytoscape.Serialise(g, graph.ProjectK8s(g, scope))
-		}
-		failing := promqlfake.New(fx)
-		failing.Fail = func(name, _ string) error {
-			if name == string(promql.QAppMetadata) {
-				return errors.New(`Post "http://vm-internal:8428/api/v1/query": 503`)
-			}
-			return nil
-		}
-		g, degraded := body(failing, Options{AppMetadata: &src})
-		_, unset := body(promqlfake.New(fx), Options{})
-		require.NotEmpty(t, degraded.Elements.Nodes)
-		assert.JSONEq(t, planBodyJSON(t, unset), planBodyJSON(t, degraded), "the body equals the metric-unset body")
-		assert.Equal(t, "storefront", g.NodesByID[graph.PodID(k8sCluster, "uid-w0")].Application(), "the Application is the controller chain's")
-		assert.Nil(t, g.NamespaceMetadata)
-		assert.Nil(t, g.ApplicationMetadata)
-		for _, n := range degraded.Elements.Nodes {
-			assert.Empty(t, n.Data.NamespaceOwner, n.Data.ID)
-			assert.Empty(t, n.Data.DeployedBy, n.Data.ID)
-		}
-		assert.Equal(t, 1, strings.Count(buf.String(), "optional topology query failed; continuing with empty vector"))
-		assert.Contains(t, buf.String(), "query=app_metadata")
-		assert.NotContains(t, buf.String(), "vm-internal", "the Warn carries no error chain")
-	})
 
 	t.Run("ALERTS degrades", func(t *testing.T) {
 		q := promqlfake.New(fx)
@@ -208,7 +159,7 @@ func TestBuildK8s_FailsClosed(t *testing.T) {
 			}
 			return nil
 		}
-		g, err := New(q, Options{AppMetadata: &src}, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
+		g, err := New(q, Options{}, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
 		require.NoError(t, err)
 		require.NotEmpty(t, g.NodesByID)
 		for id, n := range g.NodesByID {
@@ -223,7 +174,7 @@ func TestBuildK8s_FailsClosed(t *testing.T) {
 
 	t.Run("no NetApp coverage warning", func(t *testing.T) {
 		buf := testlog.CaptureLevel(t, slog.LevelDebug)
-		g, _ := buildK8sOver(t, fx, Options{AppMetadata: &src}, roots)
+		g, _ := buildK8sOver(t, fx, Options{}, roots)
 		require.NotEmpty(t, g.NodesByID)
 		assert.NotContains(t, buf.String(), "netapp_volume_join_miss")
 		assert.NotContains(t, buf.String(), "netapp_qos_join_miss")
@@ -307,8 +258,7 @@ func TestBuildK8s_NodeRootLoadsClaimlessPods(t *testing.T) {
 }
 
 // The querier a k8s build reads through refuses every Harvest query before it
-// reaches a store, passes everything else, and keeps FamilyServer exactly when
-// the wrapped querier has it.
+// reaches a store and passes everything else.
 func TestRefuseHarvest(t *testing.T) {
 	inner := promqlfake.New(planEstate())
 	q := refuseHarvest(inner)
@@ -319,25 +269,7 @@ func TestRefuseHarvest(t *testing.T) {
 
 	_, err = q.Instant(t.Context(), string(promql.QPodInfo), "kube_pod_info", vlrEnd)
 	require.NoError(t, err)
-
-	_, ok := q.(promql.FamilyServer)
-	assert.False(t, ok, "no FamilyServer is invented")
-	fs, ok := refuseHarvest(appMetaUnserved{inner}).(promql.FamilyServer)
-	require.True(t, ok, "the wrapped querier's FamilyServer is kept")
-	assert.False(t, fs.Serves(promql.FamilyAppMeta))
-}
-
-// An unserved appmeta family is not read: the Harvest guard keeps the
-// FamilyServer readTopology asks.
-func TestBuildK8s_UnservedAppMetadataIsNotRead(t *testing.T) {
-	src := defaultAppMetadata()
-	fx := planEstate()
-	fx[promql.QAppMetadata] = model.Vector{appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice")}
-	inner := promqlfake.New(fx)
-	_, err := New(appMetaUnserved{inner}, Options{AppMetadata: &src}, nil, nil).
-		BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, k8sRootsOf(t, graph.StorageRootNode, "worker-1"))
-	require.NoError(t, err)
-	assert.Empty(t, inner.QueriesFor(promql.QAppMetadata))
+	assert.Len(t, inner.Issued(), 1)
 }
 
 // k8sSkippedLegs is the storage skip set plus exactly the Harvest first-wave
@@ -345,7 +277,7 @@ func TestBuildK8s_UnservedAppMetadataIsNotRead(t *testing.T) {
 func TestK8sSkippedLegs_AreTheStorageSkipsPlusEveryHarvestLeg(t *testing.T) {
 	want := maps.Clone(storageSkippedLegs)
 	var harvest int
-	for _, l := range topologyLegs(&topologyVectors{}, nil) {
+	for _, l := range topologyLegs(&topologyVectors{}) {
 		if harvestFamily(string(l.query)) {
 			want[l.query] = true
 			harvest++
@@ -395,11 +327,9 @@ func TestBuildK8s_NodeRootPodWaveIsClusterKeyed(t *testing.T) {
 // fan-out with no root, no Harvest and no container list — which is what a
 // by-reference scope is an optimisation of.
 func TestBuildK8s_PlanIsOutputPreserving(t *testing.T) {
-	src := defaultAppMetadata()
 	cases := map[string]struct {
 		scope      func() graph.StorageScope
 		namespaces []string
-		appMeta    bool
 	}{
 		"node root with claimful and claimless pods": {scope: func() graph.StorageScope {
 			return vlrScope(t, graph.StorageRootNode, []string{"worker-1"})
@@ -436,34 +366,12 @@ func TestBuildK8s_PlanIsOutputPreserving(t *testing.T) {
 			require.NoError(t, err)
 			return scope
 		}},
-		"node root with the application-metadata metric": {appMeta: true, scope: func() graph.StorageScope {
-			return vlrScope(t, graph.StorageRootNode, []string{"worker-1"})
-		}},
-		// A tracked claim (shop/shared-beta) and a co-mounter on another node
-		// (alpha-share-0) are in play, so the pod root's metric scope — fixed by
-		// the root rows and the tracked claims rather than by the loaded pods —
-		// is exercised against the reference that reads the metric whole.
-		"pod root with the application-metadata metric": {appMeta: true, scope: func() graph.StorageScope {
-			return vlrScope(t, graph.StorageRootPod, []string{"shop/beta-rwx-0"})
-		}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			scope := tc.scope()
 			sel := promql.Selector{AZ: []string{"zone-a"}, Env: []string{"prod"}, Namespace: tc.namespaces}
-			opts := Options{}
-			fx := planEstate()
-			if tc.appMeta {
-				opts.AppMetadata = &src
-				fx[promql.QAppMetadata] = model.Vector{
-					appMetaRow("shop", "orders-0", "shop-v2", "team-a", "alice"),
-					appMetaRow("shop", "web-0", "storefront-v2", "team-a", "bob"),
-					appMetaRow("platform", "redis-0", "redis-app", "team-p", "carol"),
-					appMetaRow("shop", "beta-rwx-0", "beta-v2", "team-b", "dave"),
-					appMetaRow("shop", "alpha-share-0", "alpha-v2", "team-b", "erin"),
-				}
-			}
-			requireK8sOutputPreserved(t, fx, opts, sel, scope)
+			requireK8sOutputPreserved(t, planEstate(), Options{}, sel, scope)
 		})
 	}
 }
@@ -475,18 +383,12 @@ func TestBuildK8s_PlanIsOutputPreserving(t *testing.T) {
 // graph.
 func requireK8sOutputPreserved(t *testing.T, fx map[promql.Query]model.Vector, opts Options, sel promql.Selector, scope graph.StorageScope) *graph.Graph {
 	t.Helper()
-	skip := maps.Clone(k8sSkippedLegs)
-	if opts.AppMetadata != nil {
-		// The reference reads the metric whole, in the first wave.
-		delete(skip, promql.QAppMetadata)
-	}
-
 	b := New(promqlfake.New(fx), opts, nil, nil)
 	scoped, err := b.BuildK8s(t.Context(), time.Minute, vlrEnd, sel, scope.Roots)
 	require.NoError(t, err)
 
-	plan := topologyPlan{skip: skip, failClosed: true}
-	refTopology, err := readTopology(t.Context(), promqlfake.New(fx), time.Minute, vlrEnd, opts.withAppMetadataDefaults(), sel, plan)
+	plan := topologyPlan{skip: k8sSkippedLegs, failClosed: true}
+	refTopology, err := readTopology(t.Context(), promqlfake.New(fx), time.Minute, vlrEnd, opts, sel, plan)
 	require.NoError(t, err)
 	nodes, edges := assemble(refTopology, ServiceGraphResult{})
 	reference := b.freeze(t.Context(), refTopology, nodes, edges)

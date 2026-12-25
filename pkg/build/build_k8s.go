@@ -43,16 +43,8 @@ func (b *Builder) BuildK8s(ctx context.Context, window time.Duration, end time.T
 // one place that guarantee is enforced, so a Harvest reader added to
 // readTopology without that gate turns every k8s build red rather than quietly
 // querying the harvest backends — and failing closed whenever they are down.
-//
-// The wrapper keeps the optional promql.FamilyServer upgrade of the querier it
-// wraps, and only it: readTopology consults that to decide whether the
-// application-metadata family is served.
 func refuseHarvest(q promql.Querier) promql.Querier {
-	r := harvestRefuser{q}
-	if fs, ok := q.(promql.FamilyServer); ok {
-		return harvestRefuserServer{r, fs}
-	}
-	return r
+	return harvestRefuser{q}
 }
 
 type harvestRefuser struct{ q promql.Querier }
@@ -62,11 +54,6 @@ func (r harvestRefuser) Instant(ctx context.Context, name, query string, ts time
 		return nil, fmt.Errorf("harvest query %s issued by a Kubernetes-only build", name)
 	}
 	return r.q.Instant(ctx, name, query, ts)
-}
-
-type harvestRefuserServer struct {
-	harvestRefuser
-	promql.FamilyServer
 }
 
 // k8sRoots reports whether roots names a kind the Kubernetes-only build reads —

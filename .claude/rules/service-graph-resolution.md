@@ -78,8 +78,8 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
 - **UID-resolved endpoint**: resolved from a non-empty `client_k8s_pod_uid` /
   `server_k8s_pod_uid` to a `type="pod"` node (topology or synth).
 - **Peer-resolved endpoint**: identified only via the unknown-server peer-address
-  ladder (including Pod-IP) — the connector could not pair a server span. Since
-  the RED revision this is a provenance label only: it does NOT affect metrics
+  ladder (including Pod-IP) — the connector could not pair a server span.
+  This is a provenance label only: it does NOT affect metrics
   eligibility, which turns on the resolved node type.
 - **Contributing series**: the set of total-series samples that collapsed onto
   one `(src, tgt)` pair during resolution.
@@ -106,8 +106,8 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
     caller's own (anchor) cluster** (pod→svc is same-cluster only). The anchor
     is the **UID-recovered client-pod cluster** when the client side resolved to
     a topology pod (the trace `cluster` label is frequently missing or wrong),
-    falling back to the raw trace label otherwise; edge `labels.cluster` always
-    stays the raw trace label. The endpoint resolves **iff the anchor
+    falling back to the trace label put through the identity ladder otherwise; the
+    edge's `labels.cluster` follows the rule under "Edge labels and RED metrics". The endpoint resolves **iff the anchor
     cluster itself holds the `(namespace, service)`** in `ServicesByNameNS` — a
     same-named local Service is a service-mesh precondition (Istio multi-primary
     / Cilium Cluster Mesh keep the Service in *every* cluster; cross-cluster is
@@ -236,7 +236,7 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   a **real topology pod** (never a synthesised one) AND the server side has no
   resolvable pod (UID empty, or present but absent from `Topology.PodsByUID`)
   AND the raw `server` label is exactly `"unknown"`, `resolveServer` dispatches
-  to the new `resolveUnknownServerPeer` instead of the generic empty-UID
+  to `resolveUnknownServerPeer` instead of the generic empty-UID
   (`resolveEmptyUID`, which owns the missing-UID fallback) or synth-pod path — never
   both, for this literal value. It reads **three** client-recorded peer-address
   labels, checked in this precedence order — `client_server_address` (checked

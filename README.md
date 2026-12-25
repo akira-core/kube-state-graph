@@ -176,8 +176,8 @@ The body carries `pod`, `node` and `pvc` nodes, `pod-to-node` and
 `pod-mounts-pvc` edges and the `cluster` / `namespace` / `application` /
 `controller` groups, with the attributes `/v1/storage-graph` gives them
 (`data.owner`, `data.application`, `data.ready_status`, `data.usage`,
-`data.storageclass`, `data.alerts`, `data.status`, group `namespace_owner` /
-`deployed_by`); there is no `data.containers`, `data.qos` or PVC
+`data.storageclass`, `data.alerts`, `data.status`); there is no
+`data.containers`, `data.qos` or PVC
 `labels.aggr` / `labels.svm`. The build fails closed like `/v1/storage-graph`
 (`502 upstream query failed: <family>` for any family but `ALERTS`), and a root
 set past the query cap is `400 invalid_scope` before any query. In-process, use
@@ -461,8 +461,6 @@ service-graph behaviour.
 | `--log-level`                   | `KSG_LOG_LEVEL`                  | `info`               | `debug \| info \| warn \| error`. Applies to the OTLP log pipeline too: a record below it reaches neither sink. |
 | `--az-label`                    | `KSG_AZ_LABEL`                   | `az`                 | Upstream label the `?az=` parameter is matched against. The request parameter name never changes — only the label binding. Must be a valid PromQL label name and differ from `--env-label`. |
 | `--env-label`                   | `KSG_ENV_LABEL`                  | `env`                | Upstream label the `?env=` parameter is matched against. |
-| `--app-metadata-metric`         | `KSG_APP_METADATA_METRIC`        | (empty)              | Name of the optional application-metadata metric, which supplies namespace and Application group metadata only (routing family `appmeta`). Empty disables it: no query is issued and every body stays byte-identical. A configured metric whose family no backend serves logs one Warn at startup and behaves as unset. |
-| `--app-metadata-labels`         | `KSG_APP_METADATA_LABELS`        | (empty)              | Comma-separated `field=label` overrides for `app` (default `argocd_app`), `user` (`user`), `ns_owner` (`owner`), `namespace` (`namespace`), `deploy_time` (`deploy_time`), `ns_group` (`namespace_group`), `ns_group_owner` (`namespace_group_owner`) and `ns_alias` (`namespace_alias`). Omitted fields keep their defaults. The former `pod` field was removed: naming it fails startup. Requires `--app-metadata-metric`. `cluster` stays the label `cluster`; az/env use `--az-label` / `--env-label`. |
 | —                               | `KSG_PROM_USERNAME`              | (empty)              | HTTP Basic Auth username for the upstream VictoriaMetrics endpoint. **Env-only — no flag exists**, because credential-carrying flags leak via `ps` and container specs. Must be set together with `KSG_PROM_PASSWORD`. |
 | —                               | `KSG_PROM_PASSWORD`              | (empty)              | HTTP Basic Auth password for the upstream. Env-only, paired with `KSG_PROM_USERNAME` — setting exactly one of the two fails startup. Rotation requires a restart (no hot reload); changing a Secret-backed env var in a Deployment triggers a rollout anyway. |
 
@@ -517,13 +515,19 @@ note that `client_golang` v1.25 added an `Infos` return to `Query`,
 `QueryRange`, `LabelNames`, `LabelValues` and `Series` — see
 [`docs/BREAKING.md`](docs/BREAKING.md).
 
-Two lookups run without a graph build. `build.ResolvePodApplication` resolves
-one pod's ArgoCD Application. `build.ResolveNodePodUsage` returns every pod that
+Three lookups run without a graph build. `build.ResolvePodApplication` resolves
+one pod's ArgoCD Application, and `build.ResolvePodApplications` the
+Applications of up to 1600 pods of one cluster in one to three rounds of
+queries. `build.ResolveNodePodUsage` returns every pod that
 ran on one node over a time range with its CPU, memory and network trend, plus
 the node's own root-cgroup CPU, memory and per-interface network, read from
-cAdvisor through `promql.Router` range queries. Neither has an HTTP route. See
-[`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)
-for the request and its errors, and
+cAdvisor through `promql.Router` range queries; with `ResolveApplications` set
+it also names each pod's ArgoCD Application, degrading to none on an upstream
+error. None has an HTTP route. See
+[`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)
+for the two Application lookups and
+[its range query section](docs/upstream-backend-routing.md#range-query) for the
+node usage request and its errors, and
 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)
 for the cAdvisor labelling it needs.
 
