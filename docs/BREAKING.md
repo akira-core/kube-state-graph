@@ -1,3 +1,24 @@
+# BREAKING — OpenTelemetry v1.48: exporter settings, span names and module requirements
+
+*Change: dependency bump (the OpenTelemetry family).*
+
+**What changed.** The module requires `go.opentelemetry.io/otel` (with `log`, `sdk`, `sdk/log`, `trace` and the OTLP trace exporters) v1.48.0, up from v1.47.0, and `contrib/instrumentation/net/http/otelhttp` v0.73.0, up from v0.72.0. No route, flag, response body or self-metric changes, and a server with no OTLP endpoint is unaffected. With telemetry on:
+
+- **Transport security of traces.** An `http://` or `https://` scheme in the OTLP endpoint now decides plaintext or TLS, and `OTEL_EXPORTER_OTLP_INSECURE` / `OTEL_EXPORTER_OTLP_TRACES_INSECURE` no longer override it. `https://` with `INSECURE=true` used to send plaintext and now uses TLS; `http://` with `INSECURE=false` used to use TLS and **now sends plaintext**. Logs already behaved this way.
+- **Outbound span names.** The client span of each upstream request is named `POST` or `GET`, no longer `HTTP POST` / `HTTP GET`. `prometheus.query` and the server spans keep their names.
+- **Query string on server spans.** Each `/v1/*` server span carries `url.query`, the request's query string. Every span attribute value is now cut at 2048 characters by default; `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` or `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` sets another limit, and a negative value removes it.
+- **OTLP over HTTP** (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`). `OTEL_EXPORTER_OTLP_TIMEOUT` (default 10 s) now bounds a whole export including its retries, and the trace exporter also retries a refused connection. If the collector is down at shutdown, the flush can therefore use up the grace period, so the process prints `otlp shutdown timed out` and exits non-zero where it used to exit at once. The gRPC trace exporter already did this.
+
+**Who is affected.** A deployment whose endpoint scheme and `INSECURE` variable disagree, and dashboards, sampling rules or searches keyed on the old client span names. An embedder is also affected if its own code:
+
+- names the type `*otelhttp.Transport`, which is removed (`otelhttp.NewTransport` returns `http.RoundTripper`);
+- imports `go.opentelemetry.io/otel/log/global`, now a separate, deprecated module, so the build fails with a missing `go.sum` entry;
+- installs a global `MeterProvider`: the `http.client.*` metrics of the upstream transport lose `http.client.request.body.size` and the `url.scheme` attribute by default, and gain `error.type` on 4xx and 5xx answers.
+
+**Migration.** Before upgrading, make the endpoint scheme match the transport you want, and match both span names during the rollout. Embedders: declare the field or return type as `http.RoundTripper`; use `otel.GetLoggerProvider` / `otel.SetLoggerProvider` instead of `log/global`, or run `go mod tidy` to keep it. Rollback is pinning the previous version.
+
+---
+
 # BREAKING — the application-metadata metric is removed
 
 *Change: `remove-app-metadata`.*

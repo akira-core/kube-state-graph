@@ -469,8 +469,11 @@ Each signal is enabled on its own: traces when `OTEL_EXPORTER_OTLP_ENDPOINT`
 or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set, logs when
 `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is set; a
 signal with neither stays a no-op. The exported resource carries the process
-id, executable name and Go runtime, never the command line. Telemetry is
-flushed on shutdown inside the same grace period as the HTTP drain.
+id, executable name and Go runtime, never the command line. Server spans carry
+the request's query string (`url.query`), and every span attribute value is cut
+at 2048 characters unless `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` or
+`OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` says otherwise. Telemetry is flushed on
+shutdown inside the same grace period as the HTTP drain.
 
 ### Upstream basic auth
 
@@ -506,7 +509,7 @@ selector parameter, the root chunk caps — apply in-process too.
 
 Importing the module raises your own requirements to its `go.mod` floors
 (`go 1.27.1`, `prometheus/client_golang` v1.25, `go.opentelemetry.io/otel`
-v1.47, `k8s.io/*` v0.37), and `pkg/` is built and tested on Go 1.27.1. If you
+v1.48, `k8s.io/*` v0.37), and `pkg/` is built and tested on Go 1.27.1. If you
 link `pkg/route`, downgrade `istio.io/api` explicitly to the pseudo-version
 `istio.io/istio` is built against (`go get istio.io/api@v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80`):
 minimum-version selection keeps the v1.32.x your module already requires, and

@@ -128,7 +128,27 @@ func newTracerProvider(ctx context.Context, res *resource.Resource) (*sdktrace.T
 	return sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(exp),
 		sdktrace.WithResource(res),
+		sdktrace.WithRawSpanLimits(spanLimits()),
 	), nil
+}
+
+// defaultSpanAttributeLength caps a span attribute value when the operator
+// sets no limit. The SDK's own default is unlimited, and otelgin copies the raw
+// query string (url.query) and User-Agent of every /v1/* request onto its
+// server span before the API key is checked, so an unauthenticated caller could
+// otherwise put a whole request header block on each exported span. It matches
+// the bound pkg/promql applies to db.statement.
+const defaultSpanAttributeLength = 2048
+
+// spanLimits returns the SDK's limits with defaultSpanAttributeLength applied,
+// unless one of the standard variables sets the value length; a negative value
+// there means unlimited.
+func spanLimits() sdktrace.SpanLimits {
+	limits := sdktrace.NewSpanLimits()
+	if env("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT") == "" && env("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT") == "" {
+		limits.AttributeValueLengthLimit = defaultSpanAttributeLength
+	}
+	return limits
 }
 
 func newLoggerProvider(ctx context.Context, res *resource.Resource) (*sdklog.LoggerProvider, error) {

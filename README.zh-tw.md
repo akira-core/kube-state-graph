@@ -245,7 +245,7 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 | — | `KSG_PROM_USERNAME` | （空） | 上游 VictoriaMetrics endpoint 的 HTTP Basic Auth 使用者名稱。**僅環境變數、沒有旗標**，因為帶憑證的旗標會經由 `ps` 與容器 spec 洩漏。必須與 `KSG_PROM_PASSWORD` 一起設定。 |
 | — | `KSG_PROM_PASSWORD` | （空） | 上游的 HTTP Basic Auth 密碼。僅環境變數，與 `KSG_PROM_USERNAME` 成對——只設其中一個會使啟動失敗。輪替需重啟（無熱重載）；更動 Deployment 中由 Secret 供應的環境變數本來就會觸發 rollout。 |
 
-OpenTelemetry export 只由標準 `OTEL_*` 變數設定。各 signal 獨立啟用：設了 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 時啟用 traces，設了 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` 時啟用 logs；兩者皆未設的 signal 維持 no-op。匯出的 resource 帶 process id、執行檔名稱與 Go runtime，絕不含命令列。Telemetry 在關機時於與 HTTP drain 相同的寬限期內 flush。
+OpenTelemetry export 只由標準 `OTEL_*` 變數設定。各 signal 獨立啟用：設了 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 時啟用 traces，設了 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` 時啟用 logs；兩者皆未設的 signal 維持 no-op。匯出的 resource 帶 process id、執行檔名稱與 Go runtime，絕不含命令列。Server span 帶有請求的 query string（`url.query`）；每個 span attribute 值最多 2048 個字元，超出即截斷，可用 `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` 或 `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` 另行設定。Telemetry 在關機時於與 HTTP drain 相同的寬限期內 flush。
 
 ### 上游 basic auth
 
@@ -267,7 +267,7 @@ env:
 
 `pkg/kubegraph.Engine` 執行與 server 相同的 parse → build → project → serialise 流程但不經 HTTP，然而它**不套用預設的建圖期限**，也不套用 server 的任何請求上限（`--build-timeout`、`--max-inflight-builds`、`--max-window` 都位於 HTTP 層）。`Build*` 呼叫會執行到它的 context 允許為止，因此請傳入帶期限的 context（`context.WithTimeout`），並自行限制並行度。`Options.APITimeout` 只約束建圖內的 retention 探針。parser 的上限——每個 selector 參數最多 100 個相異值、root 的 chunk 上限——在 process 內同樣適用。
 
-import 本 module 會把你自己的依賴下限抬高到它的 `go.mod`（`go 1.27.1`、`prometheus/client_golang` v1.25、`go.opentelemetry.io/otel` v1.47、`k8s.io/*` v0.37），`pkg/` 在 Go 1.27.1 上建置與測試。如果你會連結 `pkg/route`，請明確把 `istio.io/api` 降到 `istio.io/istio` 所依據的 pseudo-version（`go get istio.io/api@v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80`）：minimum-version selection 會保留你的 module 原本要求的 v1.32.x，而 `istio.io/istio` 無法與它一起編譯。如果你的程式自己呼叫 Prometheus 的 `v1.API`，請注意 `client_golang` v1.25 讓 `Query`、`QueryRange`、`LabelNames`、`LabelValues`、`Series` 多回傳一個 `Infos`——詳見 [`docs/BREAKING.md`](docs/BREAKING.md)。
+import 本 module 會把你自己的依賴下限抬高到它的 `go.mod`（`go 1.27.1`、`prometheus/client_golang` v1.25、`go.opentelemetry.io/otel` v1.48、`k8s.io/*` v0.37），`pkg/` 在 Go 1.27.1 上建置與測試。如果你會連結 `pkg/route`，請明確把 `istio.io/api` 降到 `istio.io/istio` 所依據的 pseudo-version（`go get istio.io/api@v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80`）：minimum-version selection 會保留你的 module 原本要求的 v1.32.x，而 `istio.io/istio` 無法與它一起編譯。如果你的程式自己呼叫 Prometheus 的 `v1.API`，請注意 `client_golang` v1.25 讓 `Query`、`QueryRange`、`LabelNames`、`LabelValues`、`Series` 多回傳一個 `Infos`——詳見 [`docs/BREAKING.md`](docs/BREAKING.md)。
 
 有三個查詢不需跑 graph build。`build.ResolvePodApplication` 解析單一 pod 的 ArgoCD Application；`build.ResolvePodApplications` 以一到三 round 的 query 解析同一 cluster 最多 1600 個 pod 的 Application。`build.ResolveNodePodUsage` 回傳某個 node 在指定時間範圍內跑過的每個 pod 及其 CPU、記憶體與網路趨勢，外加 node 本身 root cgroup 的 CPU、記憶體與逐一 interface 的網路流量；資料經由 `promql.Router` 的 range query 從 cAdvisor 讀取；設定 `ResolveApplications` 時另外附上每個 pod 的 ArgoCD Application，上游出錯時降級為空值。三者都沒有 HTTP route。Application 查詢見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)，node usage 的請求欄位與錯誤見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)，所需的 cAdvisor 標籤見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)。
 
