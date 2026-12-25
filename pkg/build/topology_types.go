@@ -182,14 +182,6 @@ type Topology struct {
 	// identity's RAW component. Nil for an estate that stamps no az/env pair.
 	ClusterIdentities map[string]graph.ClusterIdentity
 
-	// NamespaceMetadata and ApplicationMetadata are the group-metadata indexes
-	// of one application-metadata read, keyed the way the built graph stores
-	// them. Nil when the metric was unset or its vector was not read; an
-	// empty map means the read contributed nothing. An entry exists only when
-	// at least one of its fields resolved.
-	NamespaceMetadata   map[graph.NamespaceRef]graph.NamespaceMeta
-	ApplicationMetadata map[graph.ApplicationRef]graph.ApplicationMeta
-
 	// clusters is the resolver that composed those identities. Carried so the
 	// service-graph reader resolves the trace `cluster` label and the route
 	// store's cluster names through the SAME table — a second resolver could
@@ -205,12 +197,6 @@ type Topology struct {
 	// alertWindow is the build window, against which each ALERTS last-sample
 	// time is bounded. Zero for a hand-built Topology, which skips the bound.
 	alertWindow alertWindow
-
-	// appMetadataMissing lists, in field order, the application-metadata
-	// fields whose configured label no row of this build carried. Empty when
-	// the metric is unset, the read degraded, or it returned no row. The
-	// Builder turns each newly-missing field into one Warn per process.
-	appMetadataMissing []missingAppLabel
 }
 
 // topologyVectors groups the raw result vectors of the topology fan-out. It
@@ -249,13 +235,6 @@ type topologyVectors struct {
 	ReplicaSetAnnotations  model.Vector
 	JobAnnotations         model.Vector
 	CronJobAnnotations     model.Vector
-	// AppMetadata is the operator-named application-metadata metric, already evaluated as
-	// tlast_over_time. Nil means the metric was not read (unset, unserved, or
-	// the /v1/graph leg degraded). AppMetadataSource is the label binding; a
-	// nil source ignores AppMetadata, which is how an unset metric stays
-	// byte-identical.
-	AppMetadata       model.Vector
-	AppMetadataSource *promql.AppMetadataSource
 	// JobAnnotationsDegraded records that the kube_job_annotations leg came back
 	// empty BECAUSE THE QUERY FAILED, as opposed to genuinely matching nothing.
 	// resolvePodApplications needs the two told apart: its Job → CronJob hop is

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -31,13 +30,6 @@ type Builder struct {
 	opts    Options
 	metrics Metrics
 	clk     clock.Clock
-
-	// appMetadataWarned holds, per field, whether the missing-label Warn was
-	// already emitted by this Builder. The server builds one Builder per
-	// process, so this is once per process there; an embedder gets one per
-	// kubegraph.Engine. It is per Builder, never a package global, so a test
-	// order or a second Engine with another label binding cannot silence it.
-	appMetadataWarned [appFieldCount]atomic.Bool
 }
 
 // New constructs a Builder. clk may be nil (falls back to clock.System); m may
@@ -133,7 +125,6 @@ func (b *Builder) Build(ctx context.Context, window time.Duration, end time.Time
 	if err != nil {
 		return nil, classifyReadError(ctx, span, "topology read failed", err)
 	}
-	b.warnMissingAppMetadataLabels(ctx, topology)
 
 	// Outside-retention check: zero pods + healthy upstream ⇒ retention miss.
 	// Only meaningful for an UNFILTERED build. With any selector-level filter
@@ -464,7 +455,6 @@ func (b *Builder) buildStorage(ctx context.Context, window time.Duration, end ti
 	if err != nil {
 		return nil, classifyReadError(ctx, span, "topology read failed", err)
 	}
-	b.warnMissingAppMetadataLabels(ctx, topology)
 
 	nodes, edges := run.assemble(topology)
 	// Same "bake before freeze" point as Build: the overlay must reach this
@@ -532,23 +522,19 @@ func (p topologyPlan) run() planRun {
 }
 
 // freeze bakes the per-node attributes that need the assembled node set
-// (alerts, then the status fold) and freezes the graph, then attaches the
-// table and group metadata the parse produced. Every build path ends here, so
-// the overlay and the groups reach every endpoint identically.
+// (alerts, then the status fold), freezes the graph and attaches the identity
+// table the parse produced. Every build path ends here, so the overlay reaches
+// every endpoint identically.
 //
 // The identity table is what lets the projection-level `cluster` filter recover
 // each identity's RAW component — the value the request carries and the
 // upstream matcher selected on; nil for an unstamped estate, which degrades the
-// lookup to the pre-identity comparison. The two group maps are not node
-// attributes: nil when the application-metadata metric is unset or its vector
-// was not read, in which case cytoscape omits the fields.
+// lookup to the pre-identity comparison.
 func (b *Builder) freeze(ctx context.Context, topology Topology, nodes []graph.GraphNode, edges []*graph.Edge) *graph.Graph {
 	attachAlerts(ctx, nodes, topology)
 	attachStatus(nodes)
 	g := graph.NewGraph(nodes, edges, b.clk.Now().UTC())
 	g.ClusterIdentities = topology.ClusterIdentities
-	g.NamespaceMetadata = topology.NamespaceMetadata
-	g.ApplicationMetadata = topology.ApplicationMetadata
 	return g
 }
 

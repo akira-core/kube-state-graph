@@ -452,3 +452,72 @@ func (s *nodePodUsageSuite) TestUnobservedNode() {
 	_, err := build.ResolveNodePodUsage(s.T().Context(), s.router, s.request("worker-nowhere"))
 	s.Require().ErrorIs(err, build.ErrNodeNotObserved)
 }
+
+// ArgoCD Applications through the controller-annotation chain, beside the
+// usage: a Deployment pod (ReplicaSet collapsed to its Deployment), a CronJob
+// pod that left mid-range (its Job carries no annotation of its own), a Job
+// pod that left mid-range with its Job's own tracking-id ending with it, and an
+// ownerless pod. The opt-in and a direct ResolvePodApplications call on the
+// same data must agree.
+func (s *nodePodUsageSuite) TestApplications() {
+	from, left := usageStart.Add(-5*time.Minute), usageStart.Add(10*time.Minute)
+	var b strings.Builder
+	node := `node="worker-app"`
+	for _, p := range []struct {
+		pod, uid string
+		until    time.Time
+	}{{"web-abc", "u-w", usageEnd}, {"cron-1", "u-c", left}, {"job-1", "u-j", left}, {"solo-1", "u-s", usageEnd}} {
+		labels := node + `,namespace="shop",pod="` + p.pod + `"`
+		gauge(&b, "kube_pod_info", labels+`,uid="`+p.uid+`",host_network="false"`, 1, from, p.until)
+		counter(&b, "container_cpu_usage_seconds_total", labels+`,container="app",id="/`+p.uid+`/app"`, 0.5, 0, from, p.until)
+	}
+	gauge(&b, "kube_pod_owner", `namespace="shop",pod="web-abc",owner_kind="ReplicaSet",owner_name="web-7d9",owner_is_controller="true"`, 1, from, usageEnd)
+	gauge(&b, "kube_pod_owner", `namespace="shop",pod="cron-1",owner_kind="Job",owner_name="nightly-29000",owner_is_controller="true"`, 1, from, left)
+	gauge(&b, "kube_replicaset_owner", `namespace="shop",replicaset="web-7d9",owner_kind="Deployment",owner_name="web",owner_is_controller="true"`, 1, from, usageEnd)
+	gauge(&b, "kube_deployment_annotations", `namespace="shop",deployment="web",annotation_argocd_argoproj_io_tracking_id="web-app:apps/Deployment:shop/web"`, 1, from, usageEnd)
+	gauge(&b, "kube_job_owner", `namespace="shop",job_name="nightly-29000",owner_kind="CronJob",owner_name="nightly",owner_is_controller="true"`, 1, from, left)
+	gauge(&b, "kube_job_annotations", `namespace="shop",job_name="other-job",annotation_argocd_argoproj_io_tracking_id="other-app"`, 1, from, usageEnd)
+	gauge(&b, "kube_pod_owner", `namespace="shop",pod="job-1",owner_kind="Job",owner_name="own-job",owner_is_controller="true"`, 1, from, left)
+	gauge(&b, "kube_job_annotations", `namespace="shop",job_name="own-job",annotation_argocd_argoproj_io_tracking_id="job-app:batch/Job:shop/own-job"`, 1, from, left)
+	gauge(&b, "kube_job_owner", `namespace="shop",job_name="own-job",owner_kind="CronJob",owner_name="nightly",owner_is_controller="true"`, 1, from, left)
+	gauge(&b, "kube_cronjob_annotations", `namespace="shop",cronjob="nightly",annotation_argocd_argoproj_io_tracking_id="batch-app:batch/CronJob:shop/nightly"`, 1, from, usageEnd)
+	s.ingest(&b,
+		`last_over_time(kube_pod_info{node="worker-app",pod="cron-1"}[1h])`,
+		`last_over_time(kube_pod_owner{pod="cron-1"}[1h])`,
+		`last_over_time(kube_job_owner{job_name="nightly-29000"}[1h])`,
+		`last_over_time(kube_job_annotations{job_name="own-job"}[1h])`,
+		`last_over_time(kube_pod_owner{pod="job-1"}[1h])`,
+		`kube_pod_owner{pod="web-abc"}`,
+		`kube_replicaset_owner{replicaset="web-7d9"}`,
+		`kube_deployment_annotations{deployment="web"}`,
+		`kube_job_annotations{job_name="other-job"}`,
+		`kube_cronjob_annotations{cronjob="nightly"}`,
+		`container_cpu_usage_seconds_total{node="worker-app",pod="solo-1"}`,
+	)
+	want := map[string]string{"web-abc": "web-app", "cron-1": "batch-app", "job-1": "job-app", "solo-1": ""}
+
+	req := s.request("worker-app")
+	req.ResolveApplications = true
+	got, err := build.ResolveNodePodUsage(s.T().Context(), s.router, req)
+	s.Require().NoError(err)
+	s.False(got.ApplicationsDegraded)
+	s.Require().Len(got.Pods, 4)
+	apps := map[string]string{}
+	pairs := make([]promql.NamePair, 0, len(got.Pods))
+	for _, p := range got.Pods {
+		apps[p.Pod] = p.Application
+		pairs = append(pairs, promql.NamePair{Namespace: p.Namespace, Name: p.Pod})
+	}
+	s.Equal(want, apps)
+
+	direct, err := build.ResolvePodApplications(s.T().Context(), s.router, build.PodApplicationsRequest{
+		Cluster: "c1", AZ: "zone-a", Env: "prod", Pods: pairs,
+		At: usageEnd, Window: usageEnd.Sub(usageStart) + got.Lookback,
+	})
+	s.Require().NoError(err)
+	s.Equal(map[promql.NamePair]string{
+		{Namespace: "shop", Name: "web-abc"}: "web-app",
+		{Namespace: "shop", Name: "cron-1"}:  "batch-app",
+		{Namespace: "shop", Name: "job-1"}:   "job-app",
+	}, direct)
+}

@@ -35,11 +35,6 @@ const (
 	// not issued, and no node carries `data.alerts`. Requiring it would break
 	// every backends file written before the overlay existed.
 	FamilyAlerts Family = "alerts"
-	// FamilyAppMeta is the operator-named application-metadata metric.
-	// It is OPTIONAL, like FamilyAlerts: a table serving it on no backend is
-	// valid, and the feature stays off until a metric is configured and a
-	// backend serves the family.
-	FamilyAppMeta Family = "appmeta"
 )
 
 // Families lists every declared family in a fixed order. It is the set a
@@ -47,7 +42,7 @@ const (
 // SingleBackendTable serves in full.
 //
 // It is NOT the set a table must cover — that is requiredFamilies. The two
-// differ by exactly FamilyAlerts and FamilyAppMeta.
+// differ by exactly FamilyAlerts.
 var Families = []Family{
 	FamilyKSM,
 	FamilyKubelet,
@@ -55,7 +50,6 @@ var Families = []Family{
 	FamilyServiceGraph,
 	FamilyProbe,
 	FamilyAlerts,
-	FamilyAppMeta,
 }
 
 // requiredFamilies is the subset of Families a routing table MUST cover. A
@@ -63,8 +57,8 @@ var Families = []Family{
 // queries would have nowhere to go and the resulting empty vector is
 // indistinguishable from a genuinely empty estate.
 //
-// FamilyAlerts and FamilyAppMeta are deliberately absent: an unserved
-// optional family is the documented normal state, not a misconfiguration.
+// FamilyAlerts is deliberately absent: an unserved optional family is the
+// documented normal state, not a misconfiguration.
 
 var requiredFamilies = []Family{
 	FamilyKSM,
@@ -174,9 +168,6 @@ var queryFamily = map[Query]Family{
 
 	// Alert overlay.
 	QAlerts: FamilyAlerts,
-
-	// Application metadata. The logical query name, not the configured metric.
-	QAppMetadata: FamilyAppMeta,
 }
 
 // FamilyOf returns the family query q belongs to. The bool reports whether q

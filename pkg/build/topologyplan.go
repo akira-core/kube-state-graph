@@ -38,8 +38,8 @@ type topologyLeg struct {
 // per plan, which of the legs below actually launch; a family a plan does not
 // launch here has no topologyVectors slot written until its own second wave
 // runs (or stays nil if its scope came out empty).
-func topologyLegs(v *topologyVectors, src *promql.AppMetadataSource) []topologyLeg {
-	legs := []topologyLeg{
+func topologyLegs(v *topologyVectors) []topologyLeg {
+	return []topologyLeg{
 		{query: promql.QPodInfo, dst: &v.Pod},
 		{query: promql.QNodeInfo, dst: &v.Node},
 		{query: promql.QNodeAddresses, dst: &v.Addr},
@@ -96,15 +96,6 @@ func topologyLegs(v *topologyVectors, src *promql.AppMetadataSource) []topologyL
 		{query: promql.QKubeletVolumeUsedBytes, dst: &v.KubeletVolumeUsed, optional: true},
 		{query: promql.QKubeletVolumeCapacityBytes, dst: &v.KubeletVolumeCapacity, optional: true},
 	}
-	// The application-metadata leg exists only when the operator named a
-	// metric. An unset source leaves the fan-out — and therefore every body —
-	// byte-identical. /v1/storage-graph skips it (storageSkippedLegs): that
-	// endpoint reads the metric through the namespace-restricted wave, never
-	// as this unscoped first-wave leg.
-	if src != nil {
-		legs = append(legs, topologyLeg{query: promql.QAppMetadata, dst: &v.AppMetadata, optional: true})
-	}
-	return legs
 }
 
 // topologyPlan is the endpoint-dependent part of a topology read: which
@@ -167,8 +158,7 @@ type topologyPlan struct {
 	// restriction ignores them: an application root is workload-side, and the
 	// projection ANDs it with the storage roots.
 	applicationRoots []string
-	// failClosed makes a query error of every family but the two optional ones
-	// (ALERTS and the application-metadata metric) fail the build,
+	// failClosed makes a query error of every family but ALERTS fail the build,
 	// whatever error class /v1/graph gives that family. The storage body's
 	// subject IS the Harvest and kubelet data /v1/graph treats as optional
 	// decoration, so a silently missing family would render as a smaller,
@@ -230,10 +220,8 @@ func (p topologyPlan) readsK8sWorkload() bool {
 
 // failsClosed reports whether a query error of q must fail this build even
 // though its family's default class would degrade. ALERTS is the one
-// exception here: it only feeds data.alerts and the status fold, and coupling
-// the storage view to the alert store's availability would buy nothing. The
-// application-metadata metric degrades on every plan too, but through its own
-// classifier (settleAppMetadataRead), not through this predicate.
+// exception: it only feeds data.alerts and the status fold, and coupling the
+// storage view to the alert store's availability would buy nothing.
 func (p topologyPlan) failsClosed(q promql.Query) bool {
 	return p.failClosed && q != promql.QAlerts
 }
@@ -253,9 +241,6 @@ var storageSkippedLegs = map[promql.Query]bool{
 	promql.QEndpointSliceEndpoints: true,
 	promql.QEndpointSliceLabels:    true,
 	promql.QServiceAnnotations:     true,
-	// The unscoped graph leg. Storage reads this family from the loaded
-	// namespaces (readScopedAppMetadata), so the first-wave copy must not run.
-	promql.QAppMetadata: true,
 }
 
 // k8sSkippedLegs are the families a Kubernetes-only body cannot carry: every
@@ -266,7 +251,7 @@ var storageSkippedLegs = map[promql.Query]bool{
 // (the parity control).
 var k8sSkippedLegs = func() map[promql.Query]bool {
 	skip := maps.Clone(storageSkippedLegs)
-	for _, l := range topologyLegs(&topologyVectors{}, nil) {
+	for _, l := range topologyLegs(&topologyVectors{}) {
 		if fam, _ := promql.FamilyOf(l.query); fam == promql.FamilyHarvest {
 			skip[l.query] = true
 		}
@@ -737,9 +722,7 @@ func tallySeries(legs []topologyLeg, plan topologyPlan, v *topologyVectors) map[
 		// through the scoped writer, so it is tallied from ScopeIssued rather
 		// than from the beside-seed bit. ExtraSeriesCount adds a read that
 		// landed in a local vector. Families a later target loop owns are
-		// overwritten there with the same sum. A degraded application-metadata
-		// read on a by-reference plan never marks its family issued, so it is
-		// absent here; /v1/graph's first-wave leg is tallied present-and-zero.
+		// overwritten there with the same sum.
 		if plan.issuesFirstWave(l.query) || plan.issuesBesideSeed(l.query) || v.ScopeIssued[l.query] {
 			raw[string(l.query)] = len(*l.dst) + v.ExtraSeriesCount[l.query]
 		}

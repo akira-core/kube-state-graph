@@ -104,7 +104,7 @@ service-graph 系列**每次請求都完整讀取**：其 `cluster` label 常缺
 
 只畫 root 觸及的部分：pod 在它本身是 root 或跑在 root node 上時才畫；claim 在被已畫出的 pod 掛載時才畫（沒被掛載的 claim 永遠不畫）；node 在已畫出的 pod 跑在其上或它本身是 root 時才畫。共用 claim 的其他掛載者會被讀取——因此 claim 帶有與 `/v1/graph` 相同的 `data.application`——但不會被畫出。沒有任何系列指名的 root 不會出現，沒有匹配的請求回空 `200`。
 
-body 帶 `pod`、`node`、`pvc` 節點、`pod-to-node` 與 `pod-mounts-pvc` 邊，以及 `cluster`／`namespace`／`application`／`controller` 群組，屬性與 `/v1/storage-graph` 所給相同（`data.owner`、`data.application`、`data.ready_status`、`data.usage`、`data.storageclass`、`data.alerts`、`data.status`，以及群組的 `namespace_owner`／`deployed_by`）；沒有 `data.containers`、`data.qos`，也沒有 PVC 的 `labels.aggr`／`labels.svm`。建圖與 `/v1/storage-graph` 一樣 fail closed（除 `ALERTS` 外任何 family 失敗皆為 `502 upstream query failed: <family>`），root 集合超過 query 上限則在發出任何 query 之前回 `400 invalid_scope`。在 process 內請用 `kubegraph.Engine.BuildK8sFromValues`。
+body 帶 `pod`、`node`、`pvc` 節點、`pod-to-node` 與 `pod-mounts-pvc` 邊，以及 `cluster`／`namespace`／`application`／`controller` 群組，屬性與 `/v1/storage-graph` 所給相同（`data.owner`、`data.application`、`data.ready_status`、`data.usage`、`data.storageclass`、`data.alerts`、`data.status`）；沒有 `data.containers`、`data.qos`，也沒有 PVC 的 `labels.aggr`／`labels.svm`。建圖與 `/v1/storage-graph` 一樣 fail closed（除 `ALERTS` 外任何 family 失敗皆為 `502 upstream query failed: <family>`），root 集合超過 query 上限則在發出任何 query 之前回 `400 invalid_scope`。在 process 內請用 `kubegraph.Engine.BuildK8sFromValues`。
 
 ## 上游指標
 
@@ -242,8 +242,6 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 | `--log-level` | `KSG_LOG_LEVEL` | `info` | `debug \| info \| warn \| error`。同樣適用於 OTLP log pipeline：低於此等級的紀錄兩邊 sink 都收不到。 |
 | `--az-label` | `KSG_AZ_LABEL` | `az` | `?az=` 參數比對的上游 label。請求參數名稱固定不變，只有 label 綁定會改；必須是合法 PromQL label name 且與 `--env-label` 不同。 |
 | `--env-label` | `KSG_ENV_LABEL` | `env` | `?env=` 參數比對的上游 label。 |
-| `--app-metadata-metric` | `KSG_APP_METADATA_METRIC` | （空） | 選用的 application-metadata 指標名稱（只提供 namespace 與 Application 群組中繼資料）（routing family `appmeta`）。空白代表關閉：不發出查詢，回應內容與未啟用時逐 byte 相同。已設定指標但沒有 backend 服務 `appmeta` 時，啟動會記一則 Warn，行為與未設定相同。 |
-| `--app-metadata-labels` | `KSG_APP_METADATA_LABELS` | （空） | 逗號分隔的 `field=label` 覆寫。欄位：`app`（預設 `argocd_app`）、`user`（`user`）、`ns_owner`（`owner`）、`namespace`（`namespace`）、`deploy_time`（`deploy_time`）、`ns_group`（`namespace_group`）、`ns_group_owner`（`namespace_group_owner`）、`ns_alias`（`namespace_alias`）。省略的欄位保留預設。必須同時設定 `--app-metadata-metric`。`cluster` 固定讀 label `cluster`；az/env 沿用 `--az-label` / `--env-label`。 |
 | — | `KSG_PROM_USERNAME` | （空） | 上游 VictoriaMetrics endpoint 的 HTTP Basic Auth 使用者名稱。**僅環境變數、沒有旗標**，因為帶憑證的旗標會經由 `ps` 與容器 spec 洩漏。必須與 `KSG_PROM_PASSWORD` 一起設定。 |
 | — | `KSG_PROM_PASSWORD` | （空） | 上游的 HTTP Basic Auth 密碼。僅環境變數，與 `KSG_PROM_USERNAME` 成對——只設其中一個會使啟動失敗。輪替需重啟（無熱重載）；更動 Deployment 中由 Secret 供應的環境變數本來就會觸發 rollout。 |
 
@@ -271,7 +269,7 @@ env:
 
 import 本 module 會把你自己的依賴下限抬高到它的 `go.mod`（`go 1.27.1`、`prometheus/client_golang` v1.25、`go.opentelemetry.io/otel` v1.47、`k8s.io/*` v0.37），`pkg/` 在 Go 1.27.1 上建置與測試。如果你會連結 `pkg/route`，請明確把 `istio.io/api` 降到 `istio.io/istio` 所依據的 pseudo-version（`go get istio.io/api@v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80`）：minimum-version selection 會保留你的 module 原本要求的 v1.32.x，而 `istio.io/istio` 無法與它一起編譯。如果你的程式自己呼叫 Prometheus 的 `v1.API`，請注意 `client_golang` v1.25 讓 `Query`、`QueryRange`、`LabelNames`、`LabelValues`、`Series` 多回傳一個 `Infos`——詳見 [`docs/BREAKING.md`](docs/BREAKING.md)。
 
-有兩個查詢不需跑 graph build。`build.ResolvePodApplication` 解析單一 pod 的 ArgoCD Application。`build.ResolveNodePodUsage` 回傳某個 node 在指定時間範圍內跑過的每個 pod 及其 CPU、記憶體與網路趨勢，外加 node 本身 root cgroup 的 CPU、記憶體與逐一 interface 的網路流量；資料經由 `promql.Router` 的 range query 從 cAdvisor 讀取。兩者都沒有 HTTP route。請求欄位與錯誤見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)，所需的 cAdvisor 標籤見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)。
+有三個查詢不需跑 graph build。`build.ResolvePodApplication` 解析單一 pod 的 ArgoCD Application；`build.ResolvePodApplications` 以一到三 round 的 query 解析同一 cluster 最多 1600 個 pod 的 Application。`build.ResolveNodePodUsage` 回傳某個 node 在指定時間範圍內跑過的每個 pod 及其 CPU、記憶體與網路趨勢，外加 node 本身 root cgroup 的 CPU、記憶體與逐一 interface 的網路流量；資料經由 `promql.Router` 的 range query 從 cAdvisor 讀取；設定 `ResolveApplications` 時另外附上每個 pod 的 ArgoCD Application，上游出錯時降級為空值。三者都沒有 HTTP route。Application 查詢見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)，node usage 的請求欄位與錯誤見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)，所需的 cAdvisor 標籤見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)。
 
 ## 文件
 

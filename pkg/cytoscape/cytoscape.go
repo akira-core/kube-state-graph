@@ -15,7 +15,6 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/akira-core/kube-state-graph/pkg/graph"
 )
@@ -64,20 +63,7 @@ type NodeData struct {
 	Perf         *PerfDTO          `json:"perf,omitempty"`
 	Alerts       []AlertDTO        `json:"alerts,omitempty"`
 	Status       string            `json:"status,omitempty"`
-	// NamespaceOwner, NamespaceGroup, NamespaceGroupOwner and NamespaceAlias
-	// are set only on a synthesised namespace group, from the
-	// application-metadata metric. Each is omitted when that pick did not
-	// resolve, and none is set on any other node.
-	NamespaceOwner      string `json:"namespace_owner,omitempty"`
-	NamespaceGroup      string `json:"namespace_group,omitempty"`
-	NamespaceGroupOwner string `json:"namespace_group_owner,omitempty"`
-	NamespaceAlias      string `json:"namespace_alias,omitempty"`
-	// DeployedBy and DeployedAt are set only on a synthesised application
-	// group. DeployedAt is RFC 3339 UTC with whole seconds, omitted when the
-	// deploy time did not resolve.
-	DeployedBy string            `json:"deployed_by,omitempty"`
-	DeployedAt string            `json:"deployed_at,omitempty"`
-	Labels     map[string]string `json:"labels"`
+	Labels       map[string]string `json:"labels"`
 }
 
 // HardwareDTO is the wire form of graph.Hardware. Every field is omitted when
@@ -414,9 +400,6 @@ func sortedGroups[K comparable](seen map[K]struct{}, id func(K) string) []group[
 // Serialise renders a projected view into the deterministic Cytoscape body.
 // The view supplies the in-scope nodes and edges; the response `clusters` field
 // is derived from the clusters actually present in that view (see below).
-//
-// Serialise looks namespace and application groups up in g's metadata maps.
-// A nil graph, or nil maps, leaves both fields omitted.
 func Serialise(g *graph.Graph, view graph.View) Body {
 	body := Body{
 		APIVersion: APIVersion,
@@ -492,23 +475,13 @@ func Serialise(g *graph.Graph, view graph.View) Body {
 	}
 	for _, grp := range sortedGroups(nsSeen, func(k nsKey) string { return namespaceParentID(k.cluster, k.ns) }) {
 		k := grp.key
-		n := groupNode(grp.id, k.ns, nodeTypeNamespace, clusterParentID(k.cluster))
-		meta := namespaceMeta(g, k.cluster, k.ns)
-		n.Data.NamespaceOwner = meta.Owner
-		n.Data.NamespaceGroup = meta.Group
-		n.Data.NamespaceGroupOwner = meta.GroupOwner
-		n.Data.NamespaceAlias = meta.Alias
-		body.Elements.Nodes = append(body.Elements.Nodes, n)
+		body.Elements.Nodes = append(body.Elements.Nodes, groupNode(
+			grp.id, k.ns, nodeTypeNamespace, clusterParentID(k.cluster)))
 	}
 	for _, grp := range sortedGroups(appSeen, func(k appKey) string { return applicationParentID(k.cluster, k.ns, k.app) }) {
 		k := grp.key
-		n := groupNode(grp.id, k.app, nodeTypeApplication, namespaceParentID(k.cluster, k.ns))
-		appMeta := applicationMeta(g, k.cluster, k.ns, k.app)
-		n.Data.DeployedBy = appMeta.DeployedBy
-		if !appMeta.DeployedAt.IsZero() {
-			n.Data.DeployedAt = appMeta.DeployedAt.UTC().Format(time.RFC3339)
-		}
-		body.Elements.Nodes = append(body.Elements.Nodes, n)
+		body.Elements.Nodes = append(body.Elements.Nodes, groupNode(
+			grp.id, k.app, nodeTypeApplication, namespaceParentID(k.cluster, k.ns)))
 	}
 	for _, grp := range sortedGroups(ctrlSeen, func(k ctrlKey) string {
 		return controllerParentID(k.cluster, k.ns, k.app, k.kind, k.name)
@@ -560,24 +533,6 @@ func Serialise(g *graph.Graph, view graph.View) Body {
 		})
 	}
 	return body
-}
-
-// namespaceMeta is the metric record of one namespace group. A nil graph or a
-// missing entry is the zero record, and omitempty drops each empty field.
-func namespaceMeta(g *graph.Graph, cluster, ns string) graph.NamespaceMeta {
-	if g == nil {
-		return graph.NamespaceMeta{}
-	}
-	return g.NamespaceMetadata[graph.NamespaceRef{Cluster: cluster, Namespace: ns}]
-}
-
-// applicationMeta is the metric record of one application group. A nil graph
-// or a missing entry is the zero record.
-func applicationMeta(g *graph.Graph, cluster, ns, app string) graph.ApplicationMeta {
-	if g == nil {
-		return graph.ApplicationMeta{}
-	}
-	return g.ApplicationMetadata[graph.ApplicationRef{Cluster: cluster, Namespace: ns, Application: app}]
 }
 
 // groupNode builds a synthetic compound group node DTO (labels {}, no ipaddress).

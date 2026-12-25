@@ -384,7 +384,7 @@ func TestQueryRange_ClientSeesTheFixedName(t *testing.T) {
 // the kubelet store only.
 func TestQueryRange_FollowsTheKubeletFamily(t *testing.T) {
 	tbl, err := NewTable([]Backend{
-		be("ksm", "http://vm-ksm:8428", []Family{FamilyKSM, FamilyHarvest, FamilyServiceGraph, FamilyProbe, FamilyAlerts, FamilyAppMeta}),
+		be("ksm", "http://vm-ksm:8428", []Family{FamilyKSM, FamilyHarvest, FamilyServiceGraph, FamilyProbe, FamilyAlerts}),
 		be("kubelet", "http://vm-kubelet:8428", []Family{FamilyKubelet}),
 	})
 	require.NoError(t, err)

@@ -82,8 +82,8 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   **(4) The `client_dns_answers` dimension is REQUIRED**: its IPs
   select the ingress cluster and feed the ClickHouse IP 3-hop; no parseable IP
   ⇒ the engine is NEVER consulted (prescan skip, no store read, distinct
-  `route_engine_no_ip` reason) — config_only mode and `LoadConfigWindow` were
-  removed. **(4b) Ingress-cluster selection** (`pickIngressCluster` — a
+  `route_engine_no_ip` reason).
+  **(4b) Ingress-cluster selection** (`pickIngressCluster` — a
   pure function in `pkg/route`): per IP, the store probe
   `ClustersWithIngressIP` (the store's ONLY cross-cluster read) yields the
   candidate clusters G; F = G ∩ caller's family (`build.ClusterFamilyKey`,
@@ -94,7 +94,7 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   `route_engine_no_ingress` / `route_engine_ambiguous_ingress_cluster`;
   `RouteRequest.CallerCluster` feeds ONLY the family key + tie-break, and
   `RouteDestination.Cluster` carries the locked cluster the parse anchors on.
-  **Work sharing** (change `route-engine-memo-and-cache`). Within a build `at`
+  **Work sharing**. Within a build `at`
   is constant, so three stages are pure functions many keys share, and all
   three are **memoised per build**: when the resolver implements the optional
   `build.BuildScopedRouteResolver` upgrade (`RouteResolver` +
@@ -113,8 +113,8 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   **bounded result cache** (`resultCache`: LRU, 4096 entries, 60 s TTL, keyed
   by every `RouteRequest` field with `at` in ms) of successful answers only,
   with concurrent identical misses coalesced under the same never-share-a-failure
-  rule; the old "`*Resolver` stays stateless" rule is relaxed because a size
-  bound and a TTL answer its leak concern. Its one staleness source is a late
+  rule; the size
+  bound and the TTL keep it from leaking. Its one staleness source is a late
   store write at or before an already-answered instant, bounded by the TTL.
   The `*Resolver` also holds the **process-wide engine limit**: every
   translation and every `router_check_tool` run, across all builds, holds one
@@ -157,8 +157,7 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   names no registry Service and correctly stays external. One
   `store.VSDestHosts` serves both the reader and the snapshot, and
   `ParseBackendHost` requires exactly two leading labels;
-  bare `spec.gateways` names bind same-namespace gateways — see design
-  "production reader compatibility"),
+  bare `spec.gateways` names bind same-namespace gateways),
   translates that one gateway's scoped config via
   in-process istiod (`ConfigGenerator`, no istiod pod, no Kubernetes client —
   see the client-go rule) and matches with the native `router_check_tool`
@@ -222,7 +221,7 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   hit the resolver ALSO recovers the ingress LB Service identity of the
   destination IPs via the same as-of dedup (shared core
   `ingressServiceIdentity` in `pkg/route/ingresslb.go`; zero new store
-  reads) into two new `RouteDestination` fields `IngressNamespace` /
+  reads) into the `RouteDestination` fields `IngressNamespace` /
   `IngressService` — empty on ambiguous/incomplete identity, which NEVER
   demotes the hit (the LB fallback mirrors its own identity into them for
   uniformity). When populated AND every chain precondition holds, the parse
@@ -255,9 +254,9 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   identity ≠ backend identity, locked cluster holds the ingress Service in
   topology, non-empty locked-cluster endpoint set — are checked **purely
   before any materialisation** (`resolveRouteChain` in
-  `pkg/build/servicegraph.go`), so every degrade falls back to today's
+  `pkg/build/servicegraph.go`), so every degrade falls back to the
   direct-edge shape with zero stray nodes/edges, logged at Debug only
-  (`route_chain_degraded`, never counted in the external-fallback reasons —
+  ("route chain degraded to direct edge" with `chain_degrade_reason`, never counted in the external-fallback reasons —
   no external node is produced). A backend topology miss stays the existing
   `route_engine_dest_cluster_lacks_service` external path with the ingress
   never materialised (backend resolves first). Synthesized edges carry
@@ -265,7 +264,7 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   cluster), accumulate in `sgResolver.routeChainEdges`, and dedupe
   **traced-edge-wins** against the parse's `(src, tgt)` pairs (a
   trace-derived `pod-calls-service` edge for the pair is emitted and the
-  synthesized hop skipped). No new engine outcome or PromQL change.
+  synthesized hop skipped).
   **(6) Containment** (dependency hygiene, distinct from the client-go
   rule): `pkg/build` declares only the `RouteResolver` interface and MUST NOT
   import `pkg/route`; only `cmd/` (or an opting-in embedder) links the engine,

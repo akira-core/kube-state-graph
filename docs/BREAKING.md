@@ -1,3 +1,43 @@
+# BREAKING — the application-metadata metric is removed
+
+*Change: `remove-app-metadata`.*
+
+**What changed.** The optional application-metadata metric is gone. `--app-metadata-metric` and `--app-metadata-labels` are removed, so passing either stops startup with `flag provided but not defined`. `KSG_APP_METADATA_METRIC` and `KSG_APP_METADATA_LABELS` are no longer read: a server configured only through them starts normally and, with no log line, stops returning the data they produced.
+
+**Response fields.** The six group fields the metric filled are gone: `data.namespace_owner`, `data.namespace_group`, `data.namespace_group_owner` and `data.namespace_alias` on `namespace` groups, and `data.deployed_by` and `data.deployed_at` on `application` groups, on `/v1/graph`, `/v1/storage-graph` and `/v1/k8s-graph`. Every body equals the one the previous release produced with the metric unset. These are response-field removals inside v1: all six were `omitempty` and absent unless an operator configured the metric. `data.application` and the `application` groups are unaffected, because they come from the ArgoCD tracking-id annotations. `ALERTS` is again the only query whose upstream error does not fail a storage or k8s build.
+
+**Routing table.** The `appmeta` upstream query family is removed, leaving six. A table that names it is rejected with `unknown family "appmeta"` and the backend's name: fatal at startup, and on a hot reload the previous table keeps serving. A label query (`Router.QueryLabels`) declaring family `appmeta` fails the same way and issues no query, so a metric read like that has to be declared under another family the table serves.
+
+**Go API.** For embedders, these are removed, so a keyed literal or a read of one no longer compiles: `build.Options.AppMetadata`, `build.Topology.NamespaceMetadata`, `build.Topology.ApplicationMetadata`, `kubegraph.Options.AppMetadata`, `graph.Graph.NamespaceMetadata`, `graph.Graph.ApplicationMetadata`, the types `graph.NamespaceMeta`, `graph.ApplicationMeta`, `graph.NamespaceRef` and `graph.ApplicationRef`, and the six `cytoscape.NodeData` fields `NamespaceOwner`, `NamespaceGroup`, `NamespaceGroupOwner`, `NamespaceAlias`, `DeployedBy` and `DeployedAt`. In `pkg/promql`: `AppMetadataSource`, the eight `DefaultAppMetadata*Label` constants, `RenderAppMetadata`, `RenderAppMetadataByNamespace`, `AppMetadataClusterMatcherCost`, `QAppMetadata`, `FamilyAppMeta`, and `FamilyServer` with `(*Router).Serves`.
+
+**Who is affected.** Any deployment that set either flag or variable or names `appmeta` in its routing table, any client that reads the six fields, and any embedder of the symbols above. A deployment that did none of these sees no change.
+
+**Migration.** In this order, which the release you are running also accepts:
+
+1. Unset `--app-metadata-metric` / `--app-metadata-labels` and `KSG_APP_METADATA_METRIC` / `KSG_APP_METADATA_LABELS`. A forgotten flag stops the upgraded server; a forgotten variable is ignored without a log line.
+2. Remove `appmeta` from the routing table, and drop any backend that served only it (a backend with no family is rejected). A hot reload applies it.
+3. Upgrade.
+
+A client that needs the six values joins them itself on the `(cluster, namespace)` or `(cluster, namespace, application)` that its groups name. Rollback is pinning the previous version, then restoring the settings and any `appmeta` backend.
+
+---
+
+# NOT breaking — batch pod Application lookup
+
+*Change: `add-node-pod-usage-applications`.*
+
+**What changed.** Two additions for embedders, neither with an HTTP route. `build.ResolvePodApplications(ctx, promql.Querier, build.PodApplicationsRequest)` resolves the ArgoCD Application of up to 1600 `(namespace, pod)` pairs of one cluster identity (`Cluster`, `AZ`, `Env` all required) with the graph build's controller-annotation chain, in one to three rounds of routed `ksm` instant queries, and fails closed on any query error; its validation failures wrap `build.ErrInvalidPodApplicationsRequest`. `build.ResolveNodePodUsage` gains an opt-in, `NodePodUsageRequest.ResolveApplications`, that fills a new `PodUsage.Application` for the discovered pods through the same rounds, issued beside the range queries; an upstream error there leaves every Application empty and sets the new `NodePodUsage.ApplicationsDegraded` instead of failing the request. With the opt-in on, the querier must also be a `promql.Querier` (a `*promql.Router` is) and neither label key may be `namespace` or `pod`. See [`upstream-backend-routing.md`](upstream-backend-routing.md#many-pods-applications).
+
+One graph-build rule is made deterministic. When a ReplicaSet reports several Deployment owners in the window, `data.owner` and `data.application` of its pods now follow the lexically-smallest Deployment, which `build.ResolvePodApplication` already picked; before, the last row the upstream returned won. Kubernetes gives a live ReplicaSet one Deployment owner, so a body changes only in that defensive case, and no golden moves.
+
+**Unchanged.** No HTTP route, flag, parameter, self-metric name, routing-table requirement or existing signature moves. `NodeUsageQuerier` is not widened and no mock is regenerated. With the opt-in off, `ResolveNodePodUsage` issues exactly the queries it did. The new fields are zero by default, so keyed literals compile unchanged.
+
+**Who is affected.** Nobody, unless they call the new function or set the opt-in. An embedder that passes `ResolveNodePodUsage` a querier implementing only `NodeUsageQuerier` gets `ErrInvalidNodePodUsageRequest` once it sets `ResolveApplications`. Clusters that track Argo CD by label rather than by the `argocd.argoproj.io/tracking-id` annotation resolve no Application, as in the graph.
+
+**Migration.** None. Rollback is a revert.
+
+---
+
 # BREAKING — node pod usage no longer reports Cilium `lxc*` interfaces
 
 *Change: `skip-lxc-node-interfaces`.*

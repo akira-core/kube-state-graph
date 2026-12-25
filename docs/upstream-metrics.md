@@ -4,24 +4,24 @@ This is the operator catalog of every PromQL series `kube-state-graph` reads
 from VictoriaMetrics when it builds a `/v1/graph` response.
 
 The upstream is **one or more** installations. Each series below belongs to one
-query family (`ksm`, `kubelet`, `harvest`, `servicegraph`, `probe`, `alerts`,
-`appmeta`), and a routing table decides which installation answers it — see
+query family (`ksm`, `kubelet`, `harvest`, `servicegraph`, `probe`, `alerts`),
+and a routing table decides which installation answers it — see
 [`upstream-backend-routing.md`](upstream-backend-routing.md). With no routing
 table configured every family is served by the single `--prom-url` endpoint and
-the queries below are issued exactly as written. `alerts` and `appmeta` are
-optional: a table that lists neither is valid.
+the queries below are issued exactly as written. `alerts` is optional: a table
+that serves it on no backend is valid.
 
 The names are the `Query` constants in `pkg/promql/queries.go`. There is **no
 configurable metric-name prefix**: every series is queried at its **bare**
 name. A scrape path that publishes `kube_*` (or Harvest) under an organisational
-prefix silently yields an empty graph — see [`BREAKING.md`](BREAKING.md). The
-one scoped exception is the application-metadata metric: its name comes from
-`--app-metadata-metric` / `KSG_APP_METADATA_METRIC`, and an unset name issues
-no query. See [Application metadata](#application-metadata).
+prefix silently yields an empty graph — see [`BREAKING.md`](BREAKING.md).
 
 The node pod usage lookup (`build.ResolveNodePodUsage`, a Go API with no HTTP
 route) reads four cAdvisor series. They are not graph inputs; see
 [cAdvisor (node pod usage lookup only)](#cadvisor-node-pod-usage-lookup-only).
+With `ResolveApplications` set it also reads the controller-annotation chain
+below (`kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner` and the six
+`kube_*_annotations` families) for the pods it discovered.
 
 Install-side companions:
 
@@ -42,10 +42,8 @@ Install-side companions:
 | probe | 1 | Prometheus `up` |
 
 `up` is a diagnostic, not graph data. The other 46 series are the graph inputs.
-The application-metadata metric is **not** in this inventory: its name is
-operator-configured, and it is absent unless that name is set.
-The four cAdvisor series the node pod usage lookup reads are not in it either:
-no graph build queries them.
+The four cAdvisor series the node pod usage lookup reads are not in this
+inventory: no graph build queries them.
 
 ## Fan-out per `/v1/graph` request
 
@@ -83,10 +81,6 @@ GET /v1/graph?start=&end=&…
               otherwise scan the whole estate)
 ```
 
-When `--app-metadata-metric` is set, `ReadTopology` adds one optional
-`app_metadata` query (log-and-continue). Unset, that query is not issued and
-the counts above are unchanged. A query error falls back to the controller-annotation Application and emits no `namespace_owner`, `namespace_group`, `namespace_group_owner`, `namespace_alias`, `deployed_by` or `deployed_at`. See [Application metadata](#application-metadata).
-
 v1 has no result cache: this fan-out runs on every request.
 
 ### Wrappers
@@ -96,7 +90,6 @@ v1 has no result cache: this fan-out runs on every request.
 | kube-state-metrics, Harvest other than the six QoS workload families below, kubelet | `last_over_time(<metric>[<window>])` evaluated at `end` |
 | six `qos_{read,write}_{ops,latency,data}` | `<rollup>_over_time(<metric>{volume=~"…"}[<window>])` on `/v1/storage-graph` (`last_over_time`, `max_over_time` or `avg_over_time`). `/v1/graph` always renders `last_over_time`. See [io_rollup](#io_rollup). With `io_delta=true` each family also gets the end-minus-start form, see [io_delta](#io_delta) |
 | `kube_pod_container_info` only | `tlast_over_time(...)` so each per-image series carries its last-sample timestamp |
-| application metadata (`app_metadata`) | `tlast_over_time(<configured metric>{…}[<window>])`. The logical query name stays `app_metadata`; the configured metric name is never a self-metric label |
 | `traces_service_graph_*` | `rate(<metric>[<window>])` evaluated at `end` |
 | `up` | bare `up` (no window) |
 
@@ -135,8 +128,7 @@ GET /v1/storage-graph?start=&end=&az=&env=&…
                Applications (`(?:app)(?::.*)?`), composed with the fixed `!=""`
                and the same request matchers as the by-reference reads.
                Every family fails the build on a chunk error (the storage
-               build fails closed; the application-metadata read is the
-               exception, see Application metadata).
+               build fails closed).
                Capped at 16 chunks per family; past that the family is read
                once unrestricted and filtered in the reader
                (application_root_restriction_unbounded). Stage 2: kube_replicaset_owner
@@ -218,10 +210,9 @@ family read across the requested zone.
 family — every Harvest leg, both kubelet volume-stats legs, every scoped
 chunk, every volume-label phase, every application-recovery stage — fails the
 build with HTTP 502 `reason: "upstream"` and `message: "upstream query failed:
-<family>"`. `ALERTS` and the optional application-metadata metric are the two
-exceptions: each logs, counts and continues (the metric costs only the six group
-fields). An empty vector is never a failure. The degrade column of the table below
-applies to `/v1/graph` only.
+<family>"`. `ALERTS` is the one exception: it logs, counts and continues. An
+empty vector is never a failure. The degrade column of the table below applies
+to `/v1/graph` only.
 
 No `up{}` probe and no service-graph read. A pod / node / controller name is
 unique per namespace (or per cluster, for nodes) only, so a by-reference scope
@@ -377,8 +368,7 @@ pod, a claim, a controller or a node *is* comes from the same helpers the storag
 build uses; the **order and grouping** of the reads is its own, because the body
 is different. A node root loads every pod whose newest incarnation runs on a
 root node — the storage build follows only the ones that mount a claim — so its
-owner, controller and application-metadata reads span every namespace those
-pods live in. Read along the storage build's chain of waits, that costs seven
+owner and controller reads span every namespace those pods live in. Read along the storage build's chain of waits, that costs seven
 sequential upstream rounds; the Kubernetes build reads each family as soon as
 the reads its restriction depends on have returned. Both builds group their
 reads of known pods and claims across namespaces the same way.
@@ -405,9 +395,8 @@ of the same round. Node and
 controller families are read by name alone, as before.
 
 **Rounds.** Every read of a round is issued together; a round starts when the
-reads its restriction depends on have returned. Mounter completion adds no claim
-and a mounter shares its claim's namespace, so only the co-mounters' own reads
-wait for it.
+reads its restriction depends on have returned. Mounter completion adds no
+claim, so only the co-mounters' own reads wait for it.
 
 ```
 node root
@@ -416,7 +405,6 @@ node root
   r3  mounter completion (bindings by claim)
       || kube_persistentvolumeclaim_info, kube_persistentvolumeclaim_annotations,
          kubelet_volume_stats_{used,capacity}_bytes               — by (namespace, claim)
-      || app_metadata                    — the root pods' and tracked claims' namespaces
       || kube_node_*                     — the root pods' nodes and the node roots
       || controllers, first stage        — the root pods' owners, with the second stage read ahead
   r4  only for mounters no read loaded:
@@ -474,11 +462,8 @@ GET /v1/k8s-graph?start=&end=&cluster=&az=&env=&(pod|node)=&…
                 completion); kube_persistentvolumeclaim_info,
                 kube_persistentvolumeclaim_annotations and the two kubelet
                 families on (namespace, persistentvolumeclaim); the four
-                kube_node_* families; the controller-owner and
-                controller-annotation families; and, when the
-                application-metadata metric is configured and served,
-                app_metadata restricted to the namespaces of the root pods
-                and the tracked claims
+                kube_node_* families; and the controller-owner and
+                controller-annotation families
               never issued: every NetApp Harvest family (volume_labels, the
                 aggr_* / node_* / qos_* legs and the six QoS workload legs),
                 kube_pod_container_info, kube_service_info,
@@ -488,9 +473,8 @@ GET /v1/k8s-graph?start=&end=&cluster=&az=&env=&(pod|node)=&…
 
 A request-derived root set that would take more than the chunk cap of queries
 is `400 invalid_scope` before any query. **The build fails closed**: a query
-error of any family but `ALERTS` and the optional application-metadata metric fails the
-request with HTTP 502 `upstream query failed: <family>`; an `ALERTS` error yields an alert-less body, an
-application-metadata error a body without group fields;
+error of any family but `ALERTS` fails the request with HTTP 502
+`upstream query failed: <family>`; an `ALERTS` error yields an alert-less body;
 an empty vector is never a failure. There is no `outside_retention`
 classification, no `up{}` probe, and no last-build gauge is written. A family's
 series tally counts every series a restriction matched — the cross pairs a
@@ -539,8 +523,6 @@ one bucket below the cap is the next rejection:
 histogram_quantile(0.99, sum by (query, le) (rate(kube_state_graph_upstream_query_result_series_bucket[1h])))
 ```
 
-A `deploy_time` label creates a new series on every deploy, including a redeploy by the same user. The series count of `app_metadata` is therefore bounded by deploy frequency times the window, not by pod count alone. Keep that churn inside `-search.maxUniqueTimeseries`.
-
 ## Which request filter reaches which series
 
 Selector-level parameters (`cluster`, `namespace`, `az`, `env`) are rendered
@@ -554,7 +536,6 @@ hardcoded (`pkg/promql/queryDims`):
 | NetApp Harvest | routes only — no matcher | no | **no** (Harvest `cluster` is the **ONTAP** cluster name) | no |
 | `ALERTS` | yes (also routes) | yes | **no** — an alert expression does not reliably keep `cluster`; matching uses the label through the identity ladder when present, else unique-in-estate | yes |
 | `traces_service_graph_*`, `up` | no | no | no | no |
-| application metadata | yes (also routes to `appmeta`) | yes | yes (`cluster` is the fixed label `cluster`; `unknown` renders `cluster=~"unknown\|"`) | yes, on the **configured** namespace label (default `namespace`), not a hardcoded key |
 
 `az` / `env` match `--az-label` / `--env-label` (defaults `az` / `env`). Every
 topology family that a live dimension actually reaches must carry those labels;
@@ -835,11 +816,21 @@ The lookup then reports:
 | `build.ErrNoUsageSeries` | `kube_pod_info` lists pods on the node, but neither the pod CPU nor the pod memory query matched a series: the cAdvisor series are missing from the `kubelet` store or lack a label above |
 
 A missing root cgroup or missing network series alone is not an error: those
-series are returned empty. Any query failure fails the lookup, as does a usage
-query returning more series than the request's bound (default 1000). Every pod
+series are returned empty. Any discovery or usage query failure fails the
+lookup, as does a usage query returning more series than the request's bound
+(default 1000). Every pod
 name seen over the range counts, and so does every node interface: Calico and
 Cilium give each pod its own host-side interface. The bound is checked in a
 fixed query order, so the error always names the same query.
+
+With `ResolveApplications` set, an upstream error on the Application queries
+does not fail the lookup: every `PodUsage.Application` is left empty,
+`NodePodUsage.ApplicationsDegraded` is set and one Warn names the query. Those
+queries are the graph's controller-annotation chain, so they need the same
+`--metric-annotations-allowlist` entries per controller kind
+(`deployments`, `statefulsets`, `daemonsets`, `replicasets`, `jobs`,
+`cronjobs` = `[argocd.argoproj.io/tracking-id]`); a kind not allowlisted
+resolves no Application, with no error and no degrade marker.
 
 To check a store, every name should appear with a `node` label:
 
@@ -954,59 +945,6 @@ carry one of `normal`, `warning`, or `critical`. `normal` means only **no
 negative signal was observed**; it is not proof that the `alerts` family or
 every optional health series was available. Services, externals, SVMs, and
 synthesised compound groups carry no `status` key.
-
-## Application metadata
-
-Optional, and absent from the 47-series inventory. Issued only when
-`--app-metadata-metric` / `KSG_APP_METADATA_METRIC` names it. The metric supplies
-namespace and Application group metadata only; no row is joined to a pod and it
-never supplies a pod's Application. Routing family `appmeta`: a table that serves it on no backend is
-valid; startup then logs one Warn naming `appmeta` and every build behaves as
-if the metric were unset. Self-metrics, spans and the tally name the query
-`app_metadata`, never the configured metric name.
-
-`--app-metadata-labels` / `KSG_APP_METADATA_LABELS` is a comma-separated
-`field=label` list. A field it omits keeps its default. The former `pod` field
-was removed: naming it fails startup with an error saying so, and the label
-name `pod` is not reserved, so any other field may bind it. The labels setting
-without the metric setting is a startup error. `cluster` is not a field: it is
-always the label `cluster`. Availability zone and environment use
-`--az-label` / `--env-label`, the same keys as kube-state-metrics, so a row
-composes the same `<az>-<env>-<cluster>` identity as the pod it decorates.
-
-Operator precondition: every row MUST carry the same `az` / `env` labels as the
-kube-state-metrics series of the namespace it decorates. A row without them is
-not rejected, but it is matched inconsistently. Any `?az=` / `?env=` filter and
-every `/v1/storage-graph` and `/v1/k8s-graph` build (which always carry both)
-render the zone matchers, so the row is not read and its namespace and
-Application groups carry no metadata from it. An unfiltered `/v1/graph` reads it
-and may still attach it, through the cluster ladder's adopt step, when the raw
-`cluster` name maps to exactly one identity in that build. The same namespace
-can therefore show a group field on one request and not on another.
-
-| Field | Default label | Pick |
-|---|---|---|
-| `app` | `argocd_app` | Names the Application a row's `user` and `deploy_time` are keyed on (see the `user` row). It is never a pod's Application: that comes from the controller chain only. The value is used verbatim — it is not split on `:`. |
-| `ns_owner` | `owner` | Latest-seen non-empty value per `(cluster, namespace)`; the lexically-smallest value breaks an exact timestamp tie. Surfaces as `namespace_owner` on the synthesised namespace group. |
-| `user` | `user` | Latest-seen non-empty value per `(cluster, namespace, the row's own app)`; lexical tie-break as above. An empty `app` or an empty `user` does not contribute. Surfaces as `deployed_by` on the synthesised application group, keyed by that group's Application whatever resolved it. |
-| `namespace` | `namespace` | The pod's namespace. `?namespace=` is rendered on this label. |
-| `deploy_time` | `deploy_time` | Paired with the `user` pick on `(cluster, namespace, app)`. The stored instant comes only from rows that share the winning last-seen timestamp and the winning `user`. Surfaces as `deployed_at` on the synthesised application group. |
-| `ns_group` | `namespace_group` | Paired with `ns_group_owner` per `(cluster, namespace)`. An empty group contributes to neither field. Surfaces as `namespace_group` on the synthesised namespace group. |
-| `ns_group_owner` | `namespace_group_owner` | The owner carried by the row that won the `ns_group` pick. Never borrowed from another row. Surfaces as `namespace_group_owner`. |
-| `ns_alias` | `namespace_alias` | Latest-seen non-empty value per `(cluster, namespace)`, independent of the group row; the lexically-smallest value breaks an exact timestamp tie. Surfaces as `namespace_alias`. |
-
-An existing override that binds a field to one of the new default labels collides at startup. `user=namespace_alias` is rejected (`label "namespace_alias" is used by both "user" and "ns_alias"`). Rebind the new field in the same list: `user=namespace_alias,ns_alias=ns_display`.
-
-`deploy_time` is accepted only as `YYYY/MM/DD hh:mm:ss`, every component zero-padded, or as RFC 3339 with its own offset. A value with no zone is UTC. The wire value is RFC 3339 in UTC, whole seconds, with a `Z` suffix, and a fractional second is truncated. `2025/10/08 13:14:15` becomes `2025-10-08T13:14:15Z`. `2025-10-08T13:14:15.987+08:00` becomes `2025-10-08T05:14:15Z`. `2025/10/08 9:14:15`, `2025/10/08 13:14:15.5`, ` 2025/10/08 13:14:15`, `1759929255` and `2025/02/30 00:00:00` leave `deployed_at` unset and do not fail the build.
-
-The deployer and the deploy time are one pick, and the time is never borrowed from another row. A row last seen at t1 with `user="alice"` and `deploy_time="2025/10/01 08:00:00"`, beside a row last seen at t2 with `user="bob"` and `deploy_time="2025/10/08 13:14:15"`, resolves deployer `bob` and deploy time `2025-10-08T13:14:15Z`. A later `user="bob"` row with no `deploy_time` resolves deployer `bob` and no deploy time. An empty `user` contributes no time. Two `bob` rows at the same instant pick the later parsed instant, so `2025/10/08 13:14:15` wins over `2025/10/01 08:00:00`. A tied `yesterday` beside `2025/10/08 13:14:15` still resolves `2025-10-08T13:14:15Z`.
-
-The namespace group and its owner are one pick. `ns_group="retail"` with `ns_group_owner="alice"` at t1, and `ns_group="commerce"` with `ns_group_owner="bob"` at t2, resolve group `commerce` and owner `bob`. A later `commerce` row with no owner does not borrow `alice`. An owner on a row with an empty group is ignored. Three tied `commerce` rows whose owners are `""`, `carol` and `bob` resolve owner `bob`. `ns_alias` is independent of that row: `ns_alias="Shop (old)"` at t1 and `ns_alias="Shop"` at t2 resolve alias `Shop`, including when the latest row carries a group and no alias.
-
-The sample value is the last-seen timestamp (`tlast_over_time`) and is read
-only for the latest-seen picks. On `/v1/graph` a query error is log-and-continue: no group carries `namespace_owner`, `namespace_group`, `namespace_group_owner`, `namespace_alias`, `deployed_by` or `deployed_at`. On `/v1/storage-graph` and `/v1/k8s-graph` the same query is restricted, per cluster, to the namespaces the loaded pods and claims carry in that cluster, and a failure of any of its chunks degrades the whole read the same way: every row is discarded (no partial group fields), one Warn names `query=app_metadata`, and the request answers 200 with the metric-unset body. The Warn carries no error chain, because the chain embeds the backend URL and the configured metric name. A done request context (client gone, build timeout) is not a degrade and keeps its 499 / 504.
-
-Two diagnostics help find a mis-bound label. A build that read at least one row and found that no row carries a field's configured label logs one Warn naming the field and the label (`field`, `label`, `query=app_metadata`; never the metric name), at most once per field for the life of the process (the server builds one `Builder`; an embedder gets one Warn per `kubegraph.Engine`; the Debug line below is the only signal of a direct `ReadTopology` call). A row the request's zone matcher excluded is not seen, and a failed or empty read warns nothing. Each build also logs one Debug line `app_metadata_rows_skipped` with the exclusive counts `namespace_missing` (rows with an empty namespace, which feed no pick: they add no entry to the group maps) and `app_missing` (rows of a namespace with an empty `app`, which feed no deployer or deploy-time pick but still set the namespace fields). Neither changes a response body.
 
 ## Probe (1)
 

@@ -16,11 +16,10 @@ point of a cross-cluster graph.
 
 > **Configuring nothing keeps today's behaviour.** With no routing file, an
 > implicit backend named `default` at `--prom-url` serves every family (the five
-> required plus optional `alerts` and `appmeta`). No application-metadata query
-> is issued unless its metric is configured. Every other rendered query string
-> is unchanged, and every response body is byte-identical to a deployment from
-> before routing existed when the store holds no `ALERTS` series and the metric
-> is unset.
+> required plus optional `alerts`), every
+> rendered query string is unchanged, and every response body is byte-identical
+> to a deployment from before routing existed when the store holds no `ALERTS`
+> series.
 
 ## Configuration
 
@@ -58,27 +57,19 @@ backends:
   - name: netapp
     url: http://vmselect-netapp.monitoring.svc:8481/select/0/prometheus
     families: [harvest]
-
-  - name: appmeta-a
-    url: http://vmselect-appmeta.monitoring.svc:8481/select/0/prometheus
-    families: [appmeta]
-    zones: [zone-a]
 ```
-
-A table that never lists `appmeta` is valid. The application-metadata feature
-stays off: no query is issued, exactly as when the metric name is unset.
 
 | Field | Required | Meaning |
 |---|---|---|
 | `name` | yes | Unique identity. Appears in logs, in `kube_state_graph_backend_query_failures_total{backend=…}`, on query spans, and in the `/readyz` failure body. It is also the **merge order key** — see [Fan-out and merge](#fan-out-and-merge). |
 | `url` | yes | Query endpoint. Must parse as an absolute `http` or `https` URL. |
-| `families` | yes | Non-empty subset of the seven families below. `alerts` and `appmeta` are optional: a table that serves either on no backend is valid. Unserved `appmeta` leaves the feature off. |
+| `families` | yes | Non-empty subset of the six families below. `alerts` is optional: a table that serves it on no backend is valid. |
 | `zones` | no | The `az` values this backend holds. **Omitted or empty means every zone** — a catch-all. |
 | `usernameEnv` / `passwordEnv` | no | **Names** of environment variables holding this backend's basic-auth pair. |
 
 A table is rejected when it is empty, declares a duplicate `name`, declares an
 unparseable or non-HTTP(S) `url`, declares an unknown or empty `families` set,
-declares an empty zone string, **or leaves any required family served by no backend** (`ksm`, `kubelet`, `harvest`, `servicegraph`, `probe` — `alerts` and `appmeta` may be left unserved). An unserved `appmeta` family does not issue an application-metadata query. An
+declares an empty zone string, **or leaves any required family served by no backend** (`ksm`, `kubelet`, `harvest`, `servicegraph`, `probe` — `alerts` may be left unserved). An
 unknown field is also rejected: a misspelled `zone:` for `zones:` would silently
 turn a zone-scoped backend into a catch-all.
 
@@ -95,7 +86,6 @@ Every query belongs to exactly one family. The mapping is hardcoded
 | `servicegraph` | the three `traces_service_graph_*` series | **no** |
 | `probe` | the `count(up)` store-health probe | **no** |
 | `alerts` | the Prometheus / vmalert `ALERTS` series | yes (matcher AND route). **Optional**: a table serving it on no backend is valid — the overlay is simply off |
-| `appmeta` | the operator-named application-metadata metric, classified as the logical query `app_metadata` whatever metric name is configured. The issued PromQL is `tlast_over_time(<metric>{…}[w])`; `az` / `env` / `cluster` / `namespace` are matchers, and the namespace matcher uses the configured namespace label | yes (matcher AND route). **Optional**: a table serving it on no backend is valid — the feature stays off |
 
 `servicegraph` and `probe` carry no request-scoped matcher of any kind, so they
 are never narrowed by zone: a `?az=`-scoped request still reaches **every**
@@ -438,6 +428,59 @@ Any upstream error fails the call.
 
 `env`, `cluster` and `namespace` are ordinary filters here, not named dimensions: they never route, and the helper does not apply the graph build's per-query dimension rules to them. A `cluster` filter on `harvest` matches the ONTAP cluster label.
 
+#### Many pods' Applications
+
+`build.ResolvePodApplications` resolves the Applications of many pods of one
+cluster identity at once, with the same rules. It does not use `QueryLabels`:
+it issues the `/v1/k8s-graph` build's routed `ksm` instant queries in one to
+three rounds whatever the pod count, each round a bounded number of queries
+(the pod-owner round at most 16).
+
+```go
+apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequest{
+    Cluster: "c1",
+    AZ:      "zone-a",
+    Env:     "prod",
+    Pods:    []promql.NamePair{{Namespace: "shop", Name: "checkout-7d9-abc"}, …},
+    At:      end,
+    Window:  5 * time.Minute,
+})
+// apps[promql.NamePair{Namespace: "shop", Name: "checkout-7d9-abc"}] == "shop-app"
+```
+
+- **Request.** `Cluster` (raw label; `unknown` rejected), `AZ`, `Env`, `At` and a
+  positive `Window` are all required; `LabelKeys` names the `az` / `env` labels
+  and may not be `cluster`, `namespace` or `pod`. Every value is checked like a
+  label-query value. Any rejection wraps
+  `build.ErrInvalidPodApplicationsRequest` and issues no query.
+- **Bound.** At most 1600 distinct pairs (repeats count once), packed into at
+  most 16 `kube_pod_owner` queries under the byte budget and the 100-value
+  alternation bound. A set past either bound is rejected; the split that was
+  checked is the split issued. An empty `Pods` returns an empty map and issues
+  nothing.
+- **Rounds.** One to three, each issued in parallel: the pod owners by
+  `(namespace, pod)` pair (rows of unrequested cross pairs are dropped before
+  anything else is scoped from them), then the controller families together
+  with a read-ahead of the Deployment / CronJob annotations the ReplicaSet and
+  Job names imply, then only what that guess missed. A pod with no controller
+  owner stops after the first round.
+- **Routing.** A `promql.QuerierSource` (a `*promql.Router`) is bound once to
+  the request zone, so every round reaches that zone's `ksm` backends and one
+  routing snapshot. A plain `promql.Querier` is used as given; the `az` / `env`
+  / `cluster` matchers keep the answer the same.
+- **Result.** A map from `(namespace, pod)` to the Application, holding only the
+  pods that resolved one; it is non-nil on success.
+- **Errors.** Fail closed: any query error fails the call, wrapped in a
+  `*build.QueryError` naming the family, with no partial result. A partial
+  answer could otherwise put a CronJob's Application on a Job that carries its
+  own. A cancelled or expired context returns the context's error, even when
+  every read would be answered from the query-result cache.
+- **Window.** Each series is read as its last value in `(At - Window, At]`, as
+  the graph build reads it, so a pod that left inside the window still
+  resolves. When one controller reports several tracking-ids in the window, the
+  lexically smallest wins, not the latest; a ReplicaSet with several Deployment
+  owners likewise takes the smallest Deployment name.
+
 Three ways to obtain the table, all producing the same validated value:
 
 | Source | Call |
@@ -525,11 +568,41 @@ names is `build.ErrNodeNotObserved`; pods listed with no CPU or memory series
 is `build.ErrNoUsageSeries`. The series and their labelling prerequisites are in
 [`upstream-metrics.md`](upstream-metrics.md#cadvisor-node-pod-usage-lookup-only).
 
+Set `ResolveApplications: true` to also fill each pod's `PodUsage.Application`
+with its ArgoCD Application, resolved as
+[`build.ResolvePodApplications`](#many-pods-applications) resolves it:
+
+- **Querier.** The querier must also be a `promql.Querier`, as a
+  `*promql.Router` is; otherwise the request is rejected
+  (`build.ErrInvalidNodePodUsageRequest`) before any query. A `Router` is bound
+  once to the request zone, so the Application queries reach only that zone's
+  `ksm` backends.
+- **Label keys.** With the opt-in on, neither the `az` nor the `env` key may be
+  `namespace` or `pod` (beside the existing `cluster` and `node`).
+- **Timing.** The one to three rounds of `ksm` instant queries start as soon as
+  the discovery query returns, beside the eight range queries, so they add
+  latency only when they outlast the slowest range query.
+- **Window.** The Applications are read at `end` over the discovery window,
+  `(start - lookback, end]`, so a pod that left during the range still
+  resolves. Discovered pods are never capped: past 1600 pods the reads are
+  split into more queries, never refused.
+- **Degrade.** An upstream error on any of those queries leaves every
+  Application empty, sets `NodePodUsage.ApplicationsDegraded`, and logs one
+  Warn naming the query; the usage is still returned. Nothing partial is kept.
+  A done context fails the request with its error, any other error (a recovered
+  panic) fails it too, and a failed range query still fails the request and
+  cancels the Application queries. The usage outcomes win: a query failure, the
+  series bound, `ErrNodeNotObserved` and `ErrNoUsageSeries` are reported first.
+- **Usage-only pods.** A pod only cAdvisor names (no `kube_pod_info` row in the
+  window) gets no Application and no query names it.
+
+With the opt-in off no instant query is issued.
+
 ## Rollout
 
 1. Ship with no routing file. Verify `kube_state_graph_upstream_backends` is 1.
 2. Mount a **single**-entry file mirroring `--prom-url` (the five required
-   families plus optional `alerts` and `appmeta`, no zones). This exercises the file path,
+   families plus optional `alerts`, no zones). This exercises the file path,
    validation and reload loop with no change in routing outcome.
 3. Split `harvest` onto its own backend. Verify the storage chain still draws:
    `pvc-to-netapp-aggr` edges present, aggregate I/O populated.

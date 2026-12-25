@@ -32,7 +32,7 @@ non-obvious ones:
 make init                 # one-shot bootstrap: modules + golangci-lint + govulncheck
 make init-tools           # only the host tools, at the versions pinned in the Makefile (golangci-lint v2.15.0, govulncheck v1.9.0); `make lint` prefers $(GOBIN)/golangci-lint over any other on PATH
 make init-hooks           # optional: point core.hooksPath at .githooks/ (pre-commit gofmt+lint+quick-test, pre-push `make ci`)
-make ci                   # full CI mirror: lint vuln test check-docs verify-mocks + containment checks
+make ci                   # local CI mirror: lint vuln test check-docs verify-mocks + containment checks; not the embedder-go or image-build jobs
 make mocks                # after editing an interface listed in .mockery.yaml; commit <pkg>/mocks/ (CI: mocks-drift)
 make docs                 # after editing swag @-annotations or a handler signature; commit docs/ (CI: docs-drift)
 
@@ -67,7 +67,7 @@ kubegraph.AlignWindow(start, end, --end-align)  ── runBuild, AFTER validatio
    ▼
 context.WithTimeout(ctx, --build-timeout)   ── graph endpoints only; bounds build, projection, serialisation AND encoding (checked between stages); deadline exceeded → 504 timeout, client gone → 499
    └─ Builder.Build(ctx, window, end, sel)
-         ├─ ReadTopology  (errgroup of 37 PromQL queries in parallel — KSM topology incl. node ready_status + 3 service/endpointslice + 2 owner + PVC-info + container-info + 6 controller-annotation families + kube_job_owner + 12 Harvest + 2 kubelet + ALERTS; 19 fetch + 18 fetchOptional — kube_replicaset_annotations, kube_job_annotations and kube_pod_container_info degrade with Harvest/kubelet/ALERTS; one table, `topologyLegs`, drives both the launch and the RawSeriesCount tally — plus a SECOND WAVE of the 6 Harvest QoS workload legs, gated on kube_persistentvolumeclaim_info + volume_labels and scoped to the FlexVol names the loaded claims matched, so a build where none matched issues 37 queries and one where some did issues 43; a configured application-metadata metric adds one more `fetchOptional` leg, `app_metadata`, so 38 / 44)
+         ├─ ReadTopology  (errgroup of 37 PromQL queries in parallel — KSM topology incl. node ready_status + 3 service/endpointslice + 2 owner + PVC-info + container-info + 6 controller-annotation families + kube_job_owner + 12 Harvest + 2 kubelet + ALERTS; 19 fetch + 18 fetchOptional — kube_replicaset_annotations, kube_job_annotations and kube_pod_container_info degrade with Harvest/kubelet/ALERTS; one table, `topologyLegs`, drives both the launch and the RawSeriesCount tally — plus a SECOND WAVE of the 6 Harvest QoS workload legs, gated on kube_persistentvolumeclaim_info + volume_labels and scoped to the FlexVol names the loaded claims matched, so a build where none matched issues 37 queries and one where some did issues 43)
          ├─ ReadServiceGraph (errgroup of 3 PromQL queries in parallel; an UNFILTERED build prefetches them BESIDE the topology fan-out — startServiceGraphPrefetch — and joins before the parse, a filtered build reads them after topology and skips them when the selector loaded nothing: the required request total + 2 OPTIONAL RED — failed total + server-seconds histogram; `user`/`unknown` peers excluded at selector; joined with topology)
          └─ assemble → attachAlerts → attachStatus → graph.NewGraph (immutable)
    (every upstream query passes its store's guard: query-result cache → miss coalescing → per-store slot; a range query takes only the slot, see .claude/rules/upstream-queries.md)
@@ -84,7 +84,7 @@ kubegraph.ParseStorageValues  ── az/env required and repeatable; one root ki
    ▼
 Builder.BuildStorageWith(…, roots, StorageOptions{IORollup, IODelta}) ── readTopology under storagePlan: per-kind seed → claims → one expansion;
                                   the six QoS legs use that rollup (BuildStorage means last); io_delta adds six end-minus-start reads per delta chunk to the same wave;
-                                  no ReadServiceGraph, no up{} probe; fails closed except ALERTS and the optional app_metadata read; Kubernetes queries never leave the request's zones; Harvest is routed by az
+                                  no ReadServiceGraph, no up{} probe; fails closed except ALERTS; Kubernetes queries never leave the request's zones; Harvest is routed by az
    ▼
 graph.ProjectStorage → cytoscape.Serialise
 
@@ -94,7 +94,7 @@ kubegraph.ParseK8sValues  ── cluster/az/env required and repeatable; exactly
    ▼
 Builder.BuildK8s(…, roots) ── readTopology under k8sPlan = storagePlan with every Harvest read off (kubernetesOnly): readK8sWorkload walks the root in
                               rounds (node root 3, pod root 2, +2 with a co-mounter) — grouped (namespace, name) restrictions, a node root also loads
-                              its claimless pods, Deployment/CronJob annotations read ahead; assemble (no service graph), freeze; fails closed except ALERTS and the optional app_metadata read;
+                              its claimless pods, Deployment/CronJob annotations read ahead; assemble (no service graph), freeze; fails closed except ALERTS;
                               no up{} probe, no gauges
    ▼
 graph.ProjectK8s → cytoscape.Serialise   ── pod / node / pvc, pod-to-node + pod-mounts-pvc only
@@ -129,7 +129,7 @@ The capability specs live under `openspec/specs/`.
 **Wire contract**
 
 - **Deterministic response body.** The serialiser produces byte-identical output for the same `(window, filters, upstream-data)`, and every rendered upstream selector is a pure function of the sorted, de-duplicated parameter values (so `?az=b&az=a` and `?az=a&az=b` issue identical queries): node/edge slices MUST go through `graph.SortNodes`/`SortEdges`, `Graph.ClusterNames()` MUST sort, and the response body MUST NOT carry time-of-build or echo-of-input fields. Body shape is fixed at `{apiVersion, clusters, elements}`. Optional edge `data.metrics` (when present) is part of that contract — contributions are summed in ascending order and rounded to 6 significant digits so the wire form is order-independent. Every golden carrying a pod / K8s node / PVC / NetApp controller / aggregate intentionally carries an explicit `data.status`; hand-built golden fixtures must stamp the same `FoldStatus` result the builder bakes before `graph.NewGraph`. Don't add timestamps, random IDs, or unsorted map iteration to the response — golden tests will break.
-- **`labels` is strict `map[string]string`** on nodes and edges — no bools, no numbers, no string-encoded numbers. Everything else is a typed, `omitempty` attribute and never appears inside `labels`: `ipaddress`, `owner`, `application`, `containers`, `ready_status`, `status`, `health`, `usage`, `storageclass`, `qos`, `namespace_owner`, `namespace_group`, `namespace_group_owner`, `namespace_alias`, `deployed_by`, `deployed_at`, and edge `metrics` (including the `io_delta=true` change fields `read_ops_delta` … `write_bytes_per_sec_delta`). `namespace_owner`, `namespace_group`, `namespace_group_owner` and `namespace_alias` appear only on synthesised `namespace` groups; `deployed_by` and `deployed_at` only on synthesised `application` groups.
+- **`labels` is strict `map[string]string`** on nodes and edges — no bools, no numbers, no string-encoded numbers. Everything else is a typed, `omitempty` attribute and never appears inside `labels`: `ipaddress`, `owner`, `application`, `containers`, `ready_status`, `status`, `health`, `usage`, `storageclass`, `qos`, and edge `metrics` (including the `io_delta=true` change fields `read_ops_delta` … `write_bytes_per_sec_delta`).
 - **Edge IDs are UUIDv5** with a fixed compiled-in namespace (`graph.edgeNamespace`)
   and the canonical input `<type>|<source>|<target>`. Stable across rebuilds —
   required for golden tests. Bumping the namespace UUID is a v2 break.
@@ -139,13 +139,13 @@ The capability specs live under `openspec/specs/`.
 - **`<cluster>` is the composed identity `<az>-<env>-<cluster>`**, composed at the ONE point a series' `cluster` label is read (`build.clusterResolver`, `bucket(query, metric)`); nothing downstream knows about zones. **`?cluster=` is the RAW name at both layers; `clusters[]` is the identity** — a `clusters[]` value sent back as `?cluster=` is an empty 200, deliberately.
 - **Default projection is the connectivity-connected subgraph**: a pod is kept iff it is an endpoint of a connectivity edge, and infra hangs off kept pods. `?prune=false` is the only escape hatch; `cluster` / `namespace` / `az` / `env` never disable the prune. The prune is a projection concern and a pure function of the built graph.
 - **`graph.EdgeTypes` is the single edge-type registry**: adding an edge type means updating the builder AND the registry in the same change. `GraphNode` is sealed; serialisation goes through its methods, never a type switch.
-- **Compound nodes (`cluster` / `namespace` / `application` / `controller` / `storage-cluster`) are presentation-only**, synthesised in `pkg/cytoscape`. A `namespace` group may carry omitempty `data.namespace_owner`, `data.namespace_group`, `data.namespace_group_owner` and `data.namespace_alias`, and an `application` group omitempty `data.deployed_by` and `data.deployed_at`, looked up from `Graph.NamespaceMetadata` / `Graph.ApplicationMetadata` at serialise time and never placed inside `labels` (which stay `{}`); each is omitted when the optional application-metadata metric is unset or did not resolve that value. NetApp nodes belong to no Kubernetes cluster and stay out of `clusters[]`.
+- **Compound nodes (`cluster` / `namespace` / `application` / `controller` / `storage-cluster`) are presentation-only**, synthesised in `pkg/cytoscape`; their `labels` stay `{}`. NetApp nodes belong to no Kubernetes cluster and stay out of `clusters[]`.
 - **`data.status` is always present** on pods, K8s nodes, PVCs, NetApp controllers and aggregates (`graph.FoldStatus`, baked before `graph.NewGraph`); hand-built golden fixtures must stamp it too. `"normal"` means no negative signal, not full coverage.
 
 **Request and upstream**
 
 - **`/v1/graph` takes `start`, `end`, `cluster`, `namespace`, `az`, `env`, `prune`**; unknown parameters (including the withdrawn `name` / `root` / `depth` / `direction` / `edge_type`) are ignored without error. `GET /v1/clusters` is removed.
-- **`/v1/k8s-graph` takes `start`, `end`, REQUIRED repeatable `cluster` (RAW name), `az`, `env` (`missing_cluster` / `missing_az` / `missing_env`, in that order), exactly one root kind `pod` or `node` (`missing_root` / `invalid_scope`), and optional `namespace`**; `prune` and every other parameter are ignored. It reads only Kubernetes families (no Harvest, service-side, container or service-graph query), fails closed except `ALERTS` and the optional application-metadata metric (which degrades to a body without group fields), draws only what a root reaches, and writes no last-build gauge. It shares the storage build's semantic helpers but not its orchestration (`readK8sWorkload`); drift is pinned by `TestBuildK8s_PlanIsOutputPreserving` and `TestBuildStorage_FanOutUnchanged`. Reference: `.claude/rules/storage-graph.md`.
+- **`/v1/k8s-graph` takes `start`, `end`, REQUIRED repeatable `cluster` (RAW name), `az`, `env` (`missing_cluster` / `missing_az` / `missing_env`, in that order), exactly one root kind `pod` or `node` (`missing_root` / `invalid_scope`), and optional `namespace`**; `prune` and every other parameter are ignored. It reads only Kubernetes families (no Harvest, service-side, container or service-graph query), fails closed except `ALERTS`, draws only what a root reaches, and writes no last-build gauge. It shares the storage build's semantic helpers but not its orchestration (`readK8sWorkload`); drift is pinned by `TestBuildK8s_PlanIsOutputPreserving` and `TestBuildStorage_FanOutUnchanged`. Reference: `.claude/rules/storage-graph.md`.
 - **`/v1/storage-graph` takes `start`, `end`, REQUIRED repeatable `az` and `env`, exactly one root kind, and optional `io_rollup` (`last` / `max` / `avg`, default `last`) and `io_delta` (`true` / `false`, default `false`)**; `io_rollup` is validated after the root and `io_delta` after `io_rollup`, and an unrecognised value or two different values of either is 400 `invalid_scope` before any query. The body does not echo either. `io_delta=true` adds signed `<field>_delta` figures (end minus start, beside the measurement; latency on `svm-pvc` only) to `storage-flow` `data.metrics`, independent of `io_rollup`. `/v1/graph` ignores both parameters and always renders `last_over_time` for the six QoS families; `/v1/k8s-graph` ignores both and issues no Harvest. Reference: `.claude/rules/storage-graph.md`.
 - **Only `end > start` is validated by the parsers** — no window cap by default and no future-time guard; the optional `--max-window` / `KSG_MAX_WINDOW` (default `0` = off) is enforced in `internal/api` only (`400 invalid_range`), never in the parsers or the embedder facade. `cluster` / `namespace` / `az` / `env` each take at most 100 distinct values (`400 invalid_scope`), and `--max-inflight-builds` (default 32) sheds excess `/v1/*` requests with `503 overloaded` (self-metrics `kube_state_graph_inflight_builds`, `kube_state_graph_admission_rejected_total`; see `docs/BREAKING.md`). `kubegraph.AlignWindow` floors `end` to `--end-align` in exactly two places (`internal/api` `runBuild`, `Engine.BuildFromValues` / `BuildStorageFromValues` / `BuildK8sFromValues`), never inside the parsers.
 - **Two filter classes.** Selector-level (`cluster`, `namespace`, `az`, `env`) render as upstream label matchers per the hardcoded `promql.queryDims` table; projection-level (`prune`, plus `cluster` / `namespace` again) run over the built graph. The three `traces_service_graph_*` queries, `up`, and every NetApp Harvest query take NO request matcher. Harvest stays zone-routed: `az` selects its backends and is not rendered (`dimAZRoute`). Each query's fixed selector must mirror a discard its Go reader already performs — never stricter (the node pod usage aggregation-population matchers excepted).
@@ -165,7 +165,7 @@ The capability specs live under `openspec/specs/`.
 **Storage**
 
 - **The NetApp join is three independently-degrading hops** keyed on the PVC's `volumename` rewritten to a token and suffix-matched against the stock Harvest `volume` label — never a label equality. `volume_labels` is the sole topology source; a QoS miss leaves a measurement-less edge; an incomplete ceiling key is ignored, never widened.
-- **`/v1/storage-graph` requires `az` + `env` and exactly one root kind, fails closed on any query error (except `ALERTS` and the optional application-metadata metric, which degrades to a body without group fields), and never reads a Kubernetes zone the request did not select.** Harvest is routed by `az` and carries no request matcher. A request-derived scope past the chunk cap is 400 `invalid_scope` before any query; a data-derived scope is chunked, never widened. Its reads of known pods and claims are grouped `(namespace, name)` pair reads — one query per `promql.ChunkNamePairs` chunk across namespaces, cross pairs dropped and tallied — except a `pvc` root's seed, which stays per namespace; a `pod` root's seed is split by the same pairs and capped at 1600 distinct pairs (`invalid_scope`). A multi-zone body is the union of its zones, except for a claim whose matching Harvest rows (or a colliding FlexVol) sit in another selected zone's `harvest` store — see `.claude/rules/storage-graph.md`.
+- **`/v1/storage-graph` requires `az` + `env` and exactly one root kind, fails closed on any query error (except `ALERTS`), and never reads a Kubernetes zone the request did not select.** Harvest is routed by `az` and carries no request matcher. A request-derived scope past the chunk cap is 400 `invalid_scope` before any query; a data-derived scope is chunked, never widened. Its reads of known pods and claims are grouped `(namespace, name)` pair reads — one query per `promql.ChunkNamePairs` chunk across namespaces, cross pairs dropped and tallied — except a `pvc` root's seed, which stays per namespace; a `pod` root's seed is split by the same pairs and capped at 1600 distinct pairs (`invalid_scope`). A multi-zone body is the union of its zones, except for a claim whose matching Harvest rows (or a colliding FlexVol) sit in another selected zone's `harvest` store — see `.claude/rules/storage-graph.md`.
 - **A Harvest series is not required to carry the configured `az` / `env` labels**; a series that does is used for zone preference and the zone-agreeing alert match. ONTAP cluster and controller names are unique across the estate, aggregate and SVM names are not (hence the qualified `<ontap_cluster>/<name>` root).
 
 **Operations**
@@ -226,10 +226,7 @@ types: `PodNode`, `K8sNode`, `PVCNode`, `ServiceNode`, `ExternalNode`,
 `NetAppAggrNode`, `NetAppNode`, `NetAppSVMNode`. Every attribute is a method on
 the interface returning its zero value for the kinds it does not apply to;
 serialisation goes through these methods — never through type switches in the
-serialiser. `namespace_owner`, `namespace_group`, `namespace_group_owner`, `namespace_alias`, `deployed_by` and `deployed_at` are not `GraphNode` methods.
-They live only on synthesised Cytoscape `namespace` and `application` groups,
-filled by `cytoscape.Serialise` from `Graph.NamespaceMetadata` (`NamespaceRef`)
-and `Graph.ApplicationMetadata` (`ApplicationRef`). Per-method semantics:
+serialiser. Per-method semantics:
 `.claude/rules/graph-model.md`.
 
 ### Test stack layers
@@ -260,7 +257,8 @@ commit the regenerated files. CI's `mocks-drift` job will fail otherwise.
 
 Spec-driven changes live under `openspec/changes/<name>/` with four artifacts
 in dependency order: **proposal → design + specs → tasks**. The
-`/opsx:*` commands and the `openspec` CLI manage the lifecycle.
+`openspec-*` skills and the `openspec` CLI manage the lifecycle. Neither is
+vendored in this repo; install them globally.
 
 Common openspec commands:
 
@@ -273,12 +271,12 @@ openspec archive "<name>"                           # promote to openspec/specs/
 ```
 
 Before archiving, check the implementation against the change with the
-`/opsx:verify` skill; the CLI has no `verify` subcommand.
+`openspec-verify-change` skill; the CLI has no `verify` subcommand.
 
 The capability specs under `openspec/specs/` are the current statement of
 behaviour. When making non-trivial behaviour changes, start a new change and write its delta specs under
 `openspec/changes/<name>/specs/<capability>/spec.md` before touching code;
-`openspec archive` (or `/opsx:sync`) promotes them into
+`openspec archive` (or the `openspec-sync-specs` skill) promotes them into
 `openspec/specs/<capability>/spec.md`.
 
 ## Repository conventions

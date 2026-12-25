@@ -248,10 +248,10 @@ const (
 	QContainerNetworkTransmit  Query = "container_network_transmit_bytes_total"
 
 	// cAdvisor root-cgroup (`id="/"`) usage: the node's whole-machine figures.
-	// These are LOGICAL names, like QAppMetadata: a Query value is also the
-	// self-metric `query` label and must be unique, and the four metrics above
-	// already carry their own names. RenderNodeUsage maps each to its metric;
-	// the logical name is never sent upstream.
+	// These are LOGICAL names: a Query value is also the self-metric `query`
+	// label and must be unique, and the four metrics above already carry their
+	// own names. RenderNodeUsage maps each to its metric; the logical name is
+	// never sent upstream.
 	QNodeRootCPUUsage         Query = "node_root_cpu_usage"
 	QNodeRootMemoryWorkingSet Query = "node_root_memory_working_set"
 	QNodeRootNetworkReceive   Query = "node_root_network_receive"
@@ -259,11 +259,10 @@ const (
 
 	// QAlerts is the Prometheus / vmalert ALERTS series — the alert overlay's
 	// single leg (the alert-overlay capability). It is the sole member of the
-	// FamilyAlerts family. FamilyAlerts is one of the two OPTIONAL families a
-	// valid routing table may leave unserved (the other is FamilyAppMeta):
-	// the alerting store is commonly a different installation from the one
-	// holding kube_*, and requiring it would invalidate every existing
-	// backends file.
+	// FamilyAlerts family. FamilyAlerts is the one OPTIONAL family a valid
+	// routing table may leave unserved: the alerting store is commonly a
+	// different installation from the one holding kube_*, and requiring it
+	// would invalidate every existing backends file.
 	//
 	// OPTIONAL in every direction: an unserved family, a query error, or an
 	// empty vector each leave every node without `data.alerts` and never fail
@@ -274,14 +273,6 @@ const (
 	// rejects it as an invalid query (a plain Prometheus) is asked once more
 	// with RenderAlertsPortable: alerts still attach, without a time.
 	QAlerts Query = "ALERTS"
-
-	// QAppMetadata is the LOGICAL name of the operator-configured
-	// application-metadata metric. It is the queryDims and queryFamily key,
-	// the self-metric `query` label, the span query_name and the tally key.
-	// It is never sent upstream as a metric name: the build issues
-	// RenderAppMetadata, which substitutes the configured metric. Render
-	// returns "" for it.
-	QAppMetadata Query = "app_metadata"
 )
 
 // queryDims is the hardcoded "which request dimension reaches which series"
@@ -378,10 +369,6 @@ var queryDims = map[Query]dims{
 
 	// Alerting store — az / env / namespace, but deliberately NOT cluster.
 	QAlerts: dimsAlerts,
-
-	// Application metadata — az / env / cluster / namespace. The issued
-	// metric name is configured; this entry is the logical query.
-	QAppMetadata: dimsNamespaced,
 
 	// Read unfiltered for every request.
 	QServiceGraphTotal:               dimsNone,
@@ -711,10 +698,6 @@ func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string 
 		// constant 1 — the alert's "last seen firing" time. Matching is
 		// unaffected. RenderAlertsPortable is the fallback form.
 		return fmt.Sprintf(`tlast_over_time(ALERTS%s[%s])`, fx, w)
-	case QAppMetadata:
-		// Logical name only: the issued query names the configured metric
-		// and goes through RenderAppMetadata, never through Render.
-		return ""
 	case QContainerCPUUsage, QContainerMemoryWorkingSet, QContainerNetworkReceive, QContainerNetworkTransmit,
 		QNodeRootCPUUsage, QNodeRootMemoryWorkingSet, QNodeRootNetworkReceive, QNodeRootNetworkTransmit:
 		// Range-only: each needs a node and a per-pod or per-node aggregation,

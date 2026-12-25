@@ -18,8 +18,7 @@ import (
 // and at least one chunk reached the upstream. mu MUST be the one *sync.Mutex
 // shared by every second-wave goroutine of this read (readTopology creates it
 // and threads it through readScopedQoS / readScopedPods / readScopedNodes /
-// readScopedControllers / readScopedAppMetadata): the QoS, pod, node,
-// controller and application-metadata waves run
+// readScopedControllers): the QoS, pod, node and controller waves run
 // concurrently and each may call this for its own families, and Go maps are
 // not safe for concurrent writes even to disjoint keys.
 func markScopeIssued(v *topologyVectors, mu *sync.Mutex, q promql.Query) {
@@ -55,17 +54,6 @@ func recovering(ctx context.Context, name promql.Query, run func() error) func()
 		defer recoverScopedPanic(ctx, name, &err)
 		return run()
 	}
-}
-
-// renderTopologyQuery is promql.Render for every leg except the
-// application-metadata one. That leg's PromQL names the configured metric;
-// the Instant query name stays the logical app_metadata, which is what
-// self-metrics, spans and the tally record.
-func renderTopologyQuery(name promql.Query, src *promql.AppMetadataSource, window time.Duration, keys promql.LabelKeys, sel promql.Selector) string {
-	if name == promql.QAppMetadata && src != nil {
-		return promql.RenderAppMetadata(*src, window, keys, sel)
-	}
-	return promql.Render(name, window, keys, sel)
 }
 
 // ReadTopology runs the topology queries in parallel and assembles the
@@ -110,7 +98,6 @@ func readTopology(
 	sel promql.Selector,
 	plan topologyPlan,
 ) (Topology, error) {
-	opts = opts.withAppMetadataDefaults()
 	keys := opts.LabelKeys
 	// Each goroutine writes a distinct field, so concurrent writes to v are
 	// race-free (no overlapping memory); g.Wait() establishes the happens-before
@@ -119,7 +106,6 @@ func readTopology(
 	// The parse must derive claim tokens exactly as the scope computation below
 	// did, or a claim could be fetched for and then not joined.
 	v.VolumeKey = opts.volumeKey()
-	v.AppMetadataSource = opts.AppMetadata
 	// Whether this build is in hub mode: the volume-label family read
 	// restricted to the rooted components, and the claim families read FROM
 	// those rows. A plan property and a configuration property (the byte
@@ -164,7 +150,7 @@ func readTopology(
 					err = fmt.Errorf("panic in %s query: %v", name, rec)
 				}
 			}()
-			out, err := q.Instant(ctx, string(name), renderTopologyQuery(name, opts.AppMetadata, window, keys, sel), end)
+			out, err := q.Instant(ctx, string(name), promql.Render(name, window, keys, sel), end)
 			*dst = out
 			return wrapQueryError(name, err)
 		}
@@ -214,7 +200,7 @@ func readTopology(
 	// families.
 	fetchOptionalTracking := func(name promql.Query, dst *model.Vector, degraded *bool) func() error {
 		return fetchOptionalVia(name, dst, degraded, func() (model.Vector, error) {
-			return q.Instant(ctx, string(name), renderTopologyQuery(name, opts.AppMetadata, window, keys, sel), end)
+			return q.Instant(ctx, string(name), promql.Render(name, window, keys, sel), end)
 		})
 	}
 	// fetchOptional is fetchOptionalTracking for the legs whose degrade needs no
@@ -244,33 +230,6 @@ func readTopology(
 				"error", qerr)
 			return q.Instant(ctx, string(name), promql.RenderAlertsPortable(window, keys, sel), end)
 		})
-	}
-
-	// fetchAppMetadata is the /v1/graph application-metadata leg. It wraps the
-	// raw upstream error with wrapQueryError before the shared classifier sees
-	// it (settleAppMetadataRead degrades only a *QueryError, and a bare
-	// q.Instant error is not one), and judges a done context on the group's ctx.
-	fetchAppMetadata := func(dst *model.Vector) func() error {
-		name := promql.QAppMetadata
-		return func() (err error) {
-			defer func() {
-				if rec := recover(); rec != nil {
-					slog.ErrorContext(ctx, "panic in optional topology query",
-						"query", string(name),
-						"panic", fmt.Sprint(rec),
-						"stack", string(debug.Stack()),
-					)
-					err = fmt.Errorf("panic in %s query: %v", name, rec)
-				}
-			}()
-			out, qerr := q.Instant(ctx, string(name), renderTopologyQuery(name, opts.AppMetadata, window, keys, sel), end)
-			rows, err := settleAppMetadataRead(ctx, out, wrapQueryError(name, qerr))
-			if err != nil {
-				return err
-			}
-			*dst = rows
-			return nil
-		}
 	}
 
 	// Second-wave prerequisites. Each is closed when its leg returns, whatever it
@@ -311,13 +270,7 @@ func readTopology(
 	// svmRows are phase 1's SVM-group rows, kept apart for owner completion.
 	// Written by the phase-1 leg before volumeLabelsDone closes.
 	var svmRows model.Vector
-	// An unserved appmeta family is the unset metric: the leg is not added,
-	// so no query is issued and nothing is tallied.
-	legSrc := opts.AppMetadata
-	if !appMetadataServed(q) {
-		legSrc = nil
-	}
-	legs := topologyLegs(&v, legSrc)
+	legs := topologyLegs(&v)
 	start := func(l topologyLeg) {
 		var run func() error
 		switch {
@@ -328,9 +281,6 @@ func readTopology(
 			// request, so it runs beside ALERTS. The done-signal also gates
 			// the claim read and owner completion.
 			run = readRootedVolumeLabels(ctx, q, end, plan.phaseOne, l.dst, &svmRows)
-		case l.query == promql.QAppMetadata:
-			// Degrades on every plan: the metric feeds only the group fields.
-			run = fetchAppMetadata(l.dst)
 		case !l.optional || plan.failsClosed(l.query):
 			run = fetch(l.query, l.dst)
 		case l.query == promql.QAlerts:
@@ -466,11 +416,7 @@ func readTopology(
 	// pod wave has landed (podsDone closes on every return path of
 	// readScopedPods, success or failure, so the two later waves compute an
 	// empty scope and issue nothing rather than block forever when the pod wave
-	// fails). The application-metadata read is one more wave beside the
-	// controllers: it waits on that same pod wave and on the claim-info read,
-	// then restricts the metric to the union of their namespaces.
-	// storageSkippedLegs keeps the unscoped first-wave copy from running; this
-	// wave does not consult that skip set.
+	// fails).
 	switch plan.kind {
 	case graph.StorageRootNode:
 		if len(plan.nodeRoots) > 0 && !plan.readsK8sWorkload() {
@@ -523,9 +469,6 @@ func readTopology(
 		g.Go(recovering(ctx, promql.QPodOwner, func() error {
 			return readScopedControllers(ctx, q, window, end, opts, sel, &v, &scopeMu, podsDone)
 		}))
-		g.Go(recovering(ctx, promql.QAppMetadata, func() error {
-			return readScopedAppMetadata(ctx, q, window, end, opts, sel, &v, &scopeMu, podsDone, pvcInfoDone)
-		}))
 	}
 	if err := g.Wait(); err != nil {
 		return Topology{}, fmt.Errorf("topology fan-out: %w", err)
@@ -554,18 +497,16 @@ func readTopology(
 // NetApp storage, is never named. QVolumeLabels stays in the list so that
 // exclusion is pinned through Reaches rather than through an omission.
 //
-// An OPTIONAL family (Family.Optional — FamilyAlerts and FamilyAppMeta) is excluded
+// An OPTIONAL family (Family.Optional — FamilyAlerts) is excluded
 // on a DIFFERENT axis, and it needs its own rule because Reaches cannot
 // express it: ALERTS does carry az / env / namespace, so Reaches is true for
 // exactly the dimensions this Warn tests. What makes it wrong to report is
 // that an empty alert vector is the HEALTHY estate — the normal, desired
 // outcome — not evidence of a labelling mistake. The family is also the one a
 // table may legitimately leave unserved, in which case the router hands back
-// an empty vector by design. QAlerts and QAppMetadata stay in the candidate
-// list for the same reason QVolumeLabels does: the exclusion is enforced by
-// an explicit rule rather than by omission from a list. An unset metric
-// leaves QAppMetadata out of the tally, so the present-and-zero check never
-// sees it.
+// an empty vector by design. QAlerts stays in the candidate list for the same
+// reason QVolumeLabels does: the exclusion is enforced by an explicit rule
+// rather than by omission from a list.
 //
 // It is a Warn, not an error, and stays quiet for every unfiltered build.
 func warnSelectorFamilyEmpty(ctx context.Context, sel promql.Selector, keys promql.LabelKeys, raw map[string]int) {
@@ -575,7 +516,7 @@ func warnSelectorFamilyEmpty(ctx context.Context, sel promql.Selector, keys prom
 	var empty []string
 	for _, q := range []promql.Query{
 		promql.QKubeletVolumeUsedBytes, promql.QKubeletVolumeCapacityBytes, promql.QVolumeLabels,
-		promql.QAlerts, promql.QAppMetadata,
+		promql.QAlerts,
 	} {
 		if fam, ok := promql.FamilyOf(q); ok && fam.Optional() {
 			continue

@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -84,6 +84,14 @@ type NodePodUsageRequest struct {
 	MaxSeries int
 	// LabelKeys names the az / env labels; the zero value means the defaults.
 	LabelKeys promql.LabelKeys
+	// ResolveApplications also resolves each discovered pod's ArgoCD
+	// Application into PodUsage.Application, with the graph build's rules,
+	// through routed kube-state-metrics instant queries issued beside the
+	// usage legs. The querier must then also be a promql.Querier, and neither
+	// label key may be namespace or pod. An upstream error on those queries
+	// degrades: every Application is left empty and
+	// NodePodUsage.ApplicationsDegraded is set.
+	ResolveApplications bool
 }
 
 // UsagePoint is one evaluated step of a usage series.
@@ -115,6 +123,10 @@ type PodUsage struct {
 	// host-network pod and for a pod seen only through cAdvisor.
 	NetworkReceiveBytesPerSecond  []UsagePoint
 	NetworkTransmitBytesPerSecond []UsagePoint
+	// Application is the pod's ArgoCD Application, set only under
+	// NodePodUsageRequest.ResolveApplications. Empty for a pod with none, for
+	// a pod seen only through cAdvisor, and when the lookup degraded.
+	Application string
 }
 
 // InterfaceUsage is one host network interface's traffic.
@@ -156,6 +168,9 @@ type NodePodUsage struct {
 	NodeUsage NodeUsage
 	// Pods are ordered by namespace, then pod name.
 	Pods []PodUsage
+	// ApplicationsDegraded reports that the requested Application lookup
+	// failed on an upstream query, so every PodUsage.Application is empty.
+	ApplicationsDegraded bool
 }
 
 // nodeUsageLegs are the eight range legs, in the fixed order the reads array
@@ -182,21 +197,32 @@ const (
 	legNodeTransmit
 )
 
-// nodeUsageReads holds every leg's result.
+// nodeUsageReads holds every leg's result. apps and appsErr are the
+// Application wave's, written once by its goroutine and read after Wait.
 type nodeUsageReads struct {
-	rows []map[string]string
-	mats [len(nodeUsageLegs)]model.Matrix
+	rows    []map[string]string
+	mats    [len(nodeUsageLegs)]model.Matrix
+	apps    map[promql.NamePair]string
+	appsErr error
 }
 
 // ResolveNodePodUsage reports which pods ran on one node over [Start, End] and
 // how their CPU, memory and network use moved, together with the node's own
 // whole-machine use. It issues one kube_pod_info label query and eight cAdvisor
-// range queries concurrently; any failure fails the request and no partial
-// result is returned.
+// range queries concurrently; any failure of those fails the request and no
+// partial result is returned.
+//
+// With ResolveApplications set, the discovered pods' Applications are resolved
+// as ResolvePodApplications resolves them, at End over the discovery window
+// and without its size bounds, in one to three rounds of instant queries that
+// start as soon as discovery returns, beside the range legs. An upstream error
+// there degrades to empty Applications and ApplicationsDegraded; a done
+// context or any other error fails the request.
 //
 // Outcomes are checked in a fixed order: a validation failure (before any
 // query); a query failure or an exceeded series bound; ErrNodeNotObserved;
-// ErrNoUsageSeries; success.
+// ErrNoUsageSeries; an Application lookup failure that does not degrade;
+// success, degraded or not.
 func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequest) (NodePodUsage, error) {
 	// Wall clock only: a monotonic reading would make the validated length and
 	// the discovery window disagree with the range actually queried.
@@ -204,6 +230,13 @@ func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsa
 	p, err := req.validate()
 	if err != nil {
 		return NodePodUsage{}, err
+	}
+	if req.ResolveApplications {
+		iq, ok := q.(promql.Querier)
+		if !ok || iq == nil {
+			return NodePodUsage{}, fmt.Errorf("%w: ResolveApplications needs a querier that is also a promql.Querier", ErrInvalidNodePodUsageRequest)
+		}
+		p.apps = bindZone(iq, nodeUsageSelector(req))
 	}
 	reads, err := readNodeUsage(ctx, q, req, p)
 	if err != nil {
@@ -213,20 +246,84 @@ func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsa
 	if err := checkNodeUsageOutcome(req, reads, len(pods)); err != nil {
 		return NodePodUsage{}, err
 	}
+	degraded, err := settleNodeApplications(ctx, &reads)
+	if err != nil {
+		return NodePodUsage{}, err
+	}
 	return NodePodUsage{
-		Cluster:   req.AZ + "-" + req.Env + "-" + req.Cluster,
-		Node:      req.Node,
-		Start:     req.Start,
-		End:       req.End,
-		Step:      req.Step,
-		Lookback:  p.lookback,
-		NodeUsage: assembleNode(reads),
-		Pods:      assemblePods(pods, reads),
+		Cluster:              req.AZ + "-" + req.Env + "-" + req.Cluster,
+		Node:                 req.Node,
+		Start:                req.Start,
+		End:                  req.End,
+		Step:                 req.Step,
+		Lookback:             p.lookback,
+		NodeUsage:            assembleNode(reads),
+		Pods:                 assemblePods(pods, reads),
+		ApplicationsDegraded: degraded,
 	}, nil
 }
 
+// nodeUsageSelector is the request's one zone and cluster.
+func nodeUsageSelector(req NodePodUsageRequest) promql.Selector {
+	return promql.Selector{AZ: []string{req.AZ}, Env: []string{req.Env}, Cluster: []string{req.Cluster}}
+}
+
+// startApplicationWave starts the Application rounds for the discovered pods
+// as one more member of the usage errgroup, under its context, so a failed
+// usage leg cancels them. The member always returns nil: its outcome travels on
+// reads and is settled after the usage checks, so an Application failure never
+// cancels a usage leg. No pod, no wave.
+func startApplicationWave(g *errgroup.Group, gctx context.Context, req NodePodUsageRequest, p nodeUsageParams, rows []map[string]string, reads *nodeUsageReads) {
+	discovered := discoveredPods(rows)
+	if len(discovered) == 0 {
+		return
+	}
+	pairs := make([]promql.NamePair, 0, len(discovered))
+	for k := range discovered {
+		pairs = append(pairs, promql.NamePair{Namespace: k.namespace, Name: k.pod})
+	}
+	pairs = promql.SortedNamePairs(pairs)
+	g.Go(func() error {
+		reads.apps, reads.appsErr = resolveNodeApplications(gctx, req, p, pairs)
+		return nil
+	})
+}
+
+func resolveNodeApplications(ctx context.Context, req NodePodUsageRequest, p nodeUsageParams, pairs []promql.NamePair) (apps map[promql.NamePair]string, err error) {
+	defer recoverScopedPanic(ctx, promql.QPodOwner, &err)
+	return resolveApplicationsByPair(ctx, p.apps, req.End.Sub(req.Start)+p.lookback, req.End,
+		Options{LabelKeys: req.LabelKeys}, nodeUsageSelector(req), pairs, nil)
+}
+
+// settleNodeApplications classifies the Application wave's outcome: a done
+// request context fails with it, an upstream query error degrades to no
+// Application at all (never the part that resolved, which could put a
+// CronJob's Application on a Job that has its own) with one Warn naming the
+// query, and anything else fails. The Warn carries no error chain, which can
+// embed a backend URL.
+func settleNodeApplications(ctx context.Context, reads *nodeUsageReads) (degraded bool, err error) {
+	if reads.appsErr == nil {
+		return false, nil
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		if errors.Is(reads.appsErr, cerr) {
+			return false, fmt.Errorf("node pod usage: applications: %w", reads.appsErr)
+		}
+		return false, fmt.Errorf("node pod usage: applications: %w: %w", cerr, reads.appsErr)
+	}
+	if qe, ok := errors.AsType[*QueryError](reads.appsErr); ok {
+		slog.WarnContext(ctx, "node pod usage: application lookup failed; continuing without applications",
+			"query", qe.Query)
+		reads.apps = nil
+		return true, nil
+	}
+	return false, fmt.Errorf("node pod usage: applications: %w", reads.appsErr)
+}
+
 // readNodeUsage runs the nine legs in one errgroup: the first error cancels the
-// rest. The series bound is checked after every leg returned, in the fixed leg
+// rest. Under ResolveApplications the discovery leg also starts the
+// Application wave in the same group; the wave never fails the group (see
+// startApplicationWave). The series bound is checked after every leg returned, in the fixed leg
 // order, so the error names the same leg whichever finished first. The node
 // network legs count interfaces, and a CNI that gives each pod its own
 // host-side interface (Calico cali*) makes that count grow with the pods seen
@@ -240,9 +337,12 @@ func readNodeUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequ
 			return fmt.Errorf("node pod usage: pod discovery: %w", err)
 		}
 		reads.rows = rows
+		if p.apps != nil {
+			startApplicationWave(g, gctx, req, p, rows, &reads)
+		}
 		return nil
 	})
-	sel := promql.Selector{AZ: []string{req.AZ}, Env: []string{req.Env}, Cluster: []string{req.Cluster}}
+	sel := nodeUsageSelector(req)
 	for i, query := range nodeUsageLegs {
 		g.Go(func() error {
 			mat, err := q.QueryRange(gctx, promql.RangeQuery{
@@ -310,10 +410,12 @@ func checkNodeUsageOutcome(req NodePodUsageRequest, reads nodeUsageReads, discov
 	return nil
 }
 
-// nodeUsageParams are the values validation derives from a request.
+// nodeUsageParams are the values validation derives from a request, plus the
+// bound Application querier, nil unless the request opted in.
 type nodeUsageParams struct {
 	lookback  time.Duration
 	maxSeries int
+	apps      promql.Querier
 }
 
 // validate checks the whole request before any query, so a bad value can
@@ -355,20 +457,18 @@ func (r NodePodUsageRequest) validateIdentity() error {
 	return nil
 }
 
+// validateLabelKeys reserves the labels the usage queries match on and, with
+// the Application opt-in, the two the Application reads match on for every
+// pod: namespace and pod. An env key `pod` would otherwise render pod="<env>"
+// beside the pod alternation and leave every Application empty with no error.
+// The controller families' own identity labels (replicaset, job_name, …) are
+// not reserved, as on the graph build.
 func (r NodePodUsageRequest) validateLabelKeys() error {
-	keys := r.LabelKeys.OrDefault()
-	for _, k := range []struct{ name, val string }{{"az", keys.AZ}, {"env", keys.Env}} {
-		if !promql.IsLabelName(k.val) || strings.HasPrefix(k.val, "__") {
-			return fmt.Errorf("%s label key %q is not a valid label name", k.name, k.val)
-		}
-		if k.val == "cluster" || k.val == "node" {
-			return fmt.Errorf("%s label key %q collides with the %s label", k.name, k.val, k.val)
-		}
+	reserved := []string{"cluster", "node"}
+	if r.ResolveApplications {
+		reserved = append(reserved, "namespace", "pod")
 	}
-	if keys.AZ == keys.Env {
-		return fmt.Errorf("az and env label keys are both %q", keys.AZ)
-	}
-	return nil
+	return validateLabelKeyBinding(r.LabelKeys, reserved...)
 }
 
 func (r NodePodUsageRequest) validateRange() error {

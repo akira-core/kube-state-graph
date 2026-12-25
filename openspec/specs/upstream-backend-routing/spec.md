@@ -25,7 +25,7 @@ The server SHALL accept a routing table, written in YAML or JSON in a file whose
 #### Scenario: Valid table accepted
 
 - **WHEN** the server starts with a table declaring backend `zone-a` (`families: [ksm, kubelet, servicegraph, probe]`, `zones: [zone-a]`) and backend `netapp-a` (`families: [harvest]`, `zones: [zone-a]`)
-- **THEN** startup succeeds, an Info log names both backends and their families, and an Info states that no backend serves `alerts` or `appmeta`
+- **THEN** startup succeeds, an Info log names both backends and their families, and an Info states that no backend serves `alerts`
 
 #### Scenario: JSON and YAML forms are equivalent
 
@@ -56,34 +56,9 @@ Validation SHALL reject a table that is empty, declares a duplicate `name`, decl
 - **WHEN** the table declares backends covering `ksm`, `kubelet`, `servicegraph` and `probe` but no backend declaring `harvest`
 - **THEN** validation fails with an error naming the `harvest` family
 
-### Requirement: Optional alerts and application-metadata families
-
-The `alerts` and `appmeta` families SHALL be **optional**: a table serving either on no backend SHALL be accepted. With `alerts` unserved the server SHALL issue no `ALERTS` query and log one Info stating that the alert overlay is disabled; with `appmeta` unserved it SHALL issue no application-metadata query (see the `app-metadata-source` capability).
-
-#### Scenario: Optional family left unserved accepted
-
-- **WHEN** the table declares backends covering all five required families and none declaring `alerts` or `appmeta`
-- **THEN** validation succeeds
-
-#### Scenario: Unserved optional families issue no query
-
-- **WHEN** no backend serves `alerts` and no backend serves `appmeta`
-- **THEN** no `ALERTS` query is issued and one Info log states that the alert overlay is disabled
-- **AND** no application-metadata query is issued
-
-#### Scenario: Alerts served by a dedicated backend
-
-- **WHEN** the table additionally declares backend `vmalert-a` (`families: [alerts]`, `zones: [zone-a]`)
-- **THEN** startup succeeds and every `ALERTS` query for `az=zone-a` is issued only to `vmalert-a`
-
-#### Scenario: Application metadata served by a dedicated backend
-
-- **WHEN** the table additionally declares backend `meta-a` (`families: [appmeta]`, `zones: [zone-a]`) and the application-metadata metric is configured
-- **THEN** startup succeeds and every application-metadata query for `az=zone-a` is issued only to `meta-a`
-
 ### Requirement: Query family classification
 
-Every upstream query the server issues SHALL belong to exactly one of seven fixed families through a hardcoded mapping with no configuration surface. The classification table SHALL be exhaustive over the query set by construction: a query with no declared family SHALL be a build-time failure of the repository's own test suite, not a runtime default.
+Every upstream query the server issues SHALL belong to exactly one of six fixed families through a hardcoded mapping with no configuration surface. The classification table SHALL be exhaustive over the query set by construction: a query with no declared family SHALL be a build-time failure of the repository's own test suite, not a runtime default.
 
 #### Scenario: Family membership
 
@@ -93,7 +68,6 @@ Every upstream query the server issues SHALL belong to exactly one of seven fixe
 - **AND** `harvest` holds every NetApp Harvest series: `volume_labels`, the six `qos_*` workload families, the two `qos_policy_fixed_max_throughput_*` families, `aggr_new_status`, `aggr_space_used`, `aggr_space_total`, `node_new_status`, `node_labels`, `node_cpu_busy`, `node_total_ops`, `node_total_latency`, `node_total_data`
 - **AND** `servicegraph` holds the three `traces_service_graph_*` series, and `probe` the `up{}` probe
 - **AND** `alerts` holds the `ALERTS` series (the `alert-overlay` capability); it is zone-routable (`az` selects its backends, and `az` / `env` / `namespace` are rendered as matchers on it) and a valid table may leave it unserved
-- **AND** `appmeta` holds the operator-named application-metadata metric (the `app-metadata-source` capability), classified under its logical query name `app_metadata` whatever metric name is configured; it is zone-routable, with `az` / `env` / `cluster` / `namespace` rendered as matchers, and a valid table may leave it unserved
 
 #### Scenario: Every query is classified
 
@@ -111,12 +85,6 @@ Every upstream query the server issues SHALL belong to exactly one of seven fixe
 - **WHEN** the table declares one backend serving `ksm` at one URL and another serving `alerts` at a different URL
 - **THEN** the `ALERTS` query is sent only to the second URL and never to the first
 
-#### Scenario: Application metadata separable from kube-state-metrics
-
-- **WHEN** the table declares one backend serving `ksm` at one URL and another serving `appmeta` at a different URL, and the metric is configured as `argocd_app_pod_info`
-- **THEN** the query reading `argocd_app_pod_info` is sent only to the second URL and never to the first
-- **AND** configuring the application-metadata metric's NAME does not change its family, which stays a hardcoded contract
-
 #### Scenario: cAdvisor follows the kubelet family
 
 - **WHEN** the table declares one backend serving `ksm` at one URL and another serving `kubelet` at a different URL
@@ -124,7 +92,7 @@ Every upstream query the server issues SHALL belong to exactly one of seven fixe
 
 ### Requirement: Caller-declared family for the label query
 
-A **caller-declared** family SHALL be the only exception to deriving the family from the query name, confined to the embedder-facing label query of the `metrics-label-query` capability. It SHALL be validated against the same seven names and dispatched through the **unchanged** rules of this capability; it SHALL NOT introduce a second dispatch policy, widen the family set, or make the family of a server-issued query configurable.
+A **caller-declared** family SHALL be the only exception to deriving the family from the query name, confined to the embedder-facing label query of the `metrics-label-query` capability. It SHALL be validated against the same six names and dispatched through the **unchanged** rules of this capability; it SHALL NOT introduce a second dispatch policy, widen the family set, or make the family of a server-issued query configurable.
 
 #### Scenario: Caller-declared family dispatches through the same rules
 
@@ -140,7 +108,7 @@ A **caller-declared** family SHALL be the only exception to deriving the family 
 
 ### Requirement: Backend selection by requested availability zone
 
-For a query of family `F` under a request whose `az` dimension carries the value set `A`, the query SHALL be issued to the backends whose `families` contains `F`, restricted, when `F` is a **zone-routed** family (`ksm`, `kubelet`, `harvest`, `alerts`, `appmeta`) and `A` is non-empty, to those whose `zones` set is empty (catch-all) **or** intersects `A`. For a family that is not zone-routed (`servicegraph`, `probe`), the `zones` field SHALL be ignored entirely.
+For a query of family `F` under a request whose `az` dimension carries the value set `A`, the query SHALL be issued to the backends whose `families` contains `F`, restricted, when `F` is a **zone-routed** family (`ksm`, `kubelet`, `harvest`, `alerts`) and `A` is non-empty, to those whose `zones` set is empty (catch-all) **or** intersects `A`. For a family that is not zone-routed (`servicegraph`, `probe`), the `zones` field SHALL be ignored entirely.
 
 #### Scenario: Zone selects a single backend
 
@@ -356,13 +324,13 @@ A backend naming neither credential variable SHALL fall back to the global `KSG_
 
 ### Requirement: Single-backend compatibility mode
 
-When no routing-table file is configured, the server SHALL behave as a table declaring exactly one backend: named `default`, addressed at `--prom-url`, serving **all seven** families (the five required plus `alerts` and `appmeta`), with no `zones` (a catch-all). When both a routing-table file and `--prom-url` are configured, the file SHALL take precedence and a Warn SHALL be logged stating that `--prom-url` is ignored.
+When no routing-table file is configured, the server SHALL behave as a table declaring exactly one backend: named `default`, addressed at `--prom-url`, serving **all six** families (the five required plus `alerts`), with no `zones` (a catch-all). When both a routing-table file and `--prom-url` are configured, the file SHALL take precedence and a Warn SHALL be logged stating that `--prom-url` is ignored.
 
 #### Scenario: Implicit table output matches the pre-routing deployment
 
 - **WHEN** no routing-table file is configured
 - **THEN** every query is issued to exactly one destination, and every rendered query string, merge result, and serialised response body is byte-identical to the same deployment before backend routing existed, apart from the `data.status` keys the graph-api "Node `status` attribute" requirement adds on every build
-- **AND** the added `ALERTS` leg contributes nothing to the body when the store holds no `ALERTS` series, and no application-metadata query is issued unless its metric is configured
+- **AND** the added `ALERTS` leg contributes nothing to the body when the store holds no `ALERTS` series
 
 #### Scenario: No table configured behaves as today
 
@@ -443,7 +411,7 @@ The routing file's schema, its parse, its credential resolution, and its hot-rel
 #### Scenario: An embedder builds the implicit table without a file
 
 - **WHEN** an external module has a single upstream endpoint and no routing file
-- **THEN** an exported helper produces the single-backend compatibility table — one catch-all backend named `default` serving all seven families — without touching the filesystem
+- **THEN** an exported helper produces the single-backend compatibility table — one catch-all backend named `default` serving all six families — without touching the filesystem
 
 #### Scenario: An embedder hot-reloads without re-implementing the loop
 
@@ -787,3 +755,36 @@ Each backend request of a range query that succeeds SHALL observe the number of 
 
 - **WHEN** a range query fails on backend `zone-b`
 - **THEN** `kube_state_graph_backend_query_failures_total{backend="zone-b"}` increments
+
+### Requirement: Optional alerts family
+
+The `alerts` family SHALL be **optional**, and it SHALL be the only optional family: a table serving it on no backend SHALL be accepted. With `alerts` unserved the server SHALL issue no `ALERTS` query and log one Info stating that the alert overlay is disabled.
+
+#### Scenario: Alerts left unserved accepted
+
+- **WHEN** the table declares backends covering all five required families and none declaring `alerts`
+- **THEN** validation succeeds
+
+#### Scenario: Unserved alerts issue no query
+
+- **WHEN** no backend serves `alerts`
+- **THEN** no `ALERTS` query is issued and one Info log states that the alert overlay is disabled
+
+#### Scenario: Alerts served by a dedicated backend
+
+- **WHEN** the table additionally declares backend `vmalert-a` (`families: [alerts]`, `zones: [zone-a]`)
+- **THEN** startup succeeds and every `ALERTS` query for `az=zone-a` is issued only to `vmalert-a`
+
+### Requirement: The retired appmeta family is an unknown family
+
+A routing table naming the family `appmeta`, which earlier releases accepted, SHALL be rejected as any other unknown family is. It SHALL NOT be ignored, so a backend declared only for it cannot stay in a table unnoticed.
+
+#### Scenario: Startup with a table naming appmeta
+
+- **WHEN** the server starts with a table in which any backend declares `appmeta`
+- **THEN** validation fails with an error naming the backend and the unknown family `appmeta`, and the process exits non-zero before binding the listener
+
+#### Scenario: Reload of a table naming appmeta
+
+- **WHEN** a running server reloads a table in which a backend declares `appmeta`
+- **THEN** the reload is rejected and the previous table keeps serving
