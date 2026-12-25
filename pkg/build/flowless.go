@@ -59,10 +59,18 @@ func readFlowlessHarvest(
 	}
 }
 
+// waitSignal waits for the leg behind done and reports whether its answer may be
+// read. False means ctx ended: a sibling leg failed, or the caller went away.
+// The group already carries a sibling's error, and Builder.freeze reports the
+// caller's, so a wave that gets false returns nil and issues nothing.
+//
+// The context is checked again after done: a leg that was itself waiting closes
+// done on giving up too, and the slots it waited for may then still be being
+// written. Reading them would be a data race, not merely a short read.
 func waitSignal(ctx context.Context, done <-chan struct{}) bool {
 	select {
 	case <-done:
-		return true
+		return ctx.Err() == nil
 	case <-ctx.Done():
 		return false
 	}

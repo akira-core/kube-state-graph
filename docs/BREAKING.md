@@ -1,3 +1,27 @@
+# NOT breaking — storing finished graphs outside the engine
+
+*Change: `add-result-cache-support`.*
+
+**What changed.** Additions for embedders that keep finished bodies in a store of their own, none with an HTTP route:
+
+- `kubegraph.Engine.BuildResult(ctx, endpoint, values)` returns the body of the matching `*FromValues` method with the aligned `Start` / `End` and `DegradedInputs`, the sorted names of the inputs whose read failed and was skipped (nil for a complete build). `graph.Graph` carries the same field.
+- `kubegraph.Engine.CacheKey(endpoint, values)` returns one key per distinct request without a query. It starts with the new `kubegraph.BodyVersion`, which is raised whenever a body changes for the same request and data. The key does not identify the engine, so a shared store needs your own namespace in front of it. See [`upstream-backend-routing.md`](upstream-backend-routing.md#storing-results-outside-the-engine).
+- The self-metric `kube_state_graph_query_cache_oversized_total` counts upstream results that are never cached because one of them costs more than the whole budget. An embedder's recorder gets it by also implementing `promql.CacheOversizedMetrics`.
+
+Three corrections come with them:
+
+- **A build whose context ended is an error.** `Build`, `BuildStorage` and `BuildK8s` could return a graph with parts missing and a nil error when the context ended between two rounds of reads, during route resolution, or while every query was answered from the cache. They now return the `timeout` or `canceled` build error.
+- **A storage or k8s build no longer races with itself when its context ends.** A read that gave up waiting could let a later one use rows that were still being written.
+- **A negative `kubegraph.Options.QueryCacheTTL` disables the query-result cache**, as documented. It used to run the cache with the default 60 s lifetime.
+
+**Unchanged.** No HTTP route, flag, parameter, response body, status or existing self-metric moves: the server already answered `504` / `499` for an ended context. No signature changes, and a recorder that implements only `promql.CacheMetrics` works as before. No upstream query is added or removed.
+
+**Who is affected.** Nobody through the additions. An embedder that sets a negative `QueryCacheTTL` loses the cache it asked to turn off, so repeated builds query the upstream again. An embedder that used the graph of a build whose context had ended now gets the error.
+
+**Migration.** Use `QueryCacheTTL: 0` for the default lifetime. Rollback is pinning the previous version.
+
+---
+
 # BREAKING — OpenTelemetry v1.48: exporter settings, span names and module requirements
 
 *Change: dependency bump (the OpenTelemetry family).*

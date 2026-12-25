@@ -66,11 +66,7 @@ func readScopedNodes(
 	scopeMu *sync.Mutex,
 	podsDone <-chan struct{},
 ) error {
-	select {
-	case <-podsDone:
-	case <-ctx.Done():
-		// A sibling leg failed (or the caller went away). The group already
-		// carries that error; adding another would only mask it.
+	if !waitSignal(ctx, podsDone) {
 		return nil
 	}
 

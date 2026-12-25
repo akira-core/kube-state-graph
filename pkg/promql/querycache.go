@@ -37,6 +37,16 @@ type CacheMetrics interface {
 	SetCacheSeries(n int)
 }
 
+// CacheOversizedMetrics is the OPTIONAL upgrade interface a CacheMetrics
+// implementation may satisfy to count the results that are never cached because
+// one of them costs more than the whole budget. Such a query reaches the upstream
+// on every build, and no other observation tells it from an ordinary miss.
+// Separate from CacheMetrics because that interface is exported. It is looked for
+// on the recorder that satisfies CacheMetrics, and on no other.
+type CacheOversizedMetrics interface {
+	IncCacheOversized()
+}
+
 func cacheMetricsOf(m Metrics) CacheMetrics {
 	if cm, ok := m.(CacheMetrics); ok && cm != nil {
 		return cm
@@ -51,6 +61,7 @@ func (noopCacheMetrics) IncCacheMiss()      {}
 func (noopCacheMetrics) IncCacheCoalesced() {}
 func (noopCacheMetrics) IncCacheEviction()  {}
 func (noopCacheMetrics) SetCacheSeries(int) {}
+func (noopCacheMetrics) IncCacheOversized() {}
 
 // cacheKey identifies one upstream result. store is a per-Router id standing
 // for a backend store's (url, credentials) identity, so the key never holds a
@@ -102,9 +113,10 @@ type queryCache struct {
 	items map[cacheKey]*list.Element
 	// size is the budget charged (entryCost summed); series is what the
 	// series gauge reports — the two differ by the query-length charge.
-	size    int
-	series  int
-	metrics CacheMetrics
+	size      int
+	series    int
+	metrics   CacheMetrics
+	oversized CacheOversizedMetrics
 }
 
 // newQueryCache returns nil when maxSeries <= 0, disabling the cache.
@@ -121,13 +133,18 @@ func newQueryCache(maxSeries int, ttl time.Duration, m CacheMetrics, now func() 
 	if m == nil {
 		m = noopCacheMetrics{}
 	}
+	oversized, ok := m.(CacheOversizedMetrics)
+	if !ok {
+		oversized = noopCacheMetrics{}
+	}
 	return &queryCache{
-		max:     maxSeries,
-		ttl:     ttl,
-		now:     now,
-		ll:      list.New(),
-		items:   make(map[cacheKey]*list.Element),
-		metrics: m,
+		max:       maxSeries,
+		ttl:       ttl,
+		now:       now,
+		ll:        list.New(),
+		items:     make(map[cacheKey]*list.Element),
+		metrics:   m,
+		oversized: oversized,
 	}
 }
 
@@ -168,13 +185,15 @@ func (c *queryCache) get(k cacheKey) (model.Vector, bool) {
 
 // put inserts v under k. It first releases expired entries from the
 // least-recently-used end, then evicts live least-recently-used entries until
-// the new one fits. A result larger than the whole budget is not cached.
+// the new one fits. A result that costs more than the whole budget is counted
+// and not cached.
 func (c *queryCache) put(k cacheKey, v model.Vector) {
 	if c == nil {
 		return
 	}
 	cost := entryCost(k, v)
 	if cost > c.max {
+		c.oversized.IncCacheOversized()
 		return
 	}
 	if v == nil {

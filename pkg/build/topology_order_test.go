@@ -107,7 +107,8 @@ func TestParseTopology_IsOrderInsensitiveAcrossKeys(t *testing.T) {
 	body := func(v topologyVectors) string {
 		topology := parseTopology(v, opts.LabelKeys)
 		nodes, edges := assemble(topology, ServiceGraphResult{})
-		g := b.freeze(t.Context(), topology, nodes, edges)
+		g, err := b.freeze(t.Context(), topology, nodes, edges)
+		require.NoError(t, err)
 		return planBodyJSON(t, cytoscape.Serialise(g, graph.Project(g, graph.Scope{Inventory: true})))
 	}
 

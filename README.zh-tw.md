@@ -267,6 +267,8 @@ env:
 
 `pkg/kubegraph.Engine` 執行與 server 相同的 parse → build → project → serialise 流程但不經 HTTP，然而它**不套用預設的建圖期限**，也不套用 server 的任何請求上限（`--build-timeout`、`--max-inflight-builds`、`--max-window` 都位於 HTTP 層）。`Build*` 呼叫會執行到它的 context 允許為止，因此請傳入帶期限的 context（`context.WithTimeout`），並自行限制並行度。`Options.APITimeout` 只約束建圖內的 retention 探針。parser 的上限——每個 selector 參數最多 100 個相異值、root 的 chunk 上限——在 process 內同樣適用。
 
+若要把完成的 body 存在 engine 之外，請用 `Engine.CacheKey` 取得 key、用 `Engine.BuildResult` 取得 body：結果同時列出讀取失敗的輸入，讓不完整的 graph 只保留很短的時間。key 只描述請求，不描述 engine，因此請在前面加上你自己的 namespace。詳見[儲存結果](docs/upstream-backend-routing.md#storing-results-outside-the-engine)。
+
 import 本 module 會把你自己的依賴下限抬高到它的 `go.mod`（`go 1.27.1`、`prometheus/client_golang` v1.25、`go.opentelemetry.io/otel` v1.48、`k8s.io/*` v0.37），`pkg/` 在 Go 1.27.1 上建置與測試。如果你會連結 `pkg/route`，請明確把 `istio.io/api` 降到 `istio.io/istio` 所依據的 pseudo-version（`go get istio.io/api@v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80`）：minimum-version selection 會保留你的 module 原本要求的 v1.32.x，而 `istio.io/istio` 無法與它一起編譯。如果你的程式自己呼叫 Prometheus 的 `v1.API`，請注意 `client_golang` v1.25 讓 `Query`、`QueryRange`、`LabelNames`、`LabelValues`、`Series` 多回傳一個 `Infos`——詳見 [`docs/BREAKING.md`](docs/BREAKING.md)。
 
 有三個查詢不需跑 graph build。`build.ResolvePodApplication` 解析單一 pod 的 ArgoCD Application；`build.ResolvePodApplications` 以一到三 round 的 query 解析同一 cluster 最多 1600 個 pod 的 Application。`build.ResolveNodePodUsage` 回傳某個 node 在指定時間範圍內跑過的每個 pod 及其 CPU、記憶體與網路趨勢，外加 node 本身 root cgroup 的 CPU、記憶體與逐一 interface 的網路流量；資料經由 `promql.Router` 的 range query 從 cAdvisor 讀取；設定 `ResolveApplications` 時另外附上每個 pod 的 ArgoCD Application，上游出錯時降級為空值。三者都沒有 HTTP route。Application 查詢見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)，node usage 的請求欄位與錯誤見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)，所需的 cAdvisor 標籤見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)。
@@ -327,7 +329,7 @@ make verify-mocks   # CI 風格的 freshness 檢查（regen + git diff）
 |---|---|---|
 | Unit | `pkg/{graph,build,promql,clock,cytoscape,kubegraph}/*_test.go` + `internal/{config,auth,telemetry}/*_test.go` | 無 — 純 Go。 |
 | Component | `internal/api/*_test.go` | 無 — 透過介面注入 `MockQuerier`；`httptest.NewServer` 只用於包裹 server-under-test，不假冒上游。 |
-| Golden | `internal/api/golden_test.go` + `testdata/golden/*.json` | 無。執行 `-update` 重新生成 snapshot。 |
+| Golden | `internal/api/golden_test.go` + `testdata/golden/*.json` | 無。執行 `-update` 重新生成 snapshot；body 有改動時還要提高 `kubegraph.BodyVersion`，並以 `-run Golden_BodyVersion -record-body-version` 記錄。 |
 | Integration | `internal/integration/*` | **需 Docker。** testcontainers-go 啟動真實 VictoriaMetrics 容器；`SkipIfDockerUnavailable` 在沒有 Docker 的本機自動跳過，CI 跑全套。 |
 
 unit 與 integration 邊界嚴格：**任何透過 TCP socket 連到上游的測試都歸類為 integration**。單元測試必須能在無外部相依下執行。

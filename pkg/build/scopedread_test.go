@@ -74,7 +74,7 @@ func TestIssueScoped_AnyChunkFailureFailsAndNamesFamily(t *testing.T) {
 	qe, ok := errors.AsType[*QueryError](err)
 	require.True(t, ok, "the chunk error is named with its family")
 	assert.Equal(t, string(promql.QReplicaSetAnnotations), qe.Query)
-	assert.False(t, v.JobAnnotationsDegraded, "no wave here ever marks a family degraded")
+	assert.Empty(t, v.Degraded, "no wave here ever marks a family degraded")
 }
 
 // Two families with independent scopes and independent chunk counts issue and

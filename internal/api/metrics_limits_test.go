@@ -9,11 +9,12 @@ import (
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
-// The server's recorder must satisfy both optional upgrades, or the Router
+// The server's recorder must satisfy every optional upgrade, or the Router
 // would silently no-op every limiter and cache observation.
 var (
-	_ promql.LimiterMetrics = (*observability.Metrics)(nil)
-	_ promql.CacheMetrics   = (*observability.Metrics)(nil)
+	_ promql.LimiterMetrics        = (*observability.Metrics)(nil)
+	_ promql.CacheMetrics          = (*observability.Metrics)(nil)
+	_ promql.CacheOversizedMetrics = (*observability.Metrics)(nil)
 )
 
 func TestMetrics_LimitAndCacheMetricNamesExposed(t *testing.T) {
@@ -26,6 +27,7 @@ func TestMetrics_LimitAndCacheMetricNamesExposed(t *testing.T) {
 	m.IncCacheCoalesced()
 	m.IncCacheEviction()
 	m.SetCacheSeries(42)
+	m.IncCacheOversized()
 	body := scrapeMetrics(t, m)
 
 	assert.Contains(t, body, `kube_state_graph_upstream_inflight{backend="zone-a"} 1`)
@@ -35,6 +37,7 @@ func TestMetrics_LimitAndCacheMetricNamesExposed(t *testing.T) {
 	assert.Contains(t, body, "kube_state_graph_query_cache_coalesced_total 1")
 	assert.Contains(t, body, "kube_state_graph_query_cache_evictions_total 1")
 	assert.Contains(t, body, "kube_state_graph_query_cache_series 42")
+	assert.Contains(t, body, "kube_state_graph_query_cache_oversized_total 1")
 }
 
 // The established query metrics keep their `query`-only label sets.

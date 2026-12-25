@@ -189,9 +189,7 @@ func readHubClaimInfo(
 	phaseOneDone <-chan struct{},
 ) (err error) {
 	defer recoverScopedPanic(ctx, promql.QPVCInfo, &err)
-	select {
-	case <-phaseOneDone:
-	case <-ctx.Done():
+	if !waitSignal(ctx, phaseOneDone) {
 		return nil
 	}
 
@@ -297,9 +295,7 @@ func readHubClaimFamilies(
 	pvcInfoDone <-chan struct{},
 ) (err error) {
 	defer recoverScopedPanic(ctx, promql.QPVCBindings, &err)
-	select {
-	case <-pvcInfoDone:
-	case <-ctx.Done():
+	if !waitSignal(ctx, pvcInfoDone) {
 		return nil
 	}
 

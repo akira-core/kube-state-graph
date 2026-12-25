@@ -22,10 +22,6 @@ type topologyLeg struct {
 	// optional legs log a query error and continue with an empty vector;
 	// required legs fail the build. Caller cancellation fails either.
 	optional bool
-	// degraded, when non-nil, is set iff an optional leg's query error was
-	// swallowed — for the one reader that infers something from a family's
-	// absence (see topologyVectors.JobAnnotationsDegraded).
-	degraded *bool
 }
 
 // topologyLegs is the first wave of the topology fan-out under fullPlan. The
@@ -75,7 +71,7 @@ func topologyLegs(v *topologyVectors) []topologyLeg {
 		{query: promql.QStatefulSetAnnotations, dst: &v.StatefulSetAnnotations},
 		{query: promql.QDaemonSetAnnotations, dst: &v.DaemonSetAnnotations},
 		{query: promql.QReplicaSetAnnotations, dst: &v.ReplicaSetAnnotations, optional: true},
-		{query: promql.QJobAnnotations, dst: &v.JobAnnotations, optional: true, degraded: &v.JobAnnotationsDegraded},
+		{query: promql.QJobAnnotations, dst: &v.JobAnnotations, optional: true},
 		{query: promql.QCronJobAnnotations, dst: &v.CronJobAnnotations},
 		// NetApp Harvest: OPTIONAL, so a non-NetApp deployment builds cleanly.
 		{query: promql.QQoSPolicyFixedMaxIOPS, dst: &v.QoSPolicyMaxIOPS, optional: true},

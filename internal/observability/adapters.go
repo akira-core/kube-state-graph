@@ -141,3 +141,6 @@ func (m *Metrics) IncCacheMiss()        { m.QueryCacheMisses.Inc() }
 func (m *Metrics) IncCacheCoalesced()   { m.QueryCacheShared.Inc() }
 func (m *Metrics) IncCacheEviction()    { m.QueryCacheEvicted.Inc() }
 func (m *Metrics) SetCacheSeries(n int) { m.QueryCacheSeries.Set(float64(n)) }
+
+// IncCacheOversized satisfies pkg/promql.CacheOversizedMetrics.
+func (m *Metrics) IncCacheOversized() { m.QueryCacheTooBig.Inc() }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,6 +30,32 @@ func markScopeIssued(v *topologyVectors, mu *sync.Mutex, q promql.Query) {
 		v.ScopeIssued = make(map[promql.Query]bool)
 	}
 	v.ScopeIssued[q] = true
+}
+
+// markDegraded records that q's error was swallowed and the build went on
+// without its rows. Every site that swallows a topology query error calls it:
+// it is what makes the loss visible to the caller (graph.Graph.DegradedInputs).
+// mu is the mutex markScopeIssued takes, for the same reason.
+func markDegraded(v *topologyVectors, mu *sync.Mutex, q promql.Query) {
+	mu.Lock()
+	defer mu.Unlock()
+	if v.Degraded == nil {
+		v.Degraded = make(map[promql.Query]bool)
+	}
+	v.Degraded[q] = true
+}
+
+// degradedNames returns the marked queries' names in ascending order, nil when
+// none is marked.
+func degradedNames(degraded map[promql.Query]bool) []string {
+	if len(degraded) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(degraded))
+	for _, q := range slices.Sorted(maps.Keys(degraded)) {
+		names = append(names, string(q))
+	}
+	return names
 }
 
 // addExtraSeries adds n to the family's recovery tally. n may be zero: a
@@ -101,8 +129,17 @@ func readTopology(
 	keys := opts.LabelKeys
 	// Each goroutine writes a distinct field, so concurrent writes to v are
 	// race-free (no overlapping memory); g.Wait() establishes the happens-before
-	// edge to the read below.
+	// edge to the read below. The fields several goroutines write — the
+	// per-query maps — are the exception, and scopeMu guards them.
 	var v topologyVectors
+	// scopeMu guards every write to v.Degraded, v.ScopeIssued and
+	// v.ExtraSeriesCount: the first-wave legs and the QoS, pod, node and
+	// controller waves all run concurrently and each may mark its own families.
+	// It is a plain local sync.Mutex, deliberately NOT a field of
+	// topologyVectors: that struct is passed BY VALUE into a couple of dozen
+	// existing resolver functions, and embedding a lock there would make every
+	// one of those calls a lock copy (go vet's copylocks check).
+	var scopeMu sync.Mutex
 	// The parse must derive claim tokens exactly as the scope computation below
 	// did, or a claim could be fetched for and then not joined.
 	v.VolumeKey = opts.volumeKey()
@@ -159,13 +196,9 @@ func readTopology(
 	// issue func: a query error logs and yields an empty vector instead of
 	// failing the build. Caller cancellation still fails the group.
 	//
-	// A non-nil degraded is set when — and only when — an error was swallowed,
-	// so a reader that infers something from the family's ABSENCE can tell
-	// "read, matched nothing" from "never read". Only kube_job_annotations
-	// needs that today; every other optional leg passes nil.
-	fetchOptionalVia := func(name promql.Query, dst *model.Vector, degraded *bool,
-		issue func() (model.Vector, error),
-	) func() error {
+	// The family is marked degraded when — and only when — an error was
+	// swallowed, so "read, matched nothing" and "never read" stay apart.
+	fetchOptionalVia := func(name promql.Query, dst *model.Vector, issue func() (model.Vector, error)) func() error {
 		return func() (err error) {
 			defer func() {
 				if rec := recover(); rec != nil {
@@ -186,27 +219,19 @@ func readTopology(
 					"query", string(name),
 					"error", qerr)
 				*dst = nil
-				if degraded != nil {
-					*degraded = true
-				}
+				markDegraded(&v, &scopeMu, name)
 				return nil
 			}
 			*dst = out
 			return nil
 		}
 	}
-	// fetchOptionalTracking issues the leg's own rendered query. Used for
-	// Harvest, kubelet, and the two accumulating-cardinality annotation
-	// families.
-	fetchOptionalTracking := func(name promql.Query, dst *model.Vector, degraded *bool) func() error {
-		return fetchOptionalVia(name, dst, degraded, func() (model.Vector, error) {
+	// fetchOptional issues the leg's own rendered query. Used for Harvest,
+	// kubelet, and the accumulating-cardinality kube-state-metrics families.
+	fetchOptional := func(name promql.Query, dst *model.Vector) func() error {
+		return fetchOptionalVia(name, dst, func() (model.Vector, error) {
 			return q.Instant(ctx, string(name), promql.Render(name, window, keys, sel), end)
 		})
-	}
-	// fetchOptional is fetchOptionalTracking for the legs whose degrade needs no
-	// downstream signal.
-	fetchOptional := func(name promql.Query, dst *model.Vector) func() error {
-		return fetchOptionalTracking(name, dst, nil)
 	}
 
 	// fetchAlerts is fetchOptional for the ALERTS leg, plus one portable retry.
@@ -220,7 +245,7 @@ func readTopology(
 	// retry is considered.
 	fetchAlerts := func(dst *model.Vector) func() error {
 		name := promql.QAlerts
-		return fetchOptionalVia(name, dst, nil, func() (model.Vector, error) {
+		return fetchOptionalVia(name, dst, func() (model.Vector, error) {
 			out, qerr := q.Instant(ctx, string(name), promql.Render(name, window, keys, sel), end)
 			if qerr == nil || !promql.IsBadQuery(qerr) || optionalQueryFatal(callerCtx, qerr) != nil {
 				return out, qerr
@@ -285,8 +310,6 @@ func readTopology(
 			run = fetch(l.query, l.dst)
 		case l.query == promql.QAlerts:
 			run = fetchAlerts(l.dst)
-		case l.degraded != nil:
-			run = fetchOptionalTracking(l.query, l.dst, l.degraded)
 		default:
 			run = fetchOptional(l.query, l.dst)
 		}
@@ -307,14 +330,6 @@ func readTopology(
 	for _, done := range signals {
 		close(done)
 	}
-
-	// scopeMu guards every second-wave write to v.ScopeIssued — QoS, pods,
-	// nodes and controllers all run concurrently and each may mark its own
-	// families issued. It is a plain local *sync.Mutex, deliberately NOT a
-	// field of topologyVectors: that struct is passed BY VALUE into a couple
-	// of dozen existing resolver functions, and embedding a lock there would
-	// make every one of those calls a lock copy (go vet's copylocks check).
-	var scopeMu sync.Mutex
 
 	// The six QoS workload families are NOT issued in the first wave. They are
 	// the one leg whose useful population is not known until another leg has
@@ -477,6 +492,7 @@ func readTopology(
 	t := parseTopology(v, keys)
 	t.alertWindow = alertWindow{start: end.Add(-window), end: end}
 	t.RawSeriesCount = tallySeries(legs, plan, &v)
+	t.DegradedInputs = degradedNames(v.Degraded)
 	warnSelectorFamilyEmpty(ctx, sel, keys, t.RawSeriesCount)
 	return t, nil
 }

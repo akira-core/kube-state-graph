@@ -43,7 +43,20 @@ type ServiceGraphResult struct {
 	ServiceNodes  []*graph.ServiceNode
 	ExternalNodes []*graph.ExternalNode
 	SynthPods     []*graph.PodNode
+
+	// DegradedInputs names what this read went without: an OPTIONAL RED query
+	// whose error was swallowed, and DegradedRouteResolution when route
+	// resolution left an endpoint unanswered. Nil when nothing was lost.
+	DegradedInputs []string
 }
+
+// DegradedRouteResolution is the graph.Graph.DegradedInputs entry of a build in
+// which route resolution was enabled and at least one endpoint offered to it
+// got no answer: the resolver failed on it, the per-build key cap left it out,
+// or the batch never reached it. Such an endpoint is drawn as an external node,
+// exactly like one the resolver answered with a miss — which is an answer, and
+// does not count.
+const DegradedRouteResolution = "route_resolution"
 
 // ReadServiceGraph fetches service-graph series for the window and joins each
 // endpoint against the supplied topology. Per endpointslice → service
@@ -152,15 +165,18 @@ func resolveServiceGraph(
 	resolveTimeout time.Duration,
 	filtered bool,
 ) ServiceGraphResult {
+	var degraded []string
 	// One aggregated degradation line naming which optional RED query failed
 	// and why — never per edge (graceful degradation).
 	if vecs.failErr != nil || vecs.durErr != nil {
 		attrs := []any{}
 		if vecs.failErr != nil {
 			attrs = append(attrs, "failed_total_error", vecs.failErr.Error())
+			degraded = append(degraded, string(promql.QServiceGraphFailedTotal))
 		}
 		if vecs.durErr != nil {
 			attrs = append(attrs, "server_seconds_bucket_error", vecs.durErr.Error())
+			degraded = append(degraded, string(promql.QServiceGraphServerSecondsBucket))
 		}
 		slog.Warn("service-graph RED query degraded; metrics will be partial", attrs...)
 	}
@@ -176,15 +192,20 @@ func resolveServiceGraph(
 		// Range in, instant out: the PromQL side keeps (window, end), the route
 		// engine gets ONLY end — the single instant it evaluates the ingress
 		// config at.
-		routes = resolveRouteQueries(ctx, resolver, resolveTimeout,
-			collectRouteQueriesWith(vecs.total, res), end)
+		keys := collectRouteQueriesWith(vecs.total, res)
+		routes = resolveRouteQueries(ctx, resolver, resolveTimeout, keys, end)
+		if !routes.answersAll(keys) {
+			degraded = append(degraded, DegradedRouteResolution)
+		}
 	}
-	return parseWithResolver(vecs.total, res, routes, redInputs{
+	out := parseWithResolver(vecs.total, res, routes, redInputs{
 		Failed:      vecs.failed,
 		FailedErr:   vecs.failErr,
 		Duration:    vecs.duration,
 		DurationErr: vecs.durErr,
 	})
+	out.DegradedInputs = degraded
+	return out
 }
 
 // optionalQueryFatal decides whether an OPTIONAL RED query's error should fail

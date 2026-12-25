@@ -47,7 +47,7 @@ func qosTargets(v *topologyVectors) []scopedTarget {
 // signalWhenDone closes done when fn returns, whatever it returns. Closing on
 // the error path too is what keeps the scoped QoS read from blocking when a
 // prerequisite leg fails: the group's context is cancelled at the same moment,
-// and the reader selects on both.
+// and the reader selects on both (waitSignal).
 func signalWhenDone(fn func() error, done chan<- struct{}) func() error {
 	return func() error {
 		defer close(done)
@@ -99,11 +99,7 @@ func readScopedQoS(
 	prerequisites ...<-chan struct{},
 ) error {
 	for _, done := range prerequisites {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			// A sibling leg failed (or the caller went away). The group already
-			// carries that error; adding another would only mask it.
+		if !waitSignal(ctx, done) {
 			return nil
 		}
 	}
@@ -141,10 +137,11 @@ func readScopedQoS(
 	// still running would hold a per-store slot for answers nobody reads.
 	wave, wctx := errgroup.WithContext(ctx)
 	wave.SetLimit(scopeConcurrency)
+	degraded := func(q promql.Query) { markDegraded(v, scopeMu, q) }
 	for ti, t := range deltaTargets {
 		for ci, chunk := range deltaChunks {
 			wave.Go(func() error {
-				out, err := instantQoSDeltaChunk(wctx, callerCtx, q, t.query, window, end, opts.LabelKeys, sel, chunk, failClosed)
+				out, err := instantQoSDeltaChunk(wctx, callerCtx, q, t.query, window, end, opts.LabelKeys, sel, chunk, failClosed, degraded)
 				if err != nil {
 					return err
 				}
@@ -156,7 +153,7 @@ func readScopedQoS(
 	for ti, t := range targets {
 		for ci, chunk := range chunks {
 			wave.Go(func() error {
-				out, err := instantQoSChunk(wctx, callerCtx, q, t.query, window, end, opts.LabelKeys, sel, chunk, failClosed, rollup)
+				out, err := instantQoSChunk(wctx, callerCtx, q, t.query, window, end, opts.LabelKeys, sel, chunk, failClosed, rollup, degraded)
 				if err != nil {
 					return err
 				}
@@ -212,12 +209,12 @@ func deltaBudget(budget int) int {
 }
 
 // instantQoSChunk issues one family's query for one chunk of the scope. It
-// mirrors fetchOptionalTracking's contract — swallow a query error, fail only
-// on caller cancellation, recover panics — unless failClosed, when a query
-// error fails the build (a /v1/storage-graph build; see topologyPlan). It
-// keeps the bare family name as the query NAME, so self-metrics and span
-// dimensions still carry one label value per family however many chunks a
-// build issues.
+// mirrors fetchOptional's contract — swallow a query error and mark the family
+// degraded, fail only on caller cancellation, recover panics — unless
+// failClosed, when a query error fails the build (a /v1/storage-graph build;
+// see topologyPlan). It keeps the bare family name as the query NAME, so
+// self-metrics and span dimensions still carry one label value per family
+// however many chunks a build issues.
 func instantQoSChunk(
 	ctx, callerCtx context.Context,
 	q promql.Querier,
@@ -229,10 +226,11 @@ func instantQoSChunk(
 	volumes []string,
 	failClosed bool,
 	rollup promql.Rollup,
+	degraded func(promql.Query),
 ) (model.Vector, error) {
 	return runQoSChunk(ctx, callerCtx, q, name, func() (string, bool) {
 		return promql.RenderQoSVolumeScopedRollup(name, window, keys, sel, volumes, rollup)
-	}, end, len(volumes), failClosed)
+	}, end, len(volumes), failClosed, degraded)
 }
 
 // instantQoSDeltaChunk is instantQoSChunk for the end-minus-start form: the
@@ -248,15 +246,18 @@ func instantQoSDeltaChunk(
 	sel promql.Selector,
 	volumes []string,
 	failClosed bool,
+	degraded func(promql.Query),
 ) (model.Vector, error) {
 	return runQoSChunk(ctx, callerCtx, q, name, func() (string, bool) {
 		return promql.RenderQoSVolumeScopedDelta(name, window, keys, sel, volumes)
-	}, end, len(volumes), failClosed)
+	}, end, len(volumes), failClosed, degraded)
 }
 
 // runQoSChunk renders and issues one scoped QoS query. render runs AFTER the
 // recover is armed, so a panic while rendering becomes this chunk's error like
-// a panic in the query itself, never an escaped goroutine panic.
+// a panic in the query itself, never an escaped goroutine panic. degraded is
+// called with the family when its error was swallowed; several chunks of one
+// family may call it, concurrently.
 func runQoSChunk(
 	ctx, callerCtx context.Context,
 	q promql.Querier,
@@ -265,6 +266,7 @@ func runQoSChunk(
 	end time.Time,
 	volumes int,
 	failClosed bool,
+	degraded func(promql.Query),
 ) (out model.Vector, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -295,6 +297,7 @@ func runQoSChunk(
 			"query", string(name),
 			"volumes", volumes,
 			"error", qerr)
+		degraded(name)
 		return nil, nil
 	}
 	return res, nil

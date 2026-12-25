@@ -136,9 +136,7 @@ func readScopedControllers(
 	scopeMu *sync.Mutex,
 	podsDone <-chan struct{},
 ) error {
-	select {
-	case <-podsDone:
-	case <-ctx.Done():
+	if !waitSignal(ctx, podsDone) {
 		return nil
 	}
 

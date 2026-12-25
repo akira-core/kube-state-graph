@@ -507,6 +507,12 @@ your own concurrency. `Options.APITimeout` bounds only the retention probe
 inside a build. The parser bounds — at most 100 distinct values of each
 selector parameter, the root chunk caps — apply in-process too.
 
+To store finished bodies outside the engine, use `Engine.CacheKey` for the key
+and `Engine.BuildResult` for the body: the result also names the inputs whose
+read failed, so that an incomplete graph is kept only briefly. The key describes
+the request, not the engine, so put your own namespace in front of it. See
+[storing results](docs/upstream-backend-routing.md#storing-results-outside-the-engine).
+
 Importing the module raises your own requirements to its `go.mod` floors
 (`go 1.27.1`, `prometheus/client_golang` v1.25, `go.opentelemetry.io/otel`
 v1.48, `k8s.io/*` v0.37), and `pkg/` is built and tested on Go 1.27.1. If you
@@ -600,7 +606,7 @@ files — the `mocks-drift` CI job blocks merges otherwise.
 |---|---|---|
 | Unit | `pkg/{graph,build,promql,clock,cytoscape,kubegraph}/*_test.go` + `internal/{config,auth,telemetry}/*_test.go` | None — pure Go. |
 | Component | `internal/api/*_test.go` | None — `MockQuerier` injected via interface; `httptest.NewServer` only wraps the server-under-test, never fakes upstream. |
-| Golden | `internal/api/golden_test.go` + `testdata/golden/*.json` | None. Run with `-update` to refresh snapshots. |
+| Golden | `internal/api/golden_test.go` + `testdata/golden/*.json` | None. Run with `-update` to refresh snapshots; a changed body also needs a higher `kubegraph.BodyVersion`, recorded with `-run Golden_BodyVersion -record-body-version`. |
 | Integration | `internal/integration/*` | **Docker required.** testcontainers-go spins a real VictoriaMetrics container; `SkipIfDockerUnavailable` skips locally without Docker. CI runs the full suite. |
 
 The boundary between unit and integration is strict: anything that touches a
