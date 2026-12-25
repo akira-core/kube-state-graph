@@ -1,0 +1,32 @@
+{
+  "bodyVersion": 1,
+  "digest": "f98fd3bc8349cce9250604e2e600d7e190a7848308f7344695a33b369dbb6f6c",
+  "goldens": {
+    "cluster-identity-cytoscape.json": "964580b07bb863eb09657b5586200b6effcd64562f5ea4f88aa2a65e1c42e428",
+    "family-fanout-cytoscape.json": "e023e9496265ee70933bc7e72cd0a2af82c26e5050514d7aeb72cb65faf96553",
+    "filtered-external-cytoscape.json": "9f63514d5282f7be0192a1eb3ba6ed7865c2cb290eaafbcd565ba3962fd6b473",
+    "k8s-graph-node-root-cytoscape.json": "e655ee410009b0db38001f2f64cb6b6a2aeb11e40b3f9fb37aff3f2b0a30144a",
+    "k8s-graph-pod-root-cytoscape.json": "947af2c579eed0a44e501da52c44458ee33a4be64b793aeaaf6333981e1fbfff",
+    "link-relation-cytoscape.json": "b10cfb581adb1814fb5201f0ce3437d5967f815074e45a52e672e71e92867cd8",
+    "missing-uid-fallback-cytoscape.json": "a5dfc4b394e6421ff402f15fc556612d36498be44ddcbfbc7b670977846c9ab8",
+    "prune-false-cytoscape.json": "64c4ea4e579b69bb60250bfbd7e6de1d53eaa54c86767baf8eb58febb370c6c7",
+    "single-cluster-cytoscape.json": "14cc924fc96510d38a2ad8fe25216a49f4521d07e35a170484d243c1b947fc9e",
+    "storage-graph-aggr-root-cytoscape.json": "84679bdd139203b2952559bc24f0d64097e6c6ac301f6df02e29d365fd53991d",
+    "storage-graph-application-root-cytoscape.json": "4f11b169e17d4f822f65437893dc8e62a5219dc455cdc1fd91b9def3b9ce6b2e",
+    "storage-graph-io-delta-cytoscape.json": "4c5e3d929161bf207fd8664d817d16e653f3dcb43594499f53a631e7df2cc05d",
+    "storage-graph-multi-zone-cytoscape.json": "85abed70580afac264e35cc1b9c621b1e9a44e580144a1332f58aef0a77d8297",
+    "storage-graph-node-root-cytoscape.json": "496a0971018e7e4cdb4e165677b4545395f5f2e8c2c6d7c6a1008f357856b0af",
+    "storage-graph-ontap-node-root-cytoscape.json": "7c461e3996a2123514a019b5713e138fab09950696bcf8bfddbb0fa48c791a01",
+    "storage-graph-pod-root-cytoscape.json": "e5ecb95feb3dbb4cc59055a9c0f103980a65880bede82f21d991aa077f3fff12",
+    "storage-graph-pv-root-cytoscape.json": "dd282a0629c6ba36c3910422bad3e6e3cbb6516b6d7d961eaf8da475275282e7",
+    "storage-graph-pvc-root-cytoscape.json": "a4a8e02cf0b88276540abfcff97c7851c65059ad0ae0c28cbb8af5bd6c838242",
+    "storage-graph-pvc-root-non-netapp-cytoscape.json": "bae1110c6687c46cfc6f124ae5eac20970763961cc49e782ccdc0d91567df94f",
+    "storage-graph-qualified-aggr-root-cytoscape.json": "84679bdd139203b2952559bc24f0d64097e6c6ac301f6df02e29d365fd53991d",
+    "storage-graph-svm-root-cytoscape.json": "ffc288e2513ff55cf2168b81c4b56d675f6c3346f3a2daa64dee2a8c6a8c3709",
+    "two-cluster-cross-cytoscape.json": "3e8b5c22495400d2d37061a85e94e0c1867c8d553b664990372882fd2ea46de8",
+    "with-netapp-storage-cytoscape.json": "42da05c44f922367f8c5d31a2ba96b89a59d42b884112a58986335d6d575f8b9",
+    "with-red-metrics-cytoscape.json": "31e1d0366da2bb9468f5bb859a14e969ef976798343687853121020efa061752",
+    "with-service-cytoscape.json": "91b4eee78c6d35c6cd4b9e55766bf9a07ca6438dead3891a54cb4e3478d9a334",
+    "with-storageclass-cytoscape.json": "6c31f3f9bac338f40dcb5bdcf08815b5b7deccf822359ede781230531c4a9767"
+  }
+}

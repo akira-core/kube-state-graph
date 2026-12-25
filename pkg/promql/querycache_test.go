@@ -1,10 +1,12 @@
 package promql
 
 import (
+	"context"
 	"crypto/sha256"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -153,6 +155,58 @@ func TestQueryCache_OversizedResultNotCached(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = c.get(key("small"))
 	assert.True(t, ok, "an oversized insert evicts nothing")
+}
+
+// oversizedMetrics is a recorder that also satisfies CacheOversizedMetrics.
+type oversizedMetrics struct {
+	*recordingMetrics
+
+	oversized atomic.Int64
+}
+
+func (m *oversizedMetrics) IncCacheOversized() { m.oversized.Add(1) }
+
+// Spec: "Oversized results are visible". One is counted on every fetch, because
+// every fetch pays for it, and it costs no resident entry its place.
+func TestGuard_CountsOversizedResults(t *testing.T) {
+	results := map[string]model.Vector{"small": vecN(5), "big": vecN(11)}
+	fetch := func(t *testing.T, m Metrics, budget int) {
+		t.Helper()
+		inner := querierFunc(func(_ context.Context, _, query string, _ time.Time) (model.Vector, error) {
+			return results[query], nil
+		})
+		q := Guard(inner, WithQueryCache(budget, time.Minute), WithGuardMetrics(m))
+		for _, query := range []string{"small", "big", "big", "small"} {
+			got, err := q.Instant(t.Context(), string(QPodInfo), query, ts0)
+			require.NoError(t, err)
+			assert.Len(t, got, len(results[query]))
+		}
+	}
+
+	t.Run("budget below one result", func(t *testing.T) {
+		m := &oversizedMetrics{recordingMetrics: newRecordingMetrics()}
+		fetch(t, m, 10)
+		assert.EqualValues(t, 2, m.oversized.Load())
+		assert.Zero(t, m.evictions)
+		assert.Equal(t, 1, m.hits, "the small result stayed resident")
+		assert.Equal(t, 5, m.series)
+	})
+	t.Run("budget above every result", func(t *testing.T) {
+		m := &oversizedMetrics{recordingMetrics: newRecordingMetrics()}
+		fetch(t, m, 100)
+		assert.Zero(t, m.oversized.Load())
+		assert.Equal(t, 2, m.hits)
+	})
+	t.Run("cache disabled", func(t *testing.T) {
+		m := &oversizedMetrics{recordingMetrics: newRecordingMetrics()}
+		fetch(t, m, 0)
+		assert.Zero(t, m.oversized.Load())
+	})
+	t.Run("recorder without the upgrade", func(t *testing.T) {
+		m := newRecordingMetrics()
+		fetch(t, m, 10)
+		assert.Equal(t, 1, m.hits)
+	})
 }
 
 func TestQueryCache_EmptyResultCachedAndCharged(t *testing.T) {

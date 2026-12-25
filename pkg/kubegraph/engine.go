@@ -46,9 +46,8 @@ type Options struct {
 	// (so an embedder writing no option gets what the server runs with),
 	// negative ⇒ disabled, positive ⇒ that value.
 
-	// EndAlign is the grid BuildFromValues / BuildStorageFromValues /
-	// BuildK8sFromValues floor a request's end to (see AlignWindow). Default
-	// DefaultEndAlign.
+	// EndAlign is the grid BuildResult, CacheKey and the *FromValues methods
+	// floor a request's end to (see AlignWindow). Default DefaultEndAlign.
 	EndAlign time.Duration
 	// MaxConcurrency bounds upstream queries in flight when New is handed a
 	// plain Querier. Default promql.DefaultMaxConcurrency. Ignored for a
@@ -59,7 +58,8 @@ type Options struct {
 	// *promql.Router.
 	QueryCacheMaxSeries int
 	// QueryCacheTTL is the cache entry lifetime when New is handed a plain
-	// Querier. Default promql.DefaultQueryCacheTTL. Ignored for a
+	// Querier. Default promql.DefaultQueryCacheTTL. Negative disables the
+	// cache, as a negative QueryCacheMaxSeries does. Ignored for a
 	// *promql.Router.
 	QueryCacheTTL time.Duration
 }
@@ -98,11 +98,15 @@ func New(q promql.Querier, opts Options) *Engine {
 		// The server's recorder satisfies promql.Metrics as well; an
 		// embedder's may not, which leaves the guard's observations no-op.
 		m, _ := opts.Metrics.(promql.Metrics)
+		cacheSeries := resolveInt(opts.QueryCacheMaxSeries, promql.DefaultQueryCacheMaxSeries)
+		if opts.QueryCacheTTL < 0 {
+			// WithQueryCache reads a lifetime <= 0 as "the default"; only the
+			// budget turns its cache off.
+			cacheSeries = 0
+		}
 		bq = promql.Guard(q,
 			promql.WithMaxConcurrency(resolveInt(opts.MaxConcurrency, promql.DefaultMaxConcurrency)),
-			promql.WithQueryCache(
-				resolveInt(opts.QueryCacheMaxSeries, promql.DefaultQueryCacheMaxSeries),
-				resolveDuration(opts.QueryCacheTTL, promql.DefaultQueryCacheTTL)),
+			promql.WithQueryCache(cacheSeries, opts.QueryCacheTTL),
 			promql.WithGuardMetrics(m),
 		)
 	}
@@ -152,18 +156,11 @@ func (e *Engine) Build(ctx context.Context, window time.Duration, end time.Time,
 // applies the projection, and serialises to the Cytoscape body — the whole
 // pipeline in one call. Parsing failures are returned as *ParseError (HTTP 400
 // in kube-state-graph's API); build failures propagate the build layer's typed
-// errors. The caller supplies any build deadline via ctx.
+// errors. The caller supplies any build deadline via ctx. It is BuildResult
+// without the facts a cache needs.
 func (e *Engine) BuildFromValues(ctx context.Context, v url.Values) (cytoscape.Body, error) {
-	req, err := ParseValues(v)
-	if err != nil {
-		return cytoscape.Body{}, err
-	}
-	start, end := AlignWindow(req.Start, req.End, e.endAlign)
-	g, err := e.builder.Build(ctx, end.Sub(start), end, req.Selector)
-	if err != nil {
-		return cytoscape.Body{}, err
-	}
-	return cytoscape.Serialise(g, graph.Project(g, req.Scope)), nil
+	r, err := e.BuildResult(ctx, EndpointGraph, v)
+	return r.Body, err
 }
 
 // BuildStorage runs the storage-flow build for [end-window, end] — topology
@@ -194,16 +191,8 @@ func (e *Engine) BuildStorageWith(ctx context.Context, window time.Duration, end
 // *ParseError invalid_scope before any query. The HTTP handler uses the same parser, so the request contract
 // cannot drift.
 func (e *Engine) BuildStorageFromValues(ctx context.Context, v url.Values) (cytoscape.Body, error) {
-	req, err := ParseStorageValues(v)
-	if err != nil {
-		return cytoscape.Body{}, err
-	}
-	start, end := AlignWindow(req.Start, req.End, e.endAlign)
-	g, err := e.BuildStorageWith(ctx, end.Sub(start), end, req.Selector, req.Scope.Roots, build.StorageOptions{IORollup: req.IORollup, IODelta: req.IODelta})
-	if err != nil {
-		return cytoscape.Body{}, err
-	}
-	return cytoscape.Serialise(g, graph.ProjectStorage(g, req.Scope)), nil
+	r, err := e.BuildResult(ctx, EndpointStorageGraph, v)
+	return r.Body, err
 }
 
 // BuildK8s runs the Kubernetes-only build for [end-window, end] — topology
@@ -222,14 +211,6 @@ func (e *Engine) BuildK8s(ctx context.Context, window time.Duration, end time.Ti
 // failures propagate the build layer's typed errors. The HTTP handler uses the
 // same parser, so the request contract cannot drift.
 func (e *Engine) BuildK8sFromValues(ctx context.Context, v url.Values) (cytoscape.Body, error) {
-	req, err := ParseK8sValues(v)
-	if err != nil {
-		return cytoscape.Body{}, err
-	}
-	start, end := AlignWindow(req.Start, req.End, e.endAlign)
-	g, err := e.builder.BuildK8s(ctx, end.Sub(start), end, req.Selector, req.Scope.Roots)
-	if err != nil {
-		return cytoscape.Body{}, err
-	}
-	return cytoscape.Serialise(g, graph.ProjectK8s(g, req.Scope)), nil
+	r, err := e.BuildResult(ctx, EndpointK8sGraph, v)
+	return r.Body, err
 }

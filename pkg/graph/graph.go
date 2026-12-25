@@ -28,6 +28,18 @@ type Graph struct {
 	// degrades every value to itself and the request-scoped `cluster` filter
 	// compares raw labels exactly as it did before.
 	ClusterIdentities map[string]ClusterIdentity
+
+	// DegradedInputs names the inputs whose read FAILED and was skipped, so the
+	// graph may lack what they would have contributed: bare upstream query names
+	// (the `query` label of the self-metrics) and, for route resolution,
+	// build.DegradedRouteResolution. Sorted, without repeats, nil when nothing
+	// was skipped. An input that was read and matched nothing, or that the
+	// routing table serves on no backend, is not degraded.
+	//
+	// Set by the builder after NewGraph and meant for in-process callers — a
+	// cache deciding how long to keep the graph. It is never serialised: the
+	// response body does not say that a build degraded.
+	DegradedInputs []string
 }
 
 // ClusterIdentity holds the three components of a composed cluster identity.

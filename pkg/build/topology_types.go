@@ -103,6 +103,12 @@ type Topology struct {
 	// graph is not yet frozen.
 	Alerts model.Vector
 
+	// DegradedInputs names the topology queries whose error was swallowed, in
+	// ascending order: the parsed fields those queries feed are empty because
+	// the read failed, not because the estate has nothing there. Builder joins
+	// it with the service-graph read's own into graph.Graph.DegradedInputs.
+	DegradedInputs []string
+
 	// SVMByPVC maps a PVC node id to the SVM its FlexVol lives in, as resolved
 	// by hop A. The PVC's `svm` LABEL carries only the name; this carries the
 	// ONTAP cluster with it, which the storage-flow assembler needs because an
@@ -235,17 +241,19 @@ type topologyVectors struct {
 	ReplicaSetAnnotations  model.Vector
 	JobAnnotations         model.Vector
 	CronJobAnnotations     model.Vector
-	// JobAnnotationsDegraded records that the kube_job_annotations leg came back
-	// empty BECAUSE THE QUERY FAILED, as opposed to genuinely matching nothing.
-	// resolvePodApplications needs the two told apart: its Job → CronJob hop is
-	// gated on "this Job carries no annotation of its own", which only a leg that
-	// was actually read can establish.
+	// Degraded records the queries whose error was swallowed, so an empty slot
+	// can be told apart from one that genuinely matched nothing. readTopology
+	// reports it as Topology.DegradedInputs. Writes go through markDegraded
+	// under the same mutex as ScopeIssued.
 	//
-	// kube_replicaset_annotations — the other degrading family — needs no such
-	// flag: a bare ReplicaSet has no further ancestor to consult, so a miss
-	// resolves no Application either way and the degrade stays subtractive on
-	// its own.
-	JobAnnotationsDegraded bool
+	// The parse reads one entry itself: resolvePodApplications' Job → CronJob
+	// hop is gated on "this Job carries no annotation of its own", which only a
+	// kube_job_annotations leg that was actually read can establish.
+	// kube_replicaset_annotations — the other degrading annotation family —
+	// needs no such gate: a bare ReplicaSet has no further ancestor to consult,
+	// so a miss resolves no Application either way and the degrade stays
+	// subtractive on its own.
+	Degraded map[promql.Query]bool
 
 	// ScopeIssued records, per query, that a second wave issued at least one
 	// chunk for that family (QoS workload, by-reference pod, by-reference
@@ -276,13 +284,13 @@ type topologyVectors struct {
 
 	// VolumeKey derives each claim's Harvest match token from its bound PV
 	// name and decides how that token is compared against the stock `volume`
-	// label. Like JobAnnotationsDegraded it is a build-scoped FACT rather than
+	// label. Like Degraded it is a build-scoped FACT rather than
 	// a vector, carried here so parseTopology keeps its two-argument shape.
 	// Nil means the defaults (`-` → `_`, suffix match).
 	VolumeKey *VolumeKeyRewriter
 	// VolumeLabelsRestricted records that VolumeLabels was read restricted to
 	// the request's rooted components rather than whole. Like VolumeKey and
-	// JobAnnotationsDegraded it is a build-scoped FACT the parse needs: under a
+	// Degraded it is a build-scoped FACT the parse needs: under a
 	// restriction every claim outside the rooted components resolves no
 	// aggregate BY CONSTRUCTION, so the join-coverage signal that counts such
 	// claims no longer distinguishes a derivation that does not fit the

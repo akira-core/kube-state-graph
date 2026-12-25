@@ -565,6 +565,12 @@ A Go module embedding the engine through its public constructors SHALL get the p
 - **WHEN** the server starts with no concurrency, cache or alignment flags
 - **THEN** its effective limit, cache budget, TTL and grid equal the exported library defaults
 
+#### Scenario: Negative cache lifetime disables the cache
+
+- **WHEN** an external module constructs the convenience engine over a plain querier with a negative cache lifetime and leaves the cache budget at zero
+- **THEN** a build repeated at the same instant issues every query upstream again
+- **AND** the concurrency limit and the alignment still apply
+
 ### Requirement: Upstream endpoint URLs are rendered with userinfo redacted
 
 Wherever the server renders an upstream endpoint URL for humans — `--prom-url` / `KSG_PROM_URL` and each routing-file backend `url` in startup and reload log lines, in the rendered form of a backend or table, and in a configuration or validation error — it SHALL render the URL with any userinfo password replaced (`url.URL.Redacted()`), and SHALL NOT echo a URL that cannot be parsed into a host-bearing form. The URL used to dial the backend SHALL be unchanged.

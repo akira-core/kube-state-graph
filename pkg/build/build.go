@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -140,6 +141,7 @@ func (b *Builder) Build(ctx context.Context, window time.Duration, end time.Time
 			// degrades to a silent 200 empty graph with zero signal.
 			slog.WarnContext(ctx, "up probe failed; outside-retention classification skipped",
 				"error", probeErr)
+			topology.DegradedInputs = append(topology.DegradedInputs, string(promql.QUpProbe))
 		}
 		if up {
 			startStr := end.Add(-window).UTC().Format(time.RFC3339)
@@ -201,6 +203,7 @@ func (b *Builder) Build(ctx context.Context, window time.Duration, end time.Time
 		}
 		sg = resolveServiceGraph(ctx, vecs, end, topology,
 			b.opts.RouteResolver, b.opts.RouteResolveTimeout, filtered)
+		topology.DegradedInputs = append(topology.DegradedInputs, sg.DegradedInputs...)
 	}
 
 	nodes, edges := assemble(topology, sg)
@@ -211,7 +214,10 @@ func (b *Builder) Build(ctx context.Context, window time.Duration, end time.Time
 	// pods; and it has to run in the BUILD rather than in a projection because
 	// the attribute must reach every consumer of this graph alike (/v1/graph,
 	// /v1/storage-graph, and any embedder walking GraphNode.Alerts()).
-	g := b.freeze(ctx, topology, nodes, edges)
+	g, err := b.freeze(ctx, topology, nodes, edges)
+	if err != nil {
+		return nil, classifyReadError(ctx, span, "build context ended", err)
+	}
 
 	// Cross-cluster status is derived from the resolved endpoint nodes'
 	// `cluster` labels, since edges only carry the trace-source cluster
@@ -460,7 +466,10 @@ func (b *Builder) buildStorage(ctx context.Context, window time.Duration, end ti
 	// Same "bake before freeze" point as Build: the overlay must reach this
 	// endpoint identically, since it is resolved onto the graph rather than by
 	// a projection.
-	g := b.freeze(ctx, topology, nodes, edges)
+	g, err := b.freeze(ctx, topology, nodes, edges)
+	if err != nil {
+		return nil, classifyReadError(ctx, span, "build context ended", err)
+	}
 
 	leg, legSeries := largestLeg(topology.RawSeriesCount)
 	slog.InfoContext(ctx, run.message,
@@ -523,19 +532,30 @@ func (p topologyPlan) run() planRun {
 
 // freeze bakes the per-node attributes that need the assembled node set
 // (alerts, then the status fold), freezes the graph and attaches the identity
-// table the parse produced. Every build path ends here, so the overlay reaches
-// every endpoint identically.
+// table the parse produced and the degraded inputs. Every build path ends here,
+// so the overlay reaches every endpoint identically.
+//
+// It returns ctx's error when ctx has ended, and no graph. A read that fails on
+// an ended context has already failed the build, but three steps go on without
+// an error: a scoped wave still waiting for its prerequisite issues nothing,
+// route resolution stops asking, and a query answered from the query-result
+// cache never looks at ctx. What they leave behind is indistinguishable from a
+// smaller estate, so the check sits at the one point no build can bypass.
 //
 // The identity table is what lets the projection-level `cluster` filter recover
 // each identity's RAW component — the value the request carries and the
 // upstream matcher selected on; nil for an unstamped estate, which degrades the
 // lookup to the pre-identity comparison.
-func (b *Builder) freeze(ctx context.Context, topology Topology, nodes []graph.GraphNode, edges []*graph.Edge) *graph.Graph {
+func (b *Builder) freeze(ctx context.Context, topology Topology, nodes []graph.GraphNode, edges []*graph.Edge) (*graph.Graph, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	attachAlerts(ctx, nodes, topology)
 	attachStatus(nodes)
 	g := graph.NewGraph(nodes, edges, b.clk.Now().UTC())
 	g.ClusterIdentities = topology.ClusterIdentities
-	return g
+	g.DegradedInputs = slices.Compact(slices.Sorted(slices.Values(topology.DegradedInputs)))
+	return g, nil
 }
 
 // classifyReadError maps an upstream read failure to a typed build error and

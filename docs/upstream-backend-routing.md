@@ -296,6 +296,14 @@ identical queries at one instant and share cache entries.
 itself and answers `503` once `-search.maxQueueDuration` passes. Budget roughly
 1–2 KB of memory per cached series.
 
+**A budget smaller than one build caches next to nothing.** The entries of one
+build then evict each other before an identical request can read them, so the
+second build issues almost every query again. That shows as evictions rising
+with every build, not as oversized results, which count only a single result
+above the budget. Size the budget to at least the series one build loads
+(`kube_state_graph_upstream_query_result_series`), times the distinct requests
+that should stay warm within one lifetime.
+
 Setting any of the three to `0` disables that control.
 
 | Metric | Type | Meaning |
@@ -305,6 +313,7 @@ Setting any of the three to `0` disables that control.
 | `kube_state_graph_query_cache_hits_total` / `_misses_total` | counter | Cache lookups |
 | `kube_state_graph_query_cache_coalesced_total` | counter | Misses answered by another caller's identical query instead of their own |
 | `kube_state_graph_query_cache_evictions_total` | counter | Entries evicted to fit the budget |
+| `kube_state_graph_query_cache_oversized_total` | counter | Results not cached because one of them costs more than the whole budget. Such a query reaches the upstream on every build |
 | `kube_state_graph_query_cache_series` | gauge | Series resident in the cache (not budget units) |
 
 A reload that removes a backend removes its `upstream_inflight` and
@@ -354,15 +363,92 @@ values as the server (exported as `promql.DefaultMaxConcurrency`,
 
 - `promql.NewRouter` with no option guards every store. Pass
   `promql.WithMaxConcurrency(n)` / `promql.WithQueryCache(maxSeries, ttl)` to
-  change them, `0` to disable.
-- `kubegraph.New` / `NewRouted` align `end` in `BuildFromValues` /
-  `BuildStorageFromValues`. `kubegraph.New` handed a plain `Querier` (not a
+  change them, `0` to disable. For the cache only the budget does that: a
+  `ttl` of zero or less means the default lifetime.
+- `kubegraph.New` / `NewRouted` align `end` in `BuildResult`, `CacheKey` and
+  the three `*FromValues` methods. `kubegraph.New` handed a plain `Querier` (not a
   Router) wraps it in `promql.Guard` with the default limit and cache. The
   `Options` fields `EndAlign`, `MaxConcurrency`, `QueryCacheMaxSeries` and
   `QueryCacheTTL` read **zero as the default, negative as disabled**; the last
   three are ignored for a Router, which carries its own guard.
 - `pkg/build.New` is the unguarded low-level constructor; nothing is added
   behind it.
+
+### Storing results outside the engine
+
+The engine caches upstream query results, never finished graphs. An embedder
+that keeps finished bodies in its own store (Redis, a disk, its own process)
+builds on two calls:
+
+- `Engine.CacheKey(endpoint, values)` names the request and issues no query.
+  Requests that mean the same graph share one key: the order of parameters, the
+  order of filter and root values, repeated or empty values, a default written
+  out, the notation of `start` and `end`, and parameters the endpoint ignores
+  make no difference. Two windows **of the same length** whose `end`s fall
+  within one alignment step share a key too. A fixed `start` with a moving `end`
+  gives a new key each time, so ask for "the last hour", not "since 09:00", or
+  round `end` yourself.
+- `Engine.BuildResult(ctx, endpoint, values)` returns the body the HTTP route
+  serves for those parameters, the aligned window it describes, and
+  `DegradedInputs`: the inputs whose read failed, so the body may lack them. It
+  is nil for a complete build. The HTTP response does not carry it.
+
+```go
+func serve(ctx context.Context, params url.Values) ([]byte, error) {
+    key, err := engine.CacheKey(kubegraph.EndpointGraph, params)
+    if err != nil {
+        return nil, err // *kubegraph.ParseError: invalid parameters
+    }
+    key = "prod-estate/" + key // your namespace, see below
+    if body, ok := store.Get(ctx, key); ok {
+        return body, nil
+    }
+    res, err := engine.BuildResult(ctx, kubegraph.EndpointGraph, params)
+    if err != nil {
+        return nil, err // never stored
+    }
+    body, err := json.Marshal(res.Body)
+    if err != nil {
+        return nil, err
+    }
+    ttl := time.Minute
+    if len(res.DegradedInputs) > 0 {
+        ttl = 5 * time.Second
+    }
+    store.Set(ctx, key, body, ttl)
+    return body, nil
+}
+```
+
+`ExampleEngine_BuildResult` in `pkg/kubegraph` is the same code, compiled and
+run by the tests.
+
+- **Put a namespace in front of the key.** The key describes the request and
+  nothing else. Engines that differ in upstream, credentials, routing table,
+  route store, `az` / `env` label names or tenant produce the same key for the
+  same request, so a store they share without a namespace serves one of them
+  the other's graph.
+- **Store a degraded body for a few seconds, not for the full lifetime.** The
+  same request can give a fuller body as soon as the upstream recovers. Not
+  storing it at all is worse than it looks: if one optional input fails on every
+  build, every request rebuilds.
+- **Never store an error.** A build whose context ended is an error too, never a
+  smaller graph. Some requests have a key although their build refuses them (a
+  root set above the per-request cap, `invalid_scope`).
+- **Upgrades are safe.** The key starts with `kubegraph.BodyVersion`, which is
+  raised in every release that can change a body for the same request and data,
+  so bodies stored before the upgrade are not read after it. To start with an
+  empty cache on every upgrade anyway, put the module version in your namespace.
+
+`DegradedInputs` reports failed reads only. It cannot tell you that:
+
+- a VictoriaMetrics cluster answered from part of its storage nodes. The answer
+  says so (`isPartial`), but the Prometheus client library does not pass it on.
+  Run vmselect with `-search.denyPartialResponse` to turn that into an error;
+- an upstream answered with warnings, which are only logged;
+- samples near the current time were still arriving. The same window can give
+  another graph a minute later, so keep the lifetime short for windows that end
+  near now.
 
 ### Label query
 

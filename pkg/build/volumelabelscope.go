@@ -738,11 +738,7 @@ func readVolumeLabelsTail(
 	// otherwise take the process down. The nested goroutines below carry their
 	// own guard: a recover only catches a panic of its own goroutine.
 	defer recoverScopedPanic(ctx, promql.QVolumeLabels, &err)
-	select {
-	case <-phaseOneDone:
-	case <-ctx.Done():
-		// A sibling leg failed (or the caller went away). The group already
-		// carries that error; adding another would only mask it.
+	if !waitSignal(ctx, phaseOneDone) {
 		return nil
 	}
 
@@ -756,9 +752,7 @@ func readVolumeLabelsTail(
 	})
 	tail.Go(func() (err error) {
 		defer recoverScopedPanic(tctx, promql.QVolumeLabels, &err)
-		select {
-		case <-pvcInfoDone:
-		case <-tctx.Done():
+		if !waitSignal(tctx, pvcInfoDone) {
 			return nil
 		}
 		phaseTwo, err = readTokenScopedVolumeLabels(tctx, q, window, end, opts, sel, plan, v)

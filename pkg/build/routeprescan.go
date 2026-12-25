@@ -210,6 +210,17 @@ type routeEntry struct {
 // A nil index means route resolution is off (no resolver, or nothing to ask).
 type routeIndex map[routeKey]routeEntry
 
+// answersAll reports whether every collected key got an answer. A key the
+// resolver failed on has a failed entry; a key the cap dropped, the batch left
+// unanswered or a batch panic swallowed has none. A miss is an entry like any
+// other, so it counts as answered.
+func (idx routeIndex) answersAll(keys []routeKey) bool {
+	return !slices.ContainsFunc(keys, func(k routeKey) bool {
+		entry, ok := idx[k]
+		return !ok || entry.failed
+	})
+}
+
 // peerRouteKey derives the routeKey for one unknown-server endpoint from the
 // already-resolved client pod and the sample's peer labels. ok=false when the
 // sample carries no peer-address value (nothing to resolve — the endpoint
@@ -428,7 +439,7 @@ var errRouteCallTimeout = errors.New("route resolution exceeded its per-call tim
 // resolveRouteQueries answers the prescan's keys against the injected
 // RouteResolver with bounded concurrency, each call bounded by perCallTimeout
 // (zero = inherit ctx only). Errors and misses are recorded in the index —
-// never returned — so route resolution can never fail a build; the
+// never returned — so a resolution failure can never fail a build; the
 // parse logs the per-endpoint reason off the recorded entry.
 //
 // Concurrency cannot change the index's CONTENTS: entries are keyed by routeKey

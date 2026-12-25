@@ -1743,7 +1743,7 @@ Route resolution SHALL NOT let its per-build cost grow without bound on the requ
 #### Scenario: Dropped keys keep the external fallback
 
 - **WHEN** the cap drops keys
-- **THEN** their endpoints fall back to the pre-existing external-node behaviour, exactly as an unanswered key does when the build deadline fires
+- **THEN** their endpoints fall back to the pre-existing external-node behaviour
 
 #### Scenario: Concurrency does not change the index
 
@@ -2179,7 +2179,7 @@ A routed hit SHALL yield a destination `(cluster, namespace, service)` whose clu
 
 ### Requirement: Route-resolution degradation
 
-Every route-resolution failure SHALL fall back to the external node specified in "Unknown-server peer-label enrichment", and route resolution SHALL NEVER fail a build. The reader SHALL record distinct diagnostic reasons for "no listener on the derived port", "no candidate ingress cluster", and "ambiguous ingress cluster" outcomes.
+Every route-resolution failure SHALL fall back to the external node specified in "Unknown-server peer-label enrichment", and SHALL NEVER fail a build. The build's own context ending is not a route-resolution failure. The reader SHALL record distinct diagnostic reasons for "no listener on the derived port", "no candidate ingress cluster", and "ambiguous ingress cluster" outcomes.
 
 #### Scenario: Failures that fall back
 
@@ -2190,6 +2190,11 @@ Every route-resolution failure SHALL fall back to the external node specified in
 
 - **WHEN** the outcome is "no listener on the derived port"
 - **THEN** its reason is separate from "no route matched", so a mis-derived port is diagnosable
+
+#### Scenario: The build's own deadline passes during resolution
+
+- **WHEN** the build's deadline passes while the engine is resolving endpoints
+- **THEN** the build fails as a timeout, and no graph with the unresolved endpoints drawn as external nodes is returned
 
 ### Requirement: Full ingress chain for routed global-FQDN hits
 
@@ -2313,7 +2318,7 @@ The chain SHALL be emitted only when ALL hold: (1) the destination carries a rec
 
 - **WHEN** a chain precondition fails
 - **THEN** the degrade is observable via a debug-level diagnostic only: it emits no external node, does not count toward external-fallback reasons, and leaves no partially-materialised ingress node or edge
-- **AND** route resolution still NEVER fails a build
+- **AND** the degrade does not fail the build
 
 #### Scenario: A backend topology miss keeps the external path
 
@@ -2437,7 +2442,7 @@ The fallback SHALL compute the identity set `S_ip` independently per destination
 
 ### Requirement: Ingress LB Service fallback resolution
 
-A fallback destination SHALL yield `(cluster, namespace, service)` in the engine-selected ingress cluster, reported under a distinct engine outcome separate from `hit`, and the reader SHALL resolve it through the SAME same-cluster Service-node resolution as a routed hit, ignoring the request's host, path, and derived listener port. Route resolution SHALL still NEVER fail a build.
+A fallback destination SHALL yield `(cluster, namespace, service)` in the engine-selected ingress cluster, reported under a distinct engine outcome separate from `hit`, and the reader SHALL resolve it through the SAME same-cluster Service-node resolution as a routed hit, ignoring the request's host, path, and derived listener port. A route-resolution failure SHALL still NEVER fail a build.
 
 #### Scenario: Resolution of the fallback destination
 
@@ -2561,7 +2566,7 @@ A route resolver MAY offer a batch entry point that receives a build's whole rou
 #### Scenario: The build deadline still leaves unanswered keys without an entry
 
 - **WHEN** the build deadline ends a batch before a key is answered
-- **THEN** that key has no entry in the resolved index and keeps its pre-existing external reason, exactly as a key the per-key loop never reached
+- **THEN** that key has no entry in the resolved index, exactly as a key the per-key loop never reached, and the build then fails as "Route-resolution degradation" requires
 
 #### Scenario: The per-call timeout bounds each stage of a batch
 
@@ -2570,7 +2575,7 @@ A route resolver MAY offer a batch entry point that receives a build's whole rou
 
 ### Requirement: Process-wide route-engine limit
 
-The route engine SHALL bound, across every concurrent build in the process, the number of translations and matcher invocations in progress at once, sized from the number of CPUs the process may use. A caller waiting for capacity SHALL stop waiting when its context ends and SHALL then receive an error carrying no routing outcome, so the endpoint degrades to an external node with the engine-error diagnostic reason and no miss is cached or used to gate the ingress LB Service fallback.
+The route engine SHALL bound, across every concurrent build in the process, the number of translations and matcher invocations in progress at once, sized from the number of CPUs the process may use. A caller waiting for capacity SHALL stop waiting when its context ends and SHALL then receive an error carrying no routing outcome, so no miss is cached or used to gate the ingress LB Service fallback.
 
 #### Scenario: Concurrent builds share one ceiling
 
@@ -2580,7 +2585,7 @@ The route engine SHALL bound, across every concurrent build in the process, the 
 
 #### Scenario: Saturation degrades to an external node
 
-- **WHEN** a key cannot obtain capacity before its per-call timeout or the build deadline
+- **WHEN** a key cannot obtain capacity before its per-call timeout, while the build's own context is live
 - **THEN** its resolution ends with an error and no outcome, and its endpoint falls back to the external node with the engine-error reason
 
 #### Scenario: A translation stops when its caller gives up

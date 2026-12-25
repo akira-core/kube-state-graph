@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,6 +108,65 @@ func TestEngine_PlainQuerierCacheOptOut(t *testing.T) {
 	require.NoError(t, err)
 	second, _ := q.snapshot()
 	assert.Equal(t, 2*first, second)
+}
+
+// A lifetime follows the same rule as the budget: zero is the default, negative
+// is off.
+func TestEngine_QueryCacheTTL(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ttl      time.Duration
+		requeryN int // how many times each query reaches upstream over two builds
+	}{
+		"zero uses the default lifetime": {0, 1},
+		"negative disables the cache":    {-1, 2},
+		"positive sets the lifetime":     {time.Nanosecond, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := &countingQuerier{}
+			eng := kubegraph.New(q, kubegraph.Options{QueryCacheTTL: tc.ttl})
+			_, err := eng.BuildFromValues(t.Context(), unalignedWindow)
+			require.NoError(t, err)
+			first, _ := q.snapshot()
+			require.Positive(t, first)
+			_, err = eng.BuildFromValues(t.Context(), unalignedWindow)
+			require.NoError(t, err)
+			second, instants := q.snapshot()
+			assert.Equal(t, tc.requeryN*first, second)
+			assert.Equal(t, map[time.Time]bool{time.Date(2026, 5, 2, 12, 19, 30, 0, time.UTC): true}, instants,
+				"the lifetime does not touch the alignment")
+		})
+	}
+}
+
+// peakQuerier records the largest number of calls in flight at once. It leaves
+// the count(up) probe out: that query never waits for a slot, so it may run
+// beside a full limit.
+type peakQuerier struct{ inflight, peak atomic.Int64 }
+
+func (p *peakQuerier) Instant(_ context.Context, name, _ string, _ time.Time) (model.Vector, error) {
+	if name == string(promql.QUpProbe) {
+		return model.Vector{}, nil
+	}
+	n := p.inflight.Add(1)
+	defer p.inflight.Add(-1)
+	for peak := p.peak.Load(); n > peak && !p.peak.CompareAndSwap(peak, n); peak = p.peak.Load() {
+	}
+	time.Sleep(time.Millisecond) // long enough for an unbounded fan-out to overlap
+	return model.Vector{}, nil
+}
+
+// Turning the cache off by its lifetime leaves the concurrency limit on.
+func TestEngine_NegativeQueryCacheTTLKeepsTheLimit(t *testing.T) {
+	q := &peakQuerier{}
+	eng := kubegraph.New(q, kubegraph.Options{QueryCacheTTL: -1, MaxConcurrency: 2})
+	_, err := eng.BuildStorageFromValues(t.Context(), url.Values{
+		"start": unalignedWindow["start"], "end": unalignedWindow["end"],
+		"az": {"zone-a"}, "env": {"prod"}, "aggr": {"aggr1"},
+	})
+	require.NoError(t, err)
+	_, err = eng.BuildFromValues(t.Context(), unalignedWindow)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, q.peak.Load(), int64(2))
 }
 
 // Probe always reaches upstream, never the cache.

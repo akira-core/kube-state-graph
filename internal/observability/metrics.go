@@ -44,6 +44,7 @@ type Metrics struct {
 	QueryCacheMisses  prometheus.Counter
 	QueryCacheShared  prometheus.Counter
 	QueryCacheEvicted prometheus.Counter
+	QueryCacheTooBig  prometheus.Counter
 	QueryCacheSeries  prometheus.Gauge
 
 	// liveBackends is the live routing table's backend names, set by
@@ -154,6 +155,10 @@ func NewMetrics() *Metrics {
 			Name: "kube_state_graph_query_cache_evictions_total",
 			Help: "Query-result cache entries evicted to fit the series budget.",
 		}),
+		QueryCacheTooBig: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "kube_state_graph_query_cache_oversized_total",
+			Help: "Upstream results not cached because one of them costs more than the whole query-result cache budget.",
+		}),
 		QueryCacheSeries: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "kube_state_graph_query_cache_series",
 			Help: "Series currently resident in the query-result cache.",
@@ -190,6 +195,7 @@ func NewMetrics() *Metrics {
 		m.QueryCacheMisses,
 		m.QueryCacheShared,
 		m.QueryCacheEvicted,
+		m.QueryCacheTooBig,
 		m.QueryCacheSeries,
 		m.InflightBuilds,
 		m.AdmissionRejected,

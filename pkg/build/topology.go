@@ -95,7 +95,7 @@ func parseTopology(v topologyVectors, keys promql.LabelKeys) Topology {
 		podOwners,
 		resolveControllerApplications(v, mc),
 		resolveJobCronJobOwners(v.JobOwner, mc),
-		v.JobAnnotationsDegraded,
+		v.Degraded[promql.QJobAnnotations],
 	)
 
 	// Service / PVC ArgoCD Application resolution (annotation tracking-id). Built

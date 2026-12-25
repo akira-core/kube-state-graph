@@ -26,8 +26,17 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   other path — anchored on the **selected ingress cluster** (`dest.Cluster`),
   not the caller's (membership test, one service node, `pod-calls-service`
   edge — which therefore MAY cross clusters, family-wide `service-selects-pod`
-  fan-out); any miss/error degrades to the existing external node — route
-  resolution can NEVER fail a build. Key facts:
+  fan-out); any miss/error degrades to the existing external node — a route
+  resolution failure can NEVER fail a build. The build's OWN context ending
+  while keys are being resolved is not a resolution failure: the keys stay
+  unanswered, and `Builder.freeze` then fails the build with `ReasonTimeout` /
+  `ReasonCanceled` (`graph-model.md`), because a graph with those endpoints
+  left external would look complete. A failure is reported off the wire:
+  `build.DegradedRouteResolution` (`route_resolution`) in
+  `graph.Graph.DegradedInputs` when a collected key has no entry (dropped
+  by the cap, or a panic of the whole batch call) or a failed one (error,
+  per-call timeout, per-key panic, saturated engine) — `routeIndex.answersAll`. A MISS, whatever its `route_engine_*` outcome, is an
+  answer and is not reported. Key facts:
   **(1) The trigger is ALL THREE external branches**, not just "not k8s DNS" —
   `classifyK8sDNS` splits on dots, so a global FQDN like `api.example.com`
   (3 labels) is *successfully* classified (service `example`, namespace `com`)

@@ -391,7 +391,8 @@ func requireK8sOutputPreserved(t *testing.T, fx map[promql.Query]model.Vector, o
 	refTopology, err := readTopology(t.Context(), promqlfake.New(fx), time.Minute, vlrEnd, opts, sel, plan)
 	require.NoError(t, err)
 	nodes, edges := assemble(refTopology, ServiceGraphResult{})
-	reference := b.freeze(t.Context(), refTopology, nodes, edges)
+	reference, err := b.freeze(t.Context(), refTopology, nodes, edges)
+	require.NoError(t, err)
 
 	scopedBody := cytoscape.Serialise(scoped, graph.ProjectK8s(scoped, scope))
 	referenceBody := cytoscape.Serialise(reference, graph.ProjectK8s(reference, scope))

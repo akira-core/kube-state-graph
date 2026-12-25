@@ -81,20 +81,10 @@ func readScopedPods(
 	pvcAnnotationsDone <-chan struct{},
 	recovered *[]podSeriesKey,
 ) error {
-	// A sibling leg failed (or the caller went away). The group already
-	// carries that error; adding another would only mask it.
-	wait := func(done <-chan struct{}) bool {
-		select {
-		case <-done:
-			return true
-		case <-ctx.Done():
-			return false
-		}
-	}
-	if !wait(bindingsDone) || !wait(appDone) {
+	if !waitSignal(ctx, bindingsDone) || !waitSignal(ctx, appDone) {
 		return nil
 	}
-	if len(applicationRoots) > 0 && !wait(pvcAnnotationsDone) {
+	if len(applicationRoots) > 0 && !waitSignal(ctx, pvcAnnotationsDone) {
 		return nil
 	}
 
