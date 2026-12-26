@@ -515,13 +515,12 @@ the request, not the engine, so put your own namespace in front of it. See
 
 Importing the module raises your own requirements to its `go.mod` floors
 (`go 1.27.1`, `prometheus/client_golang` v1.25, `go.opentelemetry.io/otel`
-v1.48, `k8s.io/*` v0.37), and `pkg/` is built and tested on Go 1.27.1. If you
-link `pkg/route`, downgrade `istio.io/api` explicitly to the pseudo-version
-`istio.io/istio` is built against (`go get istio.io/api@v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80`):
-minimum-version selection keeps the v1.32.x your module already requires, and
-`istio.io/istio` does not compile with it. If your code calls the Prometheus `v1.API` itself,
-note that `client_golang` v1.25 added an `Infos` return to `Query`,
-`QueryRange`, `LabelNames`, `LabelValues` and `Series` — see
+v1.48, `k8s.io/*` v0.37, `istio.io/istio` v1.32.2), and `pkg/` is built and
+tested on Go 1.27.1. The explicit `istio.io/api` downgrade that v0.6.0 through
+v0.10.0 needed for `pkg/route` is no longer needed; do not run it, because it
+takes this module back to v0.10.0 or older. If your code calls the Prometheus
+`v1.API` itself, note that `client_golang` v1.25 added an `Infos` return to
+`Query`, `QueryRange`, `LabelNames`, `LabelValues` and `Series` — see
 [`docs/BREAKING.md`](docs/BREAKING.md).
 
 Three lookups run without a graph build. `build.ResolvePodApplication` resolves

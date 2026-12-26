@@ -14,10 +14,13 @@
 #     error in that job). Neither the `# syntax=` frontend line nor the
 #     ARG-held ENVOY_TOOLS_IMAGE is tracked; re-pin both by hand with
 #     `docker buildx imagetools inspect <image>:<tag>`.
-#   - gomod ignores istio.io/api: it is pinned to the pseudo-version the
-#     pinned istio.io/istio master commit is built against, and every
-#     released v1.32.x tag sorts above it and does not compile with that
-#     commit. Move it by hand, together with istio.io/istio.
+#   - gomod ignores istio.io/api: it must stay at the version the required
+#     istio.io/istio release is built against, and a newer one is not tested
+#     with it. An istio.io/istio bump raises it by itself.
+#   - gomod: istio.io/istio is a release tag. The Go vulnerability database
+#     records Istio fixes as v0.0.0 pseudo-versions, which sort below every
+#     release, so a green `vuln` job does not show that a release carries a
+#     fix. Check the patched versions in Istio's own security advisories.
 #   - Tool versions in the Makefile (GOLANGCI_LINT_VERSION,
 #     GOVULNCHECK_VERSION) are outside every ecosystem here; bump them by hand.
 version: 2
