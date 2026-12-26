@@ -1,3 +1,36 @@
+# BREAKING — Istio v1.32.2 release: module requirements
+
+*Change: dependency bump (`istio.io/istio`, `ClickHouse/clickhouse-go`).*
+
+**What changed.** `istio.io/istio` moves from a commit on Istio's master branch to the v1.32.2 release, so `istio.io/api` no longer needs a manual downgrade. The module now requires:
+
+| module | before | after |
+|---|---|---|
+| `istio.io/istio` | v0.0.0-20261203004201-f36614deb086 | v1.32.2 |
+| `istio.io/api` | v1.32.0-alpha.0.0.20261130232941-0b6d841b7a80 | v1.32.2-0.20261216012523-22190d5fd67f (the commit tagged v1.32.2) |
+| `istio.io/client-go` | v1.32.0-alpha.0.0.20261130233341-e4c9ab5d963f | v1.32.2-0.20261216013224-8be4d017b71a |
+| `github.com/ClickHouse/clickhouse-go/v2` | v2.52.0 | v2.53.0 |
+| `k8s.io/api`, `apimachinery`, `client-go` (and the other `k8s.io/*`) | v0.37.1 | v0.37.2 |
+| `google.golang.org/grpc` | v1.85.0 | v1.86.0 |
+| `golang.org/x/net` | v0.64.0 | v0.65.0 |
+| `go.opentelemetry.io/otel/exporters/prometheus` | v0.69.0 | v0.70.0 |
+
+The release carries the fix of all 17 Istio advisories that led to the master commit, and of four more published on 2026-12-17, after that commit. `govulncheck` cannot show this: the Go vulnerability database records those fixes as `v0.0.0-…` versions, which every release tag sorts above. It was checked against the patched versions in Istio's own advisories and the commits of the release branch.
+
+**Unchanged.** Route outcomes: both Istio versions build the same `RouteConfiguration` for the same Gateway, VirtualServices and Services. No HTTP route, flag, response body, status or self-metric changes, and the `go` directive stays at 1.27.1.
+
+**Who is affected.**
+
+- **An embedder that links `pkg/route`** and followed the v0.6.0 instructions. The downgrade is obsolete, and running it again takes this module back to v0.10.0 or older.
+- An embedder that uses `istio.io/api` fields found only on Istio's master branch: `PortTrafficPolicy.RetryBudget`, `JWTRule.OutputPayloadToMetadata`, `JWTRule.FailedStatusMetadataKey`, `JWTRule_PERMISSIVE` and `MeshConfig.CertSignerNamespaceMap` no longer compile.
+- An embedder that requires a master commit of `istio.io/istio` itself. Every `v0.0.0-…` version sorts below v1.32.2, so the release replaces it without an error; keeping the commit takes a `replace`.
+- An embedder that passes `WithoutUnits` or `WithoutCounterSuffixes` to the OpenTelemetry Prometheus exporter, which v0.70.0 removes.
+- A deployment whose `--route-store-dsn` is an `http://` or `https://` URL behind a redirect. The ClickHouse client now rejects redirects, so the server does not start. `clickhouse://` is unaffected.
+
+**Migration.** Upgrade with `go get github.com/akira-core/kube-state-graph@<version>` and `go mod tidy`, with no version for `istio.io/api`. Use `WithTranslationStrategy` instead of the removed exporter options, and point an HTTP route-store DSN at the final endpoint. Rollback is pinning the previous version, which brings the `istio.io/api` downgrade back.
+
+---
+
 # NOT breaking — storing finished graphs outside the engine
 
 *Change: `add-result-cache-support`.*
@@ -98,6 +131,8 @@ One graph-build rule is made deterministic. When a ReplicaSet reports several De
 # BREAKING — `go 1.27.1` and raised module requirements for the Istio, `x/net` and Go security fixes
 
 *Change: dependency and toolchain bump (`istio.io/istio`, `golang.org/x/net`, `go1.27.5`), clearing every advisory `govulncheck` reported.*
+
+*Applies to v0.6.0 through v0.10.0. Later versions use an Istio release and must not downgrade `istio.io/api`: see the Istio v1.32.2 entry above.*
 
 **What changed.** `govulncheck` reported 23 advisories reachable from this module's code: 17 in the pinned `istio.io/istio` pseudo-version (GO-2026-7078 to GO-2026-7081 and GO-2026-7083 to GO-2026-7095), two in `golang.org/x/net` v0.63.0 that the standard library shares (GO-2026-7051, excessive CPU in IDNA processing, reached from `pkg/promql`'s HTTP client; GO-2026-7052, excessive CPU in `ReverseProxy` trailer forwarding), and four in the go1.27.4 standard library alone (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049). The module now requires:
 
