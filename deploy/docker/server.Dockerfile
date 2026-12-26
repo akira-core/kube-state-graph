@@ -27,7 +27,7 @@ ARG ENVOY_TOOLS_IMAGE=envoyproxy/envoy:tools-v1.34-latest@sha256:74a4aebd5cc9ca0
 # Base image Go must match go.mod's `toolchain` directive (go1.27.5).
 # GOTOOLCHAIN=local turns a drift between the two into a hard build error
 # instead of a silent mid-build toolchain download from dl.google.com.
-FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 ENV GOTOOLCHAIN=local
 
 ARG TARGETOS
