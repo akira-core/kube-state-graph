@@ -66,7 +66,7 @@ var (
 
 // RangeQuery is one routed range read of a node-usage query.
 type RangeQuery struct {
-	// Query is one of the eight node-usage queries (IsNodeUsageQuery).
+	// Query is one of the node-usage queries (IsNodeUsageQuery).
 	Query Query
 	// Window is the rollup lookback each point is evaluated over: a whole number
 	// of seconds, at least 1 s.
@@ -87,9 +87,9 @@ type RangeQuery struct {
 // selection, fail-closed and unmatched-zone rules as an instant query. Results
 // are merged first-wins per label set, ignoring the metric name.
 //
-// It accepts only the eight node-usage queries: every other query renders an
-// instant rollup or nothing, so there is no well-defined range form of it.
-// Validation fails before any upstream call.
+// It accepts only the node-usage queries (IsNodeUsageQuery): every other query
+// is an instant evaluation or a fixed rollup, so there is no well-defined range
+// form of it. Validation fails before any upstream call.
 func (r *Router) QueryRange(ctx context.Context, req RangeQuery) (model.Matrix, error) {
 	name := string(req.Query)
 	if !IsNodeUsageQuery(req.Query) {

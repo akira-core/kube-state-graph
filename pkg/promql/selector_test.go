@@ -345,9 +345,15 @@ func TestRender_EmptySelectorMatchesBaseline(t *testing.T) {
 	got := map[Query]string{}
 	for q := range queryDims {
 		if IsNodeUsageQuery(q) {
-			// The eight node-usage queries are range-only and need a node:
+			// The node-usage queries are range-only and need a node:
 			// RenderNodeUsage renders them and its tests pin the strings. Render
 			// returns "" for all of them.
+			assert.Empty(t, Render(q, 5*time.Minute, LabelKeys{}, Selector{}))
+			continue
+		}
+		if _, ok := nodeDetailRenders[q]; ok {
+			// Rendered by Router.QueryNodeDetail, which has the node, step and
+			// lookback they need.
 			assert.Empty(t, Render(q, 5*time.Minute, LabelKeys{}, Selector{}))
 			continue
 		}

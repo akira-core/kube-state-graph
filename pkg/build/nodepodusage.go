@@ -16,7 +16,7 @@ import (
 
 // NodeUsageQuerier is the upstream seam ResolveNodePodUsage reads through:
 // one routed label query for pod discovery and routed range queries for the
-// cAdvisor usage series. *promql.Router satisfies it.
+// cAdvisor usage and pressure series. *promql.Router satisfies it.
 type NodeUsageQuerier interface {
 	QueryLabels(ctx context.Context, req promql.LabelQuery) ([]map[string]string, error)
 	QueryRange(ctx context.Context, req promql.RangeQuery) (model.Matrix, error)
@@ -75,7 +75,8 @@ type NodePodUsageRequest struct {
 	// DefaultNodeUsageMinLookback; otherwise a whole number of seconds from
 	// 1 s to MaxNodeUsageMinLookback.
 	MinLookback time.Duration
-	// MaxSeries bounds each usage query's merged result. It counts every pod
+	// MaxSeries bounds each usage query's merged result, and each signal of a
+	// pressure query on its own. It counts every pod
 	// name seen over the range, pod churn included, and for the node network
 	// queries every reported host interface, which on a CNI with one interface
 	// per pod (Calico cali*) is about one per pod name too. Cilium's lxc* pod
@@ -92,6 +93,11 @@ type NodePodUsageRequest struct {
 	// degrades: every Application is left empty and
 	// NodePodUsage.ApplicationsDegraded is set.
 	ResolveApplications bool
+	// ResolvePressure also reads pressure stall ratios, of the node from
+	// node_exporter and of each pod from its own cgroup, and each pod's CPU
+	// throttling, through four more range queries on the same grid. A failed
+	// one degrades: its series are left empty and the statuses say so.
+	ResolvePressure bool
 }
 
 // UsagePoint is one evaluated step of a usage series.
@@ -127,6 +133,8 @@ type PodUsage struct {
 	// NodePodUsageRequest.ResolveApplications. Empty for a pod with none, for
 	// a pod seen only through cAdvisor, and when the lookup degraded.
 	Application string
+	// Pressure is set only under NodePodUsageRequest.ResolvePressure.
+	Pressure PodPressure
 }
 
 // InterfaceUsage is one host network interface's traffic.
@@ -171,6 +179,11 @@ type NodePodUsage struct {
 	// ApplicationsDegraded reports that the requested Application lookup
 	// failed on an upstream query, so every PodUsage.Application is empty.
 	ApplicationsDegraded bool
+	// NodePressure and PodPressureStatus, with each PodUsage.Pressure, are set
+	// only under NodePodUsageRequest.ResolvePressure; without it both statuses
+	// read PressureNotRequested.
+	NodePressure      NodePressure
+	PodPressureStatus PressureStatus
 }
 
 // nodeUsageLegs are the eight range legs, in the fixed order the reads array
@@ -200,10 +213,11 @@ const (
 // nodeUsageReads holds every leg's result. apps and appsErr are the
 // Application wave's, written once by its goroutine and read after Wait.
 type nodeUsageReads struct {
-	rows    []map[string]string
-	mats    [len(nodeUsageLegs)]model.Matrix
-	apps    map[promql.NamePair]string
-	appsErr error
+	rows     []map[string]string
+	mats     [len(nodeUsageLegs)]model.Matrix
+	apps     map[promql.NamePair]string
+	appsErr  error
+	pressure nodePressureReads
 }
 
 // ResolveNodePodUsage reports which pods ran on one node over [Start, End] and
@@ -211,6 +225,12 @@ type nodeUsageReads struct {
 // whole-machine use. It issues one kube_pod_info label query and eight cAdvisor
 // range queries concurrently; any failure of those fails the request and no
 // partial result is returned.
+//
+// With ResolvePressure set, four pressure range queries run beside them. An
+// upstream error on one degrades to empty series and a failed status, with a
+// Warn naming the query; a done context still fails the request. Pressure
+// series add no pod, do not make the node observed and take no part in
+// ErrNoUsageSeries, but each of their signals is held to the series bound.
 //
 // With ResolveApplications set, the discovered pods' Applications are resolved
 // as ResolvePodApplications resolves them, at End over the discovery window
@@ -220,7 +240,8 @@ type nodeUsageReads struct {
 // context or any other error fails the request.
 //
 // Outcomes are checked in a fixed order: a validation failure (before any
-// query); a query failure or an exceeded series bound; ErrNodeNotObserved;
+// query); a discovery or usage query failure, a context that ended during a
+// pressure query, or an exceeded series bound; ErrNodeNotObserved;
 // ErrNoUsageSeries; an Application lookup failure that does not degrade;
 // success, degraded or not.
 func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequest) (NodePodUsage, error) {
@@ -250,7 +271,7 @@ func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsa
 	if err != nil {
 		return NodePodUsage{}, err
 	}
-	return NodePodUsage{
+	out := NodePodUsage{
 		Cluster:              req.AZ + "-" + req.Env + "-" + req.Cluster,
 		Node:                 req.Node,
 		Start:                req.Start,
@@ -260,7 +281,10 @@ func ResolveNodePodUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsa
 		NodeUsage:            assembleNode(reads),
 		Pods:                 assemblePods(pods, reads),
 		ApplicationsDegraded: degraded,
-	}, nil
+	}
+	reads.pressure.warn(ctx)
+	assemblePressure(&out, &reads.pressure)
+	return out, nil
 }
 
 // nodeUsageSelector is the request's one zone and cluster.
@@ -321,10 +345,11 @@ func settleNodeApplications(ctx context.Context, reads *nodeUsageReads) (degrade
 }
 
 // readNodeUsage runs the nine legs in one errgroup: the first error cancels the
-// rest. Under ResolveApplications the discovery leg also starts the
+// rest. Under ResolvePressure the pressure legs join the group without ever
+// failing it (see startPressureLegs). Under ResolveApplications the discovery leg also starts the
 // Application wave in the same group; the wave never fails the group (see
-// startApplicationWave). The series bound is checked after every leg returned, in the fixed leg
-// order, so the error names the same leg whichever finished first. The node
+// startApplicationWave). The series bound is checked after every leg returned,
+// in the fixed leg order, the pressure legs last, so the error names the same leg whichever finished first. The node
 // network legs count interfaces, and a CNI that gives each pod its own
 // host-side interface (Calico cali*) makes that count grow with the pods seen
 // over the range; Cilium's lxc* endpoints never leave the store.
@@ -342,17 +367,9 @@ func readNodeUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequ
 		}
 		return nil
 	})
-	sel := nodeUsageSelector(req)
 	for i, query := range nodeUsageLegs {
 		g.Go(func() error {
-			mat, err := q.QueryRange(gctx, promql.RangeQuery{
-				Query:     query,
-				Window:    p.lookback,
-				LabelKeys: req.LabelKeys,
-				Selector:  sel,
-				Node:      req.Node,
-				Range:     promql.Range{Start: req.Start, End: req.End, Step: req.Step},
-			})
+			mat, err := q.QueryRange(gctx, usageRangeQuery(req, p, query))
 			if err != nil {
 				return fmt.Errorf("node pod usage: %s: %w", query, err)
 			}
@@ -360,16 +377,42 @@ func readNodeUsage(ctx context.Context, q NodeUsageQuerier, req NodePodUsageRequ
 			return nil
 		})
 	}
+	if req.ResolvePressure {
+		startPressureLegs(g, gctx, q, req, p, &reads.pressure)
+	}
 	if err := g.Wait(); err != nil {
+		return nodeUsageReads{}, err
+	}
+	if err := reads.pressure.ended(ctx); err != nil {
 		return nodeUsageReads{}, err
 	}
 	for i, query := range nodeUsageLegs {
 		if n := len(reads.mats[i]); n > p.maxSeries {
-			return nodeUsageReads{}, fmt.Errorf("node pod usage: %s returned %d series, above the %d bound; every pod name (and per-pod CNI interface) seen over the range counts, so shorten the range or raise MaxSeries",
-				query, n, p.maxSeries)
+			return nodeUsageReads{}, seriesBoundError(query, n, p.maxSeries)
 		}
 	}
+	if err := reads.pressure.checkBound(p.maxSeries); err != nil {
+		return nodeUsageReads{}, err
+	}
 	return reads, nil
+}
+
+func seriesBoundError(query promql.Query, n, bound int) error {
+	return fmt.Errorf("node pod usage: %s returned %d series, above the %d bound; every pod name (and per-pod CNI interface) seen over the range counts, so shorten the range or raise MaxSeries",
+		query, n, bound)
+}
+
+// usageRangeQuery is one range leg's request: the same node, identity, grid
+// and lookback for every one.
+func usageRangeQuery(req NodePodUsageRequest, p nodeUsageParams, query promql.Query) promql.RangeQuery {
+	return promql.RangeQuery{
+		Query:     query,
+		Window:    p.lookback,
+		LabelKeys: req.LabelKeys,
+		Selector:  nodeUsageSelector(req),
+		Node:      req.Node,
+		Range:     promql.Range{Start: req.Start, End: req.End, Step: req.Step},
+	}
 }
 
 // discoveryQuery reads every kube_pod_info label set on the node within

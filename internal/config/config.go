@@ -123,7 +123,7 @@ type Config struct {
 	// QueryCacheTTL is how long a cached upstream result may be served
 	// (--query-cache-ttl / KSG_QUERY_CACHE_TTL).
 	QueryCacheTTL time.Duration
-	// EndAlign is the grid a graph request's end is floored to, start shifted
+	// EndAlign is the grid a /v1/* request's end is floored to, start shifted
 	// by the same amount (--end-align / KSG_END_ALIGN). 0 passes start/end
 	// through verbatim.
 	EndAlign time.Duration
@@ -136,7 +136,7 @@ type Config struct {
 	// (--max-inflight-builds / KSG_MAX_INFLIGHT_BUILDS). A request arriving at
 	// the bound is answered 503 overloaded immediately. 0 disables the bound.
 	MaxInflightBuilds int
-	// MaxWindow caps a graph request's caller-supplied end - start
+	// MaxWindow caps a /v1/* request's caller-supplied end - start
 	// (--max-window / KSG_MAX_WINDOW); a longer window is 400 invalid_range.
 	// 0 (the default) applies no cap.
 	MaxWindow time.Duration
@@ -203,8 +203,8 @@ func Parse(args []string, lookup LookupEnvFunc) (Config, error) {
 	fs := flag.NewFlagSet("kube-state-graph", flag.ContinueOnError)
 	fs.StringVar(&cfg.PromURL, "prom-url", cfg.PromURL, "VictoriaMetrics Prometheus-compatible URL.")
 	fs.StringVar(&cfg.ListenAddr, "listen-addr", cfg.ListenAddr, "HTTP listen address.")
-	fs.DurationVar(&cfg.BuildTimeout, "build-timeout", cfg.BuildTimeout, "Per-build context timeout for /v1/graph.")
-	fs.DurationVar(&cfg.APITimeout, "api-timeout", cfg.APITimeout, "Per-request context timeout for upstream calls outside a graph build (/readyz probe, outside-retention probe).")
+	fs.DurationVar(&cfg.BuildTimeout, "build-timeout", cfg.BuildTimeout, "Deadline of one /v1/* request: the build or lookup, the projection, the serialisation and the encoding. Past it the request is answered 504 (reason timeout).")
+	fs.DurationVar(&cfg.APITimeout, "api-timeout", cfg.APITimeout, "Timeout of the /readyz and outside-retention probes. Every other upstream call is bounded by --build-timeout.")
 	fs.StringVar(&cfg.APIKeysFile, "api-keys-file", cfg.APIKeysFile, "Path to a file holding accepted API keys (one per line, # comments allowed). Reloaded periodically. Takes precedence over --api-keys.")
 	fs.StringVar(&cfg.APIKeys, "api-keys", cfg.APIKeys, "Comma-separated list of accepted API keys. Used when --api-keys-file is unset.")
 	fs.DurationVar(&cfg.APIKeysReloadInterval, "api-keys-reload-interval", cfg.APIKeysReloadInterval, "How often to re-read --api-keys-file. Set to 0 to disable hot reload.")
@@ -219,9 +219,9 @@ func Parse(args []string, lookup LookupEnvFunc) (Config, error) {
 	fs.Int64Var(&cfg.UpstreamMaxResponseBytes, "upstream-max-response-bytes", cfg.UpstreamMaxResponseBytes, "Maximum size of one upstream response body; a larger answer fails its query like any upstream error. 0 disables the bound.")
 	fs.IntVar(&cfg.QueryCacheMaxSeries, "query-cache-max-series", cfg.QueryCacheMaxSeries, "Total series the in-process upstream query-result cache may hold (least-recently-used eviction). 0 disables the cache.")
 	fs.DurationVar(&cfg.QueryCacheTTL, "query-cache-ttl", cfg.QueryCacheTTL, "How long a cached upstream query result may be served.")
-	fs.DurationVar(&cfg.EndAlign, "end-align", cfg.EndAlign, "Grid a graph request's end is floored to (start shifted by the same amount, window length kept), so requests within one step share cached upstream results. 0 passes start/end through verbatim.")
-	fs.IntVar(&cfg.MaxInflightBuilds, "max-inflight-builds", cfg.MaxInflightBuilds, "Maximum /v1/* graph requests admitted at once per replica. A request past the bound is answered 503 (reason overloaded, Retry-After: 1) immediately. 0 disables the bound.")
-	fs.DurationVar(&cfg.MaxWindow, "max-window", cfg.MaxWindow, "Longest graph request window (end - start) accepted; a longer one is 400 invalid_range. 0 applies no cap.")
+	fs.DurationVar(&cfg.EndAlign, "end-align", cfg.EndAlign, "Grid a /v1/* request's end is floored to (start shifted by the same amount, window length kept), so requests within one step share cached upstream results. 0 passes start/end through verbatim.")
+	fs.IntVar(&cfg.MaxInflightBuilds, "max-inflight-builds", cfg.MaxInflightBuilds, "Maximum /v1/* requests admitted at once per replica. A request past the bound is answered 503 (reason overloaded, Retry-After: 1) immediately. 0 disables the bound.")
+	fs.DurationVar(&cfg.MaxWindow, "max-window", cfg.MaxWindow, "Longest /v1/* request window (end - start) accepted; a longer one is 400 invalid_range. 0 applies no cap.")
 	fs.StringVar(&cfg.RouteStoreDSN, "route-store-dsn", cfg.RouteStoreDSN, "ClickHouse DSN of the versioned Istio-config store for global-FQDN route resolution (e.g. clickhouse://host:9000/routing). Prefer KSG_ROUTE_STORE_USERNAME / KSG_ROUTE_STORE_PASSWORD for credentials. Empty (default) disables route resolution entirely.")
 	fs.StringVar(&cfg.RouterCheckBin, "router-check-bin", cfg.RouterCheckBin, "Path to the native Envoy router_check_tool binary used by route resolution. Only consulted when --route-store-dsn is set.")
 	fs.DurationVar(&cfg.RouteResolveTimeout, "route-resolve-timeout", cfg.RouteResolveTimeout, "Timeout for each route-engine call during a build: a key's preparation, and each batched router_check_tool run. 0 inherits the build deadline only.")

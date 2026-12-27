@@ -248,7 +248,7 @@ func TestAuth_NoAPIKeyInLogs(t *testing.T) {
 	ks := auth.NewKeySet()
 	ks.LoadCSV("real-key-1,real-key-2")
 	builder := build.New(q, build.Options{APITimeout: cfg.APITimeout}, metrics, clock.System{})
-	server := New(cfg, builder, q, metrics, logger, ks, clock.System{})
+	server := New(cfg, builder, q, newRouterOver(t, q), metrics, logger, ks, clock.System{})
 
 	srv := httptest.NewServer(server.Handler())
 	t.Cleanup(srv.Close)

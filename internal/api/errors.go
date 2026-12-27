@@ -87,6 +87,10 @@ func (s *Server) mapBuildError(c *gin.Context, err error) {
 			msg = be.Message
 		}
 		writeError(c, http.StatusBadRequest, "invalid_scope", msg)
+	case build.ReasonNodeNotObserved, build.ReasonNoUsageSeries:
+		writeError(c, http.StatusNotFound, string(build.AsReason(err)), buildMessage(err))
+	case build.ReasonTooManySeries:
+		writeError(c, http.StatusBadRequest, string(build.ReasonTooManySeries), buildMessage(err))
 	case build.ReasonOverloaded:
 		// Shed load, not a fault: a static message, and Retry-After so a
 		// client backs off for about one build rather than retrying at once.
@@ -97,6 +101,16 @@ func (s *Server) mapBuildError(c *gin.Context, err error) {
 			"err", err, "request_id", c.GetString("request_id"))
 		writeError(c, http.StatusInternalServerError, "internal", "internal error")
 	}
+}
+
+// buildMessage returns the Message of a build error, which is authored from
+// fixed text and the request's own bounded values. The wrapped cause is never
+// used.
+func buildMessage(err error) string {
+	if be, ok := errors.AsType[*build.Error](err); ok {
+		return be.Message
+	}
+	return ""
 }
 
 // upstreamMessage names the query family whose error failed the build, when

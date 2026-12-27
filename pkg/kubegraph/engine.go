@@ -79,6 +79,8 @@ type Engine struct {
 	q        promql.Querier // unguarded: Probe must observe the live upstream
 	clk      clock.Clock
 	endAlign time.Duration
+	// labelKeys is for the lookups that do not go through builder.
+	labelKeys promql.LabelKeys
 }
 
 // New constructs an Engine querying through q. The caller owns q (typically a
@@ -116,7 +118,11 @@ func New(q promql.Querier, opts Options) *Engine {
 		RouteResolveTimeout: opts.RouteResolveTimeout,
 		LabelKeys:           opts.LabelKeys,
 	}, opts.Metrics, clk)
-	return &Engine{builder: b, q: q, clk: clk, endAlign: resolveDuration(opts.EndAlign, DefaultEndAlign)}
+	return &Engine{
+		builder: b, q: q, clk: clk,
+		endAlign:  resolveDuration(opts.EndAlign, DefaultEndAlign),
+		labelKeys: opts.LabelKeys,
+	}
 }
 
 // NewRouted constructs an Engine dispatching through a routing table, so a

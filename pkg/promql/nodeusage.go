@@ -5,9 +5,9 @@ import (
 	"time"
 )
 
-// nodeUsageRender is how one node-usage query is issued: the metric it reads,
-// the fixed matchers that define its aggregation's population, and the
-// aggregation wrapped around the rollup. format takes the metric name, the
+// nodeUsageRender is how one node-usage query without pressure is issued: the
+// metric it reads, the fixed matchers that define its aggregation's
+// population, and the aggregation wrapped around the rollup. format takes the metric name, the
 // composed matchers (without braces) and the window literal, in that order.
 type nodeUsageRender struct {
 	metric string
@@ -53,8 +53,9 @@ const (
 	nodeIfaceRateFormat = `sum by (node,interface) (rate(%s{%s}[%s]))`
 )
 
-// nodeUsageRenders is the closed set of queries the range path accepts. The
-// four node-root entries are logical names mapped onto the same four metrics.
+// nodeUsageRenders is, with nodePressureRenders, the closed set of queries the
+// range path accepts. The four node-root entries are logical names mapped onto
+// the same four metrics.
 var nodeUsageRenders = map[Query]nodeUsageRender{
 	QContainerCPUUsage:         {metric: string(QContainerCPUUsage), fixed: podContainerSelector, format: podRateFormat},
 	QContainerMemoryWorkingSet: {metric: string(QContainerMemoryWorkingSet), fixed: podContainerSelector, format: podMemoryFormat},
@@ -66,33 +67,53 @@ var nodeUsageRenders = map[Query]nodeUsageRender{
 	QNodeRootNetworkTransmit:   {metric: string(QContainerNetworkTransmit), fixed: nodeRootIfaceSelector, format: nodeIfaceRateFormat},
 }
 
-// IsNodeUsageQuery reports whether q is one of the eight node-usage queries,
-// the only queries the range path accepts.
+// IsNodeUsageQuery reports whether q is one of the node-usage queries the
+// range path accepts: the eight usage reads and the four pressure reads.
 func IsNodeUsageQuery(q Query) bool {
-	_, ok := nodeUsageRenders[q]
-	return ok
+	_, usage := nodeUsageRenders[q]
+	_, pressure := nodePressureRenders[q]
+	return usage || pressure
 }
 
 // RenderNodeUsage renders one node-usage query for exactly one node:
 //
 //	sum by (namespace,pod) (rate(container_cpu_usage_seconds_total{container!="",container!="POD",namespace!="",pod!="",az="a",env="prod",cluster="c1",node="n1"}[2m]))
 //
-// The matchers are composed as the query's fixed selector, then the request
-// matchers its queryDims entry admits, then one exact node matcher. ok is
-// false for an empty node or a query outside the eight.
+// The matchers of every selector are composed as the query's fixed selector,
+// then the request matchers its queryDims entry admits, then one exact node
+// matcher. A pressure query renders several such selectors joined by `or`. ok
+// is false for an empty node or a query outside the set.
 //
 // The cluster matcher follows the selector's rules, so the raw value
 // `unknown` renders its or-absent form; ResolveNodePodUsage rejects that
 // value, which keeps every leg it issues on an exact cluster match.
 func RenderNodeUsage(q Query, window time.Duration, keys LabelKeys, sel Selector, node string) (string, bool) {
-	r, ok := nodeUsageRenders[q]
-	if !ok || node == "" {
+	if node == "" || !IsNodeUsageQuery(q) {
 		return "", false
 	}
-	matchers := r.fixed
-	if req := sel.render(queryDims[q], keys); req != "" {
-		matchers += "," + req
+	scoped := nodeMatchers(q, keys, sel, node)
+	w := FormatDuration(window)
+	if render, ok := nodePressureRenders[q]; ok {
+		return render(scoped, w), true
 	}
-	matchers += `,node="` + escapeLiteral(node) + `"`
-	return fmt.Sprintf(r.format, r.metric, matchers, FormatDuration(window)), true
+	r := nodeUsageRenders[q]
+	return fmt.Sprintf(r.format, r.metric, r.fixed+","+scoped, w), true
+}
+
+// nodeMatchers renders the part of a one-node selector that follows the fixed
+// matchers: the request matchers q admits, then the exact node matcher.
+func nodeMatchers(q Query, keys LabelKeys, sel Selector, node string) string {
+	matcher := `node="` + escapeLiteral(node) + `"`
+	if req := sel.render(queryDims[q], keys); req != "" {
+		return req + "," + matcher
+	}
+	return matcher
+}
+
+// matchedSelector renders metric{fixed,scoped}; fixed may be empty.
+func matchedSelector(metric, fixed, scoped string) string {
+	if fixed != "" {
+		scoped = fixed + "," + scoped
+	}
+	return metric + "{" + scoped + "}"
 }

@@ -20,16 +20,23 @@ type podFacts struct {
 	hostNetwork bool
 }
 
-// discoveredPods groups the kube_pod_info rows by (namespace, pod). A row
-// with an empty uid, namespace or pod is ignored. A pod is host-network when
-// any of its rows says so: one incarnation on the host network is enough for
-// cAdvisor to report node traffic on that pod name.
+// discoveredPods is listedPods without the rows that carry no uid.
 func discoveredPods(rows []map[string]string) map[usagePodKey]*podFacts {
+	return listedPods(slices.DeleteFunc(slices.Clone(rows), func(row map[string]string) bool {
+		return row["uid"] == ""
+	}))
+}
+
+// listedPods groups the kube_pod_info rows by (namespace, pod). A row with an
+// empty namespace or pod is ignored; one without a uid, a label some charts
+// drop, still says that the pod ran on the node and whether on the host network.
+// A pod is host-network when any of its rows says so: one incarnation on the
+// host network is enough for cAdvisor to report node traffic on that pod name.
+func listedPods(rows []map[string]string) map[usagePodKey]*podFacts {
 	out := map[usagePodKey]*podFacts{}
 	for _, row := range rows {
 		k := usagePodKey{row["namespace"], row["pod"]}
-		uid := row["uid"]
-		if k.namespace == "" || k.pod == "" || uid == "" {
+		if k.namespace == "" || k.pod == "" {
 			continue
 		}
 		f := out[k]
@@ -37,7 +44,9 @@ func discoveredPods(rows []map[string]string) map[usagePodKey]*podFacts {
 			f = &podFacts{uids: map[string]struct{}{}}
 			out[k] = f
 		}
-		f.uids[uid] = struct{}{}
+		if uid := row["uid"]; uid != "" {
+			f.uids[uid] = struct{}{}
+		}
 		if row["host_network"] == "true" {
 			f.hostNetwork = true
 		}

@@ -1,3 +1,19 @@
+# NOT breaking — node detail summary (`GET /v1/node-detail`) and pressure series
+
+*Change: `add-node-detail-api`.*
+
+**What changed.** A new route, `GET /v1/node-detail`, summarises one Kubernetes node over a window: the node's waiting (kernel pressure stall information), its usage and capacity, and each pod's usage, share, waiting, throttling and per-container waiting. See [`upstream-metrics.md`](upstream-metrics.md#node-detail). It adds the error reasons `missing_node`, `node_not_observed` (404), `no_usage_series` (404) and `too_many_series` (400). For embedders: `build.ResolveNodeDetail` with its request, result and `build.NodeDetailQuerier` types, `build.ErrInvalidNodeDetailRequest`, `build.ErrTooManySeries`, `promql.Router.QueryNodeDetail` and `promql.NodeDetailQuery`, `promql.ErrLabelQueryLimit`, `kubegraph.ParseNodeDetailValues`, `kubegraph.Engine.NodeDetailFromValues`, `kubegraph.ErrNodeDetailNeedsRouter` and the package `pkg/nodedetail`. `build.ResolveNodePodUsage` gains an opt-in, `NodePodUsageRequest.ResolvePressure`, that adds pressure and CPU-throttling time series for the node and each pod through four more range queries; `promql.Router.QueryRange` accepts those four.
+
+**Prerequisites.** Pod pressure needs Kubernetes 1.34 or later, cgroup v2 and a kernel that collects PSI. Node pressure needs node_exporter's `pressure` collector, with `cluster` / `az` / `env` / `node` labels, ingested into the store that serves the `kubelet` family. Several popular charts drop or mislabel these series by default: see [chart defaults](upstream-metrics.md#chart-defaults). Without them the route answers with statuses that say so.
+
+**Unchanged.** No existing route, flag, parameter, response body, golden, `kubegraph.BodyVersion`, self-metric name, routing-table requirement, exported signature or interface moves. No graph build issues a new query. `--build-timeout`, `--max-window` and `--max-inflight-builds` apply to the new route too, and its upstream queries appear under new values of the existing `query` label. With the opt-in off, `ResolveNodePodUsage` issues exactly the queries it did. The message of the label query's over-limit error is the same.
+
+**Who is affected.** Nobody, unless they call the new route or functions. New fields on `NodePodUsageRequest`, `NodePodUsage` and `PodUsage` are zero by default, so keyed literals compile unchanged; `promql.IsNodeUsageQuery` now also reports the four pressure queries.
+
+**Migration.** None. No configuration change is needed. Rollback is pinning the previous version.
+
+---
+
 # BREAKING — Istio v1.32.2 release: module requirements
 
 *Change: dependency bump (`istio.io/istio`, `ClickHouse/clickhouse-go`).*
@@ -169,7 +185,7 @@ The `go` directive rises because the fixed `istio.io/istio` declares `go 1.27.1`
 
 *Change: `add-node-pod-usage`.*
 
-**What changed.** A Go-only lookup for embedders: given one node (raw `cluster`, `az`, `env`, `node`) and an aligned range and step, `build.ResolveNodePodUsage` returns every pod on that node over the range with its CPU, memory and network trend, plus the node's own root-cgroup CPU, memory and per-interface network. It reads cAdvisor through a new routed range path, `promql.Router.QueryRange`, and discovers pods with one `kube_pod_info` label query. New exported API: `promql.Range`, `promql.RangeQuery`, `promql.RangeQuerier`, `promql.ErrRangeUnsupported`, `promql.RenderNodeUsage`, `promql.IsNodeUsageQuery`, `promql.ValidateLabelValue`, `promql.IsLabelName`, `(*promql.Client).QueryRange`, eight `Query` constants in the `kubelet` family, and in `pkg/build` the request and result types, `NodeUsageQuerier`, four limit and default constants and three error sentinels. See [`upstream-backend-routing.md`](upstream-backend-routing.md#range-query) and [`upstream-metrics.md`](upstream-metrics.md#cadvisor-node-pod-usage-lookup-only).
+**What changed.** A Go-only lookup for embedders: given one node (raw `cluster`, `az`, `env`, `node`) and an aligned range and step, `build.ResolveNodePodUsage` returns every pod on that node over the range with its CPU, memory and network trend, plus the node's own root-cgroup CPU, memory and per-interface network. It reads cAdvisor through a new routed range path, `promql.Router.QueryRange`, and discovers pods with one `kube_pod_info` label query. New exported API: `promql.Range`, `promql.RangeQuery`, `promql.RangeQuerier`, `promql.ErrRangeUnsupported`, `promql.RenderNodeUsage`, `promql.IsNodeUsageQuery`, `promql.ValidateLabelValue`, `promql.IsLabelName`, `(*promql.Client).QueryRange`, eight `Query` constants in the `kubelet` family, and in `pkg/build` the request and result types, `NodeUsageQuerier`, four limit and default constants and three error sentinels. See [`upstream-backend-routing.md`](upstream-backend-routing.md#range-query) and [`upstream-metrics.md`](upstream-metrics.md#cadvisor-and-node_exporter).
 
 **Unchanged.** No HTTP route, flag, parameter, response body, self-metric name or existing signature moves, and no graph build issues the new queries. The routing table needs no edit: the queries ride the already-required `kubelet` family. Instant queries keep their guard order (cache → coalescing → slot); a range query takes only the slot.
 

@@ -1,0 +1,52 @@
+{
+  "apiVersion": "v1",
+  "node": {
+    "cluster": "zone-a-prod-c1",
+    "name": "worker-1",
+    "psi_status": "absent",
+    "cpu": {
+      "usage": 5,
+      "capacity": 16
+    },
+    "memory": {
+      "usage": 5368710000,
+      "capacity": 68719500000
+    },
+    "io": {}
+  },
+  "pod_psi_status": "absent",
+  "container_psi_status": "absent",
+  "waiting_threshold": 0.1,
+  "pods": [
+    {
+      "namespace": "shop",
+      "name": "api",
+      "uids": [
+        "uid-api"
+      ],
+      "host_network": false,
+      "cpu": {
+        "usage": 1
+      },
+      "memory": {
+        "usage": 2147480000
+      },
+      "io": {}
+    },
+    {
+      "namespace": "shop",
+      "name": "web",
+      "uids": [
+        "uid-web"
+      ],
+      "host_network": false,
+      "cpu": {
+        "usage": 2.7
+      },
+      "memory": {
+        "usage": 1073740000
+      },
+      "io": {}
+    }
+  ]
+}

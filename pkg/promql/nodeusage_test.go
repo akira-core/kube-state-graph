@@ -79,7 +79,7 @@ func TestRenderNodeUsage_Refuses(t *testing.T) {
 	_, ok := RenderNodeUsage(QContainerCPUUsage, time.Minute, LabelKeys{}, Selector{}, "")
 	assert.False(t, ok, "an empty node")
 	_, ok = RenderNodeUsage(QPodInfo, time.Minute, LabelKeys{}, Selector{}, "n1")
-	assert.False(t, ok, "a query outside the eight")
+	assert.False(t, ok, "a query outside the set")
 	assert.False(t, IsNodeUsageQuery(QPodInfo))
 	assert.False(t, IsNodeUsageQuery(QKubeletVolumeUsedBytes))
 }

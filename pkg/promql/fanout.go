@@ -246,17 +246,54 @@ func (f *fanoutQuerier) Instant(ctx context.Context, name, query string, ts time
 	return f.issue(ctx, fam, name, query, ts)
 }
 
-// issue selects the backends that must answer family fam, issues the IDENTICAL
-// query string to each, and merges the results.
+// issue sends one query to the backends that must answer family fam and merges
+// their answers row by row. Instant and QueryLabels share it, so a change to
+// merge semantics moves both paths.
+func (f *fanoutQuerier) issue(ctx context.Context, fam Family, name, query string, ts time.Time) (model.Vector, error) {
+	parts, err := f.ask(ctx, fam, name, query, ts)
+	if err != nil {
+		return nil, err
+	}
+	merged, conflicts := mergeVectors(parts, fam == FamilyAlerts)
+	if conflicts > 0 {
+		slog.DebugContext(ctx, "upstream backends disagreed about a series value",
+			"query_name", name,
+			"family", string(fam),
+			"conflicts", conflicts,
+		)
+	}
+	return merged, nil
+}
+
+// issueWhole is issue for a query whose rows are only meaningful together, such
+// as sums beside the count they are divided by. Two backends that cover
+// different parts of the window would each contribute rows to a merge, and a sum
+// of one over the count of the other is no figure of either, so the first
+// backend by name that has rows supplies the whole answer.
+func (f *fanoutQuerier) issueWhole(ctx context.Context, fam Family, name, query string, ts time.Time) (model.Vector, error) {
+	parts, err := f.ask(ctx, fam, name, query, ts)
+	if err != nil {
+		return nil, err
+	}
+	for _, part := range parts {
+		if rows := withoutNilSamples(part); len(rows) > 0 {
+			return rows, nil
+		}
+	}
+	return model.Vector{}, nil
+}
+
+// ask selects the backends that must answer family fam, issues the IDENTICAL
+// query string to each, and returns their answers in ascending backend-name
+// order, none when no backend is selected.
 //
 // The query string is never rewritten per backend: routing decides WHICH store
 // is asked, the rendered selector decides WHAT it returns, and the two compose
-// rather than substitute for one another. Instant and QueryLabels share this
-// core so a change to zone selection or merge semantics moves both paths.
-func (f *fanoutQuerier) issue(ctx context.Context, fam Family, name, query string, ts time.Time) (model.Vector, error) {
+// rather than substitute for one another.
+func (f *fanoutQuerier) ask(ctx context.Context, fam Family, name, query string, ts time.Time) ([]model.Vector, error) {
 	selected := f.selectFor(ctx, fam, name)
 	if len(selected) == 0 {
-		return model.Vector{}, nil
+		return nil, nil
 	}
 	parts, err := fanout(ctx, f, selected, opInstant, name, func(ctx context.Context, q Querier, backend string) (model.Vector, error) {
 		return instantVia(ctx, q, backend, name, query, ts)
@@ -269,17 +306,8 @@ func (f *fanoutQuerier) issue(ctx context.Context, fam Family, name, query strin
 		// optional keep degrading at their own level.
 		return nil, err
 	}
-
-	merged, conflicts := mergeVectors(parts, fam == FamilyAlerts)
-	if conflicts > 0 {
-		slog.DebugContext(ctx, "upstream backends disagreed about a series value",
-			"query_name", name,
-			"family", string(fam),
-			"conflicts", conflicts,
-		)
-	}
 	markFanout(ctx, len(selected))
-	return merged, nil
+	return parts, nil
 }
 
 // selectFor returns the backends that must answer family fam for this

@@ -224,7 +224,10 @@ func (s *Server) serveGraph(c *gin.Context, start, end time.Time, sel promql.Sel
 	}
 	body := s.serialiseWithSpan(ctx, "cytoscape", func() any {
 		return cytoscape.Serialise(g, view)
-	}, view)
+	},
+		attribute.Int("graph.node.count", len(view.Nodes)),
+		attribute.Int("graph.edge.count", len(view.Edges)),
+	)
 	if err := s.stageErr(ctx); err != nil {
 		s.mapBuildError(c, err)
 		return
@@ -281,14 +284,11 @@ func (s *Server) projectWithSpan(ctx context.Context, spanName string, project f
 }
 
 // serialiseWithSpan wraps a serialiser callback in a `kube-state-graph.serialise`
-// span carrying the chosen format and resulting node/edge counts.
-func (s *Server) serialiseWithSpan(ctx context.Context, format string, fn func() any, view graph.View) any {
+// span carrying the chosen format and the caller's counts of what it serialises.
+func (s *Server) serialiseWithSpan(ctx context.Context, format string, fn func() any, counts ...attribute.KeyValue) any {
 	_, span := telemetry.Tracer().Start(ctx, "kube-state-graph.serialise",
-		trace.WithAttributes(
-			attribute.String("kube_state_graph.serialiser", format),
-			attribute.Int("graph.node.count", len(view.Nodes)),
-			attribute.Int("graph.edge.count", len(view.Edges)),
-		),
+		trace.WithAttributes(attribute.String("kube_state_graph.serialiser", format)),
+		trace.WithAttributes(counts...),
 	)
 	defer span.End()
 	return fn()
@@ -314,19 +314,25 @@ func (s *Server) runBuild(buildCtx context.Context, start, end time.Time, sel pr
 	g, err := run(buildCtx, end.Sub(start), end, sel)
 	s.metrics.BuildDuration.Observe(time.Since(began).Seconds())
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			s.metrics.BuildRejected.WithLabelValues("timeout").Inc()
-			// Every nested deadline surfaces as DeadlineExceeded; the cause
-			// names the budget that ran out in the server-side log. The
-			// response still carries only the static message.
-			if cause := context.Cause(buildCtx); cause != nil && !errors.Is(err, cause) {
-				err = fmt.Errorf("%w: %w", cause, err)
-			}
-			return nil, build.NewError(build.ReasonTimeout, "build timeout", err)
-		}
-		return nil, err
+		return nil, s.deadlineErr(buildCtx, err)
 	}
 	return g, nil
+}
+
+// deadlineErr normalises a failed build or lookup that ran out of time to
+// ReasonTimeout (504) and counts it once. Any other error is returned as is.
+func (s *Server) deadlineErr(ctx context.Context, err error) error {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	s.metrics.BuildRejected.WithLabelValues("timeout").Inc()
+	// Every nested deadline surfaces as DeadlineExceeded; the cause names the
+	// budget that ran out in the server-side log. The response still carries
+	// only the static message.
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
+		err = fmt.Errorf("%w: %w", cause, err)
+	}
+	return build.NewError(build.ReasonTimeout, "build timeout", err)
 }
 
 // Causes stamped on this package's own timeout contexts.
@@ -465,11 +471,24 @@ func writeParseError(c *gin.Context, err error) {
 
 func (s *Server) writeJSON(c *gin.Context, body any, format string) {
 	start := time.Now()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		writeError(c, http.StatusInternalServerError, "encode", err.Error())
+	raw, ok := encodeJSON(c, body)
+	if !ok {
 		return
 	}
 	s.metrics.SerialiseDuration.WithLabelValues(format).Observe(time.Since(start).Seconds())
+	writeRawJSON(c, raw)
+}
+
+// encodeJSON encodes a success body, answering 500 itself when it cannot.
+func encodeJSON(c *gin.Context, body any) ([]byte, bool) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "encode", err.Error())
+		return nil, false
+	}
+	return raw, true
+}
+
+func writeRawJSON(c *gin.Context, raw []byte) {
 	c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
 }

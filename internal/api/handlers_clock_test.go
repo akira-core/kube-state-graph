@@ -52,7 +52,7 @@ func TestHandleReadyz_UsesInjectedClock(t *testing.T) {
 	logger := observability.NewLogger("error")
 	metrics := observability.NewMetrics()
 	builder := build.New(q, build.Options{APITimeout: cfg.APITimeout}, metrics, clk)
-	srv := New(cfg, builder, q, metrics, logger, keys, clk)
+	srv := New(cfg, builder, q, newRouterOver(t, q), metrics, logger, keys, clk)
 
 	httpSrv := httptest.NewServer(srv.Handler())
 	t.Cleanup(httpSrv.Close)

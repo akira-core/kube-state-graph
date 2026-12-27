@@ -31,6 +31,9 @@ cluster N: kube-state-metrics ──┤
 - Returns the graph as Cytoscape.js JSON (`/v1/graph`), a storage-flow
   view of it (`/v1/storage-graph`), and the Kubernetes-only neighbourhood of a
   pod or node (`/v1/k8s-graph`).
+- Summarises one Kubernetes node over the window (`/v1/node-detail`): the
+  evidence for whether work on it was waiting, and which pods used it. See
+  [Node detail](#node-detail).
 - The set of clusters with data is the `clusters` field of any `/v1/graph`
   response.
 - Builds the graph on every request — v1 ships **no built-graph or response
@@ -51,7 +54,7 @@ cluster N: kube-state-metrics ──┤
   Each of `cluster`, `namespace`, `az` and `env` accepts at most 100 distinct
   values (`400 invalid_scope`), and at most `--max-inflight-builds` `/v1/*`
   requests run at once per replica (default 32; past it `503 overloaded` with
-  `Retry-After: 1`). The serialiser produces a deterministic body
+  `Retry-After: 1`). The graph routes produce a deterministic body
   (`apiVersion`, `clusters`, `elements` only — no echoed time fields). Pod,
   node, and service IPs appear on the top-level `ipaddress` attribute, not in
   `labels`. Pods additionally carry typed `data` attributes — `owner`
@@ -182,6 +185,38 @@ The body carries `pod`, `node` and `pvc` nodes, `pod-to-node` and
 (`502 upstream query failed: <family>` for any family but `ALERTS`), and a root
 set past the query cap is `400 invalid_scope` before any query. In-process, use
 `kubegraph.Engine.BuildK8sFromValues`.
+
+## Node detail
+
+`GET /v1/node-detail` answers for one node and one window: how much of the time
+work was waiting for CPU, memory and I/O (kernel pressure stall information,
+PSI), the node's usage and capacity, and for each pod its usage, its share of the
+node's use, its own and its containers' waiting, its CPU throttling and how many
+other pods were waiting. It is evidence, never a verdict: PSI shows who waited,
+not who caused it.
+
+```bash
+curl "http://localhost:8080/v1/node-detail?cluster=c1&az=zone-a&env=prod&node=worker-1&start=${start}&end=${end}"
+```
+
+| Parameter | Required | Notes |
+|---|---|---|
+| `start`, `end` | yes | At least 2 minutes apart. Aligned as on `/v1/graph`; `--max-window` applies. |
+| `cluster` | yes | The **raw** cluster name. `unknown` is `400 invalid_scope`. |
+| `az`, `env`, `node` | yes | One value each. |
+
+Every other parameter is ignored. A node no series names is `404
+node_not_observed`, pods without any cAdvisor usage series `404
+no_usage_series`, and more than 1000 pods or 5000 containers `400
+too_many_series`. A failed read of pressure or capacity data is named in
+`failed_inputs` and the rest is still answered.
+
+It needs cAdvisor pressure series (Kubernetes 1.34 or later), node_exporter's
+`node_pressure_*` series with a `node` label in the same store, and several
+charts drop or mislabel them by default. See the
+[series, requirements and chart settings](docs/upstream-metrics.md#node-detail)
+and [how to read the answer](docs/upstream-metrics.md#reading-a-node-detail).
+In-process, use `kubegraph.Engine.NodeDetailFromValues`.
 
 ## Upstream metrics consumed
 
@@ -451,10 +486,10 @@ service-graph behaviour.
 |---------------------------------|----------------------------------|----------------------|-------|
 | `--prom-url`                    | `KSG_PROM_URL`                   | `http://localhost:8428` | VictoriaMetrics Prometheus-compatible endpoint. |
 | `--listen-addr`                 | `KSG_LISTEN_ADDR`                | `:8080`              | HTTP listen address. |
-| `--build-timeout`               | `KSG_BUILD_TIMEOUT`              | `15s`                | Deadline of one graph request (`/v1/graph`, `/v1/storage-graph`, `/v1/k8s-graph`): the build, the projection, the serialisation and the encoding. Past it: `504 timeout`. |
+| `--build-timeout`               | `KSG_BUILD_TIMEOUT`              | `15s`                | Deadline of one `/v1/*` request (`/v1/graph`, `/v1/storage-graph`, `/v1/k8s-graph`, `/v1/node-detail`): the build or lookup, the projection, the serialisation and the encoding. Past it: `504 timeout`. |
 | `--max-inflight-builds`         | `KSG_MAX_INFLIGHT_BUILDS`        | `32`                 | `/v1/*` requests admitted at once per replica, after API-key auth. Past it a request is answered `503` (`reason: "overloaded"`, `Retry-After: 1`) at once, with no upstream query. `/livez`, `/readyz`, `/metrics`, `/docs`, `/openapi.*` are never limited. `0` disables the bound. Self-metrics `kube_state_graph_inflight_builds`, `kube_state_graph_admission_rejected_total`. |
-| `--max-window`                  | `KSG_MAX_WINDOW`                 | `0` (off)            | Longest `end - start` a graph request may ask for (the caller's values, before end alignment); longer is `400 invalid_range`, after every other parameter check. Complements, never replaces, VictoriaMetrics' `-search.maxQueryDuration` / `-search.maxSamplesPerQuery`. |
-| `--api-timeout`                 | `KSG_API_TIMEOUT`                | `5s`                 | Per-request timeout for upstream calls outside a graph build (`/readyz` probe, outside-retention probe). |
+| `--max-window`                  | `KSG_MAX_WINDOW`                 | `0` (off)            | Longest `end - start` a `/v1/*` request may ask for (the caller's values, before end alignment); longer is `400 invalid_range`, after every other parameter check. Complements, never replaces, VictoriaMetrics' `-search.maxQueryDuration` / `-search.maxSamplesPerQuery`. |
+| `--api-timeout`                 | `KSG_API_TIMEOUT`                | `5s`                 | Timeout of the `/readyz` and outside-retention probes. Every other upstream call is bounded by `--build-timeout`. |
 | `--api-keys-file`               | `KSG_API_KEYS_FILE`              | (empty)              | Path to a file holding accepted API keys (one per line, `#` comments allowed). Designed for K8s `Secret` mounts. Reloaded periodically. |
 | `--api-keys`                    | `KSG_API_KEYS`                   | (empty)              | Comma-separated literal keys. Dev only; ignored when `--api-keys-file` is set. Passing it as a command-line flag logs a startup Warn (the keys are visible in the process listing); the env var does not. A key source that yields zero keys logs a Warn that auth is disabled. |
 | `--api-keys-reload-interval`    | `KSG_API_KEYS_RELOAD_INTERVAL`   | `30s`                | How often `--api-keys-file` is re-read. Set to `0` to disable hot reload. |
@@ -523,7 +558,7 @@ takes this module back to v0.10.0 or older. If your code calls the Prometheus
 `Query`, `QueryRange`, `LabelNames`, `LabelValues` and `Series` — see
 [`docs/BREAKING.md`](docs/BREAKING.md).
 
-Three lookups run without a graph build. `build.ResolvePodApplication` resolves
+Four lookups run without a graph build. `build.ResolvePodApplication` resolves
 one pod's ArgoCD Application, and `build.ResolvePodApplications` the
 Applications of up to 1600 pods of one cluster in one to three rounds of
 queries. `build.ResolveNodePodUsage` returns every pod that
@@ -531,13 +566,19 @@ ran on one node over a time range with its CPU, memory and network trend, plus
 the node's own root-cgroup CPU, memory and per-interface network, read from
 cAdvisor through `promql.Router` range queries; with `ResolveApplications` set
 it also names each pod's ArgoCD Application, degrading to none on an upstream
-error. None has an HTTP route. See
+error, and with `ResolvePressure` set it adds pressure and CPU-throttling time
+series for the node and each pod. `build.ResolveNodeDetail` is the summary behind
+`/v1/node-detail`; `Engine.NodeDetailFromValues` takes the route's query
+parameters and returns its body, and needs an engine built on a
+`*promql.Router`. The first three have no HTTP route. See
 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)
-for the two Application lookups and
+for the two Application lookups,
 [its range query section](docs/upstream-backend-routing.md#range-query) for the
-node usage request and its errors, and
-[`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)
-for the cAdvisor labelling it needs.
+node usage request and its errors,
+[its node detail section](docs/upstream-backend-routing.md#node-detail-query)
+for the summary, and
+[`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-and-node_exporter)
+for the cAdvisor labelling the usage lookup needs.
 
 ## Documentation
 
