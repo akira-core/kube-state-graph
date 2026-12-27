@@ -88,6 +88,7 @@ func run() error {
 		"prom_basic_auth", cfg.PromUsername != "",
 		"backends_file", cfg.BackendsFile,
 		"route_store_auth", cfg.RouteStoreUsername != "",
+		"application_source", cfg.ApplicationSource,
 	)
 	warnArgvSecrets(cfg, logger)
 
@@ -169,6 +170,7 @@ func run() error {
 		RouteResolver:       routeResolver,
 		RouteResolveTimeout: cfg.RouteResolveTimeout,
 		LabelKeys:           promql.LabelKeys{AZ: cfg.AZLabel, Env: cfg.EnvLabel},
+		ApplicationSource:   build.ApplicationSource(cfg.ApplicationSource),
 		VolumeKey:           volumeKey,
 		QoSScopeBatchBytes:  cfg.NetAppQoSScopeBatchBytes,
 	}, metrics, nil)

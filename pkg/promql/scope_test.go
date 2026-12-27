@@ -166,6 +166,9 @@ func TestQueryDims_ReferenceScopedLegsUnchanged(t *testing.T) {
 		QStatefulSetAnnotations: dimsNamespaced,
 		QDaemonSetAnnotations:   dimsNamespaced,
 		QCronJobAnnotations:     dimsNamespaced,
+		QDeploymentLabels:       dimsNamespaced,
+		QStatefulSetLabels:      dimsNamespaced,
+		QCronJobLabels:          dimsNamespaced,
 	}
 	assert.Len(t, want, len(ReferenceScopedQueries), "the pin must cover every scoped query")
 	for _, q := range ReferenceScopedQueries {

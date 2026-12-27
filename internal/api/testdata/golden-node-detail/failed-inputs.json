@@ -40,6 +40,7 @@
         "uid-hog"
       ],
       "host_network": false,
+      "application": "batch",
       "cpu": {
         "psi": {
           "waiting": 0.02,
@@ -107,6 +108,7 @@
         "uid-web"
       ],
       "host_network": false,
+      "application": "web-prod",
       "cpu": {
         "psi": {
           "waiting": 0.128,
@@ -135,6 +137,7 @@
     }
   ],
   "failed_inputs": [
+    "application_labels",
     "capacity",
     "container_pressure",
     "io_under_pressure"

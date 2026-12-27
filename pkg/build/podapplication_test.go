@@ -138,14 +138,14 @@ func TestResolvePodApplication(t *testing.T) {
 		want    string
 		queries []string
 	}{
-		{"web-abc", "shop-app", []string{"kube_pod_owner", "kube_replicaset_owner", "kube_deployment_annotations"}},
+		{"web-abc", "shop-app", []string{"kube_pod_owner", "kube_replicaset_owner", "kube_deployment_labels", "kube_deployment_annotations"}},
 		{"bare-xyz", "bare-app", []string{"kube_pod_owner", "kube_replicaset_owner", "kube_replicaset_annotations"}},
-		{"db-0", "db-app", []string{"kube_pod_owner", "kube_statefulset_annotations"}},
+		{"db-0", "db-app", []string{"kube_pod_owner", "kube_statefulset_labels", "kube_statefulset_annotations"}},
 		{"own-job-1", "job-app", []string{"kube_pod_owner", "kube_job_annotations"}},
-		{"cron-job-1", "batch-app", []string{"kube_pod_owner", "kube_job_annotations", "kube_job_owner", "kube_cronjob_annotations"}},
+		{"cron-job-1", "batch-app", []string{"kube_pod_owner", "kube_job_annotations", "kube_job_owner", "kube_cronjob_labels", "kube_cronjob_annotations"}},
 		{"rc-1", "", []string{"kube_pod_owner"}},
 		{"multi-1", "agent-app", []string{"kube_pod_owner", "kube_daemonset_annotations"}},
-		{"rs-job-1", "shop-app", []string{"kube_pod_owner", "kube_replicaset_owner", "kube_deployment_annotations"}},
+		{"rs-job-1", "shop-app", []string{"kube_pod_owner", "kube_replicaset_owner", "kube_deployment_labels", "kube_deployment_annotations"}},
 		{"orphan", "", []string{"kube_pod_owner"}},
 		{"missing", "", []string{"kube_pod_owner"}},
 	}
@@ -164,7 +164,7 @@ func TestResolvePodApplication_RequestShape(t *testing.T) {
 	s := podAppFixture()
 	_, err := ResolvePodApplication(t.Context(), s, podAppRequest("web-abc"))
 	require.NoError(t, err)
-	require.Len(t, s.reqs, 3)
+	require.Len(t, s.reqs, 4)
 
 	first := s.reqs[0]
 	assert.Equal(t, promql.FamilyKSM, first.Family)
@@ -182,6 +182,7 @@ func TestResolvePodApplication_RequestShape(t *testing.T) {
 	assert.Equal(t, map[string]string{
 		"cluster": "c1", "namespace": "shop", "env": "prod", "deployment": "web",
 	}, s.reqs[2].Filters)
+	assert.Equal(t, s.reqs[2].Filters, s.reqs[3].Filters, "the label and annotation reads name one Deployment")
 	for _, r := range s.reqs {
 		assert.Equal(t, promql.FamilyKSM, r.Family)
 	}
@@ -232,7 +233,7 @@ func TestResolvePodApplication_Environment(t *testing.T) {
 }
 
 func TestResolvePodApplication_UpstreamErrorFails(t *testing.T) {
-	for _, metric := range []string{"kube_pod_owner", "kube_job_annotations", "kube_job_owner", "kube_cronjob_annotations"} {
+	for _, metric := range []string{"kube_pod_owner", "kube_job_annotations", "kube_job_owner", "kube_cronjob_labels", "kube_cronjob_annotations"} {
 		t.Run(metric, func(t *testing.T) {
 			s := podAppFixture()
 			s.fail = metric
@@ -269,6 +270,9 @@ func TestResolvePodApplication_Validation(t *testing.T) {
 func TestResolvePodApplication_MatchesBatchResolver(t *testing.T) {
 	t.Run("controller chain", func(t *testing.T) {
 		assertLookupMatchesBatch(t, podAppFixture())
+	})
+	t.Run("labels that disagree with annotations", func(t *testing.T) {
+		assertLookupMatchesBatch(t, labelledFixture())
 	})
 	t.Run("ReplicaSet with two Deployment owners", func(t *testing.T) {
 		batch := assertLookupMatchesBatch(t, twoDeploymentOwnersFixture())
@@ -314,6 +318,9 @@ func assertLookupMatchesBatch(t *testing.T, s *labelStore) map[podNameKey]string
 		ReplicaSetAnnotations:  vec("kube_replicaset_annotations"),
 		JobAnnotations:         vec("kube_job_annotations"),
 		CronJobAnnotations:     vec("kube_cronjob_annotations"),
+		DeploymentLabels:       vec("kube_deployment_labels"),
+		StatefulSetLabels:      vec("kube_statefulset_labels"),
+		CronJobLabels:          vec("kube_cronjob_labels"),
 	}
 	mc := newClusterResolver(promql.LabelKeys{})
 	batch := resolvePodApplications(
@@ -368,11 +375,13 @@ func TestResolvePodApplication_Zone(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "zone-a-app", got, "the zone-b Deployment of the same name must not be read")
 
-		require.Len(t, s.reqs, 2)
+		require.Len(t, s.reqs, 3)
 		assert.Empty(t, s.reqs[0].AZ, "the pod-owner query reaches every ksm backend")
 		assert.NotContains(t, s.reqs[0].Filters, "az")
-		assert.Equal(t, "zone-a", s.reqs[1].AZ, "later queries route by the pinned zone")
-		assert.NotContains(t, s.reqs[1].Filters, "az")
+		for _, r := range s.reqs[1:] {
+			assert.Equal(t, "zone-a", r.AZ, "later queries route by the pinned zone")
+			assert.NotContains(t, r.Filters, "az")
+		}
 	})
 
 	t.Run("pod in two zones is ambiguous without az", func(t *testing.T) {
@@ -407,11 +416,13 @@ func TestResolvePodApplication_Zone(t *testing.T) {
 		got, err := ResolvePodApplication(t.Context(), s, req)
 		require.NoError(t, err)
 		assert.Equal(t, "unzoned-app", got)
-		require.Len(t, s.reqs, 2)
-		assert.Empty(t, s.reqs[1].AZ)
-		az, ok := s.reqs[1].Filters["az"]
-		assert.True(t, ok, "absent zone is matched by an az=\"\" filter")
-		assert.Empty(t, az)
+		require.Len(t, s.reqs, 3)
+		for _, r := range s.reqs[1:] {
+			assert.Empty(t, r.AZ)
+			az, ok := r.Filters["az"]
+			assert.True(t, ok, "absent zone is matched by an az=\"\" filter")
+			assert.Empty(t, az)
+		}
 	})
 
 	// Spec: "Ownerless pod pins nothing".
@@ -424,4 +435,67 @@ func TestResolvePodApplication_Zone(t *testing.T) {
 		assert.Empty(t, got)
 		assert.Equal(t, []string{"kube_pod_owner"}, s.metrics())
 	})
+}
+
+// instanceLabel is one kube_*_labels series of a controller in namespace shop.
+func instanceLabel(env, cluster, nameLabel, name, app string) map[string]string {
+	return scoped(env, cluster, map[string]string{nameLabel: name, promql.InstanceLabel: app})
+}
+
+// labelledFixture is podAppFixture with instance labels that disagree with the
+// annotations, add one where there is none, or are empty.
+func labelledFixture() *labelStore {
+	s := podAppFixture()
+	s.add("kube_deployment_labels", instanceLabel("prod", "c1", "deployment", "web", "web-label"))
+	s.add("kube_statefulset_labels", instanceLabel("prod", "c1", "statefulset", "db", ""))
+	s.add("kube_cronjob_labels", instanceLabel("prod", "c1", "cronjob", "nightly", "batch-label-b"))
+	s.add("kube_cronjob_labels", instanceLabel("prod", "c1", "cronjob", "nightly", "batch-label-a"))
+	s.add("kube_pod_owner", podOwner("prod", "c1", "label-only-0", "StatefulSet", "plain"))
+	s.add("kube_statefulset_labels", instanceLabel("prod", "c1", "statefulset", "plain", "plain-label"))
+	s.add("kube_deployment_labels", instanceLabel("prod", "c2", "deployment", "web", "other-cluster-label"))
+	return s
+}
+
+func TestResolvePodApplication_InstanceLabel(t *testing.T) {
+	tests := []struct {
+		pod     string
+		want    string
+		queries []string
+	}{
+		{"web-abc", "web-label", []string{"kube_pod_owner", "kube_replicaset_owner", "kube_deployment_labels"}},
+		{"label-only-0", "plain-label", []string{"kube_pod_owner", "kube_statefulset_labels"}},
+		{"db-0", "db-app", []string{"kube_pod_owner", "kube_statefulset_labels", "kube_statefulset_annotations"}},
+		{"cron-job-1", "batch-label-a", []string{"kube_pod_owner", "kube_job_annotations", "kube_job_owner", "kube_cronjob_labels"}},
+		{"own-job-1", "job-app", []string{"kube_pod_owner", "kube_job_annotations"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.pod, func(t *testing.T) {
+			s := labelledFixture()
+			got, err := ResolvePodApplication(t.Context(), s, podAppRequest(tc.pod))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.queries, s.metrics())
+		})
+	}
+}
+
+func TestResolvePodApplication_AnnotationSourceReadsNoLabel(t *testing.T) {
+	s := labelledFixture()
+	req := podAppRequest("web-abc")
+	req.ApplicationSource = ApplicationSourceAnnotation
+	got, err := ResolvePodApplication(t.Context(), s, req)
+	require.NoError(t, err)
+	assert.Equal(t, "shop-app", got)
+	assert.Equal(t, []string{"kube_pod_owner", "kube_replicaset_owner", "kube_deployment_annotations"}, s.metrics())
+}
+
+// A failed label read is not an empty one: the annotation must not answer for
+// a label that could not be read.
+func TestResolvePodApplication_FailedLabelReadFails(t *testing.T) {
+	s := labelledFixture()
+	s.fail = "kube_deployment_labels"
+	got, err := ResolvePodApplication(t.Context(), s, podAppRequest("web-abc"))
+	require.ErrorContains(t, err, "kube_deployment_labels")
+	assert.Empty(t, got)
+	assert.NotContains(t, s.metrics(), "kube_deployment_annotations")
 }

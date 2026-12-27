@@ -64,6 +64,13 @@ func withValue(s *model.Sample, v float64) *model.Sample {
 // "orders" in `platform` — the same name as the `shop` StatefulSet, carrying a
 // DIFFERENT tracking-id and owning no pod at all — to prove a same-named
 // controller in another namespace is inert noise.
+//
+// The instance labels disagree with the annotations on purpose, so a read that
+// looks at only one source draws a different body: StatefulSet platform/redis
+// is "redis-label" (annotated "platform-redis"), Deployment shop/api is
+// "api-label" (not annotated), Deployment shop/foreign is "beta" (annotated
+// "ledger", so only the label finds it) and StatefulSet shop/beta-db is "gamma"
+// (annotated "beta", so it is recovered and then dropped).
 func planEstate() map[promql.Query]model.Vector {
 	type pod struct{ ns, name, uid, node, ownerKind, owner string }
 	pods := []pod{
@@ -137,6 +144,18 @@ func planEstate() map[promql.Query]model.Vector {
 			planKSM("namespace", "shop", "deployment", "web", tracking, "storefront:apps/Deployment:shop/web"),
 			planKSM("namespace", "shop", "deployment", "beta-web", tracking, "beta:apps/Deployment:shop/beta-web"),
 			planKSM("namespace", "shop", "deployment", "foreign", tracking, "ledger:apps/Deployment:shop/foreign"),
+		},
+		promql.QDeploymentLabels: {
+			planKSM("namespace", "shop", "deployment", "api", promql.InstanceLabel, "api-label"),
+			planKSM("namespace", "shop", "deployment", "foreign", promql.InstanceLabel, "beta"),
+		},
+		promql.QStatefulSetLabels: {
+			planKSM("namespace", "platform", "statefulset", "redis", promql.InstanceLabel, "redis-label"),
+			planKSM("namespace", "shop", "statefulset", "beta-db", promql.InstanceLabel, "gamma"),
+		},
+		promql.QCronJobLabels: {
+			planKSM("namespace", "shop", "cronjob", "nightly", promql.InstanceLabel, "reports"),
+			planKSM("namespace", "shop", "cronjob", "beta-nightly", promql.InstanceLabel, "beta"),
 		},
 		promql.QDaemonSetAnnotations: {
 			planKSM("namespace", "shop", "daemonset", "logger", tracking, "observability:apps/DaemonSet:shop/logger"),
@@ -306,6 +325,12 @@ func TestBuildStorage_PlanIsOutputPreserving(t *testing.T) {
 		"application root": {scope: func() (graph.StorageScope, error) {
 			return graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"beta"})
 		}},
+		"application root named by a label over an annotation": {scope: func() (graph.StorageScope, error) {
+			return graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"redis-label"})
+		}},
+		"application root named by a label alone": {scope: func() (graph.StorageScope, error) {
+			return graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"api-label"})
+		}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -443,8 +468,8 @@ func TestBuildStorage_RecoveryTalliedUnderFamilyName(t *testing.T) {
 // wave issues under EVERY shape: the claim families (the
 // scope root plus the three that co-move with it), the Harvest inventory, and
 // ALERTS. Every other first-wave family the fullPlan issues (kube_pod_info,
-// kube_pod_owner, the four kube_node_* families, the eight controller-owner /
-// controller-annotation families) moved to a by-reference wave and is present
+// kube_pod_owner, the four kube_node_* families, the eleven controller-owner /
+// controller-annotation / controller-label families) moved to a by-reference wave and is present
 // here iff this build's pods, nodes or controllers named it.
 var storageUnrestrictedLegs = []promql.Query{
 	promql.QPVCBindings, promql.QPVCInfo, promql.QVolumeLabels, promql.QPVCAnnotations,
@@ -516,8 +541,8 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 			promql.QPodInfo:     podInfo("db", "db-0", "n1"),
 			promql.QPodOwner:    owner("db", "db-0", "StatefulSet", "orders"),
 		}, graph.StorageRoots{},
-			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries, []promql.Query{promql.QStatefulSetAnnotations}),
-			nil, false, 25, false},
+			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries, []promql.Query{promql.QStatefulSetAnnotations, promql.QStatefulSetLabels}),
+			nil, false, 26, false},
 		{"one deployment-owned pod via replicaset", map[promql.Query]model.Vector{
 			promql.QPVCBindings: binding("db", "db-0"),
 			promql.QPodInfo:     podInfo("db", "db-0", "n1"),
@@ -527,8 +552,8 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 			}}),
 		}, graph.StorageRoots{},
 			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries,
-				[]promql.Query{promql.QReplicaSetOwner, promql.QReplicaSetAnnotations, promql.QDeploymentAnnotations}),
-			nil, false, 27, false},
+				[]promql.Query{promql.QReplicaSetOwner, promql.QReplicaSetAnnotations, promql.QDeploymentAnnotations, promql.QDeploymentLabels}),
+			nil, false, 28, false},
 		{"one cronjob-owned pod via job", map[promql.Query]model.Vector{
 			promql.QPVCBindings: binding("db", "db-0"),
 			promql.QPodInfo:     podInfo("db", "db-0", "n1"),
@@ -539,8 +564,8 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 			}}),
 		}, graph.StorageRoots{},
 			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries,
-				[]promql.Query{promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations}),
-			nil, false, 27, false},
+				[]promql.Query{promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations, promql.QCronJobLabels}),
+			nil, false, 28, false},
 		{"every controller kind present", map[promql.Query]model.Vector{
 			promql.QPVCBindings: merge(binding("db", "sts-0"), binding("db", "ds-0"), binding("db", "dep-0"),
 				binding("db", "rs-0"), binding("db", "job-0"), binding("db", "cj-0")),
@@ -563,10 +588,10 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 			}}),
 		}, graph.StorageRoots{},
 			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries, promql.ControllerScopedQueries),
-			nil, false, 32, false},
+			nil, false, 35, false},
 		{"every controller kind present, and a matched volume", nil /* filled below */, graph.StorageRoots{},
 			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries, promql.ControllerScopedQueries),
-			nil, true, 38, false},
+			nil, true, 41, false},
 	}
 	// The last case reuses the richest fixture with the volume join added.
 	cases[len(cases)-1].fixtures = merge2(cases[5].fixtures, map[promql.Query]model.Vector{
@@ -679,10 +704,12 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 	}
 	// An application root issues ALERTS plus the recovery, never the zone-wide
 	// Harvest inventory. base is that floor: ALERTS and one query per
-	// controller-annotation family plus the claim-annotation recovery.
+	// controller-annotation and controller-label family plus the
+	// claim-annotation recovery.
+	labelled := []promql.Query{promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels}
 	base := func(extra ...promql.Query) map[string]int {
 		m := map[string]int{string(promql.QAlerts): 1, string(promql.QPVCAnnotations): 1}
-		for _, q := range ann {
+		for _, q := range slices.Concat(ann, labelled) {
 			m[string(q)] = 1
 		}
 		for _, q := range extra {
@@ -706,7 +733,7 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 		promql.QNodeInfo, promql.QNodeAddresses, promql.QNodeLabels, promql.QNodeStatusCondition,
 		promql.QReplicaSetOwner, promql.QReplicaSetOwner,
 		promql.QReplicaSetAnnotations,
-		promql.QDeploymentAnnotations,
+		promql.QDeploymentAnnotations, promql.QDeploymentLabels,
 		promql.QPVCBindings,
 	)
 	cronPod := base(
@@ -715,7 +742,7 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 		promql.QNodeInfo, promql.QNodeAddresses, promql.QNodeLabels, promql.QNodeStatusCondition,
 		promql.QJobOwner, promql.QJobOwner,
 		promql.QJobAnnotations,
-		promql.QCronJobAnnotations,
+		promql.QCronJobAnnotations, promql.QCronJobLabels,
 		promql.QPVCBindings,
 	)
 
@@ -724,7 +751,7 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 	for _, q := range everyForward {
 		every[string(q)]++
 	}
-	for _, q := range ann {
+	for _, q := range slices.Concat(ann, labelled) {
 		every[string(q)]++
 	}
 	every[string(promql.QReplicaSetOwner)]++
@@ -790,7 +817,7 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 		},
 	}
 
-	// Every controller kind, plus a matched volume: the 38-leg forward maximum
+	// Every controller kind, plus a matched volume: the 41-leg forward maximum
 	// plus stage 1 (6), stage 2 (2) and stage 3 (6, including the direct
 	// Deployment and CronJob arms).
 	everyFix := map[promql.Query]model.Vector{
@@ -935,7 +962,7 @@ func TestBuildStorage_FanOutLegCount_Hub(t *testing.T) {
 	}
 	fullPath := slices.Concat(
 		promql.ClaimScopedQueries, promql.PodScopedQueries, promql.NodeScopedQueries,
-		[]promql.Query{promql.QStatefulSetAnnotations}, promql.QoSWorkloadQueries,
+		[]promql.Query{promql.QStatefulSetAnnotations, promql.QStatefulSetLabels}, promql.QoSWorkloadQueries,
 	)
 
 	// A claim root's first wave is ALERTS alone: the seed is the claim-info
@@ -974,7 +1001,7 @@ func TestBuildStorage_FanOutLegCount_Hub(t *testing.T) {
 	// query), the six QoS legs, and the Harvest components the volume reaches.
 	mountedCount := claimCount(slices.Concat(
 		promql.ClaimScopedQueries, promql.PodScopedQueries, promql.NodeScopedQueries,
-		[]promql.Query{promql.QStatefulSetAnnotations, promql.QVolumeLabels, promql.QVolumeLabels},
+		[]promql.Query{promql.QStatefulSetAnnotations, promql.QStatefulSetLabels, promql.QVolumeLabels, promql.QVolumeLabels},
 		promql.QoSWorkloadQueries, promql.PolicyPairQueries, promql.AggrPairQueries, promql.NetAppNodePairQueries,
 	)...)
 

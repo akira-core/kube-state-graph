@@ -67,6 +67,7 @@ func pod(p *build.NodeDetailPod) Pod {
 		Name:        p.Name,
 		UIDs:        append([]string{}, p.UIDs...), // [] rather than null
 		HostNetwork: p.HostNetwork,
+		Application: p.Application,
 		CPU:         podResource(p.CPU),
 		Memory:      podResource(p.Memory),
 		IO:          podResource(p.IO),

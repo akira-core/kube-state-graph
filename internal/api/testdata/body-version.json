@@ -1,5 +1,5 @@
 {
-  "bodyVersion": 1,
+  "bodyVersion": 2,
   "digest": "f98fd3bc8349cce9250604e2e600d7e190a7848308f7344695a33b369dbb6f6c",
   "goldens": {
     "cluster-identity-cytoscape.json": "964580b07bb863eb09657b5586200b6effcd64562f5ea4f88aa2a65e1c42e428",

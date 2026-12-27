@@ -15,7 +15,7 @@ import (
 )
 
 // scopedFamily is one family a by-reference wave issues: its own scope
-// (independent of every other family's — the controller wave's eight
+// (independent of every other family's — the controller wave's
 // families are each scoped on a DIFFERENT set of names) and the slot its
 // merged vector lands in.
 //

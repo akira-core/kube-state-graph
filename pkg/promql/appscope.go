@@ -19,6 +19,36 @@ const TrackingIDLabel = "annotation_argocd_argoproj_io_tracking_id"
 // and not only the alternation inside the group.
 const TrackingIDWrapperCost = len("(?:") + len(")(?::.*)?")
 
+// InstanceLabel is kube-state-metrics' sanitised form of the
+// app.kubernetes.io/instance label. Its value is the Application name verbatim.
+const InstanceLabel = "label_app_kubernetes_io_instance"
+
+func instanceLabelFamily(q Query) bool {
+	switch q {
+	case QDeploymentLabels, QStatefulSetLabels, QCronJobLabels:
+		return true
+	default:
+		return false
+	}
+}
+
+// RenderInstanceLabelScoped renders one controller-label family restricted to
+// the objects whose instance label is one of apps:
+//
+//	last_over_time(kube_deployment_labels{label_app_kubernetes_io_instance!="",az="zone-a",label_app_kubernetes_io_instance="checkout"}[5m])
+//
+// A label value is the bare Application, so unlike a tracking-id it is matched
+// exactly, which keeps the upstream's lookup by value.
+//
+// ok is false when apps holds no non-empty value or q is not a controller-label
+// family. The caller MUST then skip the query.
+func RenderInstanceLabelScoped(q Query, window time.Duration, keys LabelKeys, sel Selector, apps []string) (string, bool) {
+	if !instanceLabelFamily(q) {
+		return "", false
+	}
+	return RenderOnLabel(q, window, keys, sel, InstanceLabel, apps)
+}
+
 func trackingIDFamily(q Query) bool {
 	switch q {
 	case QDeploymentAnnotations, QStatefulSetAnnotations, QDaemonSetAnnotations,

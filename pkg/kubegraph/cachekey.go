@@ -21,7 +21,7 @@ import (
 // A golden body that changes without it fails
 // TestGolden_BodyVersionCoversEveryGolden in internal/api; the goldens do not
 // cover every build rule, so the rest is up to the author of the change.
-const BodyVersion = 1
+const BodyVersion = 2
 
 // CacheKey names the request the way a cache of finished bodies needs it: equal
 // for two requests that mean the same graph, different for any two that do not.
@@ -36,10 +36,10 @@ const BodyVersion = 1
 // window each time, and another key.
 //
 // The key describes the request ONLY. It says nothing about the engine:
-// upstreams, credentials, route store, configured label names, or the tenant it
-// builds for. A store shared by engines that differ in any of them MUST have the
-// caller's own namespace in front of the key, or one engine is served another's
-// graph.
+// upstreams, credentials, route store, configured label names, the Application
+// source, or the tenant it builds for. A store shared by engines that differ in
+// any of them MUST have the caller's own namespace in front of the key, or one
+// engine is served another's graph.
 //
 // Parameters the endpoint rejects have no key and return the same *ParseError as
 // a build. A request that parses but that the build refuses (a root set over the

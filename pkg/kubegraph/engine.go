@@ -41,6 +41,10 @@ type Options struct {
 	// LabelKeys names the upstream labels the request's `az` / `env` filter
 	// dimensions are matched against. Zero value ⇒ the defaults (`az`, `env`).
 	LabelKeys promql.LabelKeys
+	// ApplicationSource mirrors build.Options.ApplicationSource. Zero value ⇒
+	// label, then annotation. It is engine configuration, so CacheKey does not
+	// carry it: change the cache namespace when you change it.
+	ApplicationSource build.ApplicationSource
 
 	// The four knobs below follow one convention: zero ⇒ the exported default
 	// (so an embedder writing no option gets what the server runs with),
@@ -79,8 +83,10 @@ type Engine struct {
 	q        promql.Querier // unguarded: Probe must observe the live upstream
 	clk      clock.Clock
 	endAlign time.Duration
-	// labelKeys is for the lookups that do not go through builder.
-	labelKeys promql.LabelKeys
+	// labelKeys and applicationSource are for the lookups that do not go
+	// through builder.
+	labelKeys         promql.LabelKeys
+	applicationSource build.ApplicationSource
 }
 
 // New constructs an Engine querying through q. The caller owns q (typically a
@@ -117,11 +123,13 @@ func New(q promql.Querier, opts Options) *Engine {
 		RouteResolver:       opts.RouteResolver,
 		RouteResolveTimeout: opts.RouteResolveTimeout,
 		LabelKeys:           opts.LabelKeys,
+		ApplicationSource:   opts.ApplicationSource,
 	}, opts.Metrics, clk)
 	return &Engine{
 		builder: b, q: q, clk: clk,
-		endAlign:  resolveDuration(opts.EndAlign, DefaultEndAlign),
-		labelKeys: opts.LabelKeys,
+		endAlign:          resolveDuration(opts.EndAlign, DefaultEndAlign),
+		labelKeys:         opts.LabelKeys,
+		applicationSource: opts.ApplicationSource,
 	}
 }
 

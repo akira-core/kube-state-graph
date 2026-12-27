@@ -199,6 +199,7 @@ func TestCacheKey_LeavesTheEngineOut(t *testing.T) {
 		LabelKeys:           promql.LabelKeys{AZ: "zone", Env: "stage"},
 		QueryCacheMaxSeries: -1,
 		APITimeout:          time.Second,
+		ApplicationSource:   build.ApplicationSourceAnnotation,
 	})
 	assert.Equal(t, cacheKey(t, keyEngine(), kubegraph.EndpointGraph, graphBase+"&az=a"),
 		cacheKey(t, other, kubegraph.EndpointGraph, graphBase+"&az=a"))

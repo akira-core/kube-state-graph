@@ -72,6 +72,9 @@ func reorderedSlots(v *topologyVectors) map[string]struct {
 		"kube_statefulset_annotations":          {&v.StatefulSetAnnotations, byName("statefulset")},
 		"kube_daemonset_annotations":            {&v.DaemonSetAnnotations, byName("daemonset")},
 		"kube_cronjob_annotations":              {&v.CronJobAnnotations, byName("cronjob")},
+		"kube_deployment_labels":                {&v.DeploymentLabels, byName("deployment")},
+		"kube_statefulset_labels":               {&v.StatefulSetLabels, byName("statefulset")},
+		"kube_cronjob_labels":                   {&v.CronJobLabels, byName("cronjob")},
 	}
 }
 

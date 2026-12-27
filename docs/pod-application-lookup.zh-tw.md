@@ -15,13 +15,15 @@
 
 `build.ResolvePodApplication` 會針對**一個**已知名稱的 pod，透過
 `promql.Router.QueryLabels` 對上游 VictoriaMetrics 發出循序的 label query，
-算出該 pod 的 ArgoCD Application 名稱。Controller chain 是 2～4 條 `ksm`
-family query（依 owner 種類而定）；lookup **只**發 `ksm` family 的 query。
+算出該 pod 的 ArgoCD Application 名稱。Controller chain 是 2～5 條 `ksm`
+family query（依 owner 種類與 label 是否有值而定）；lookup **只**發 `ksm` family 的 query。
 
 - **不需要跑整個 graph build**，也不需要 HTTP server。
 - Controller chain 與 graph build 為 `PodNode.Application()` 套用的規則相同
   （兩條路徑共用 `resolveOwnerApplication`、`ownerLess`、`betterTrackingID`、
-  `controllerAnnotationFamilies`）。兩條路徑都只走 controller chain。
+  `controllerLabelFamilies`、`controllerAnnotationFamilies`）。兩條路徑都只走 controller chain。
+- 每個 controller 先讀 `app.kubernetes.io/instance` label，讀不到值才用
+  tracking-id annotation；`ApplicationSource` 設為 `annotation` 時只讀 annotation。
 - 與 build 不同：**任何一條上游 query 失敗，整個查詢就失敗**，不會降級成空值。
 - 沒有 controller owner 的 pod 回傳空字串與 `nil` error，在 pod-owner query 之後
   就結束，不再發任何 query。
@@ -70,6 +72,9 @@ Controller chain 只讀 kube-state-metrics（KSM）的 series，走 `ksm` family
 | `kube_pod_owner` | pod 的 controller owner | KSM 預設就有 |
 | `kube_replicaset_owner` | ReplicaSet → Deployment | KSM 預設就有 |
 | `kube_job_owner` | Job → CronJob | KSM 預設就有 |
+| `kube_deployment_labels` | Deployment 的 instance label | 需 `--metric-labels-allowlist` |
+| `kube_statefulset_labels` | StatefulSet 的 instance label | 同上 |
+| `kube_cronjob_labels` | CronJob 的 instance label | 同上 |
 | `kube_deployment_annotations` | Deployment 的 tracking-id | 需 `--metric-annotations-allowlist` |
 | `kube_statefulset_annotations` | StatefulSet 的 tracking-id | 同上 |
 | `kube_daemonset_annotations` | DaemonSet 的 tracking-id | 同上 |
@@ -84,6 +89,18 @@ KSM allowlist 範例（只開你需要的 resource 即可，per-resource 生效�
 ```
 
 KSM 會把 annotation 轉成 label `annotation_argocd_argoproj_io_tracking_id`。
+
+label 那一邊的 allowlist：
+
+```text
+--metric-labels-allowlist=deployments=[app.kubernetes.io/instance],statefulsets=[app.kubernetes.io/instance],cronjobs=[app.kubernetes.io/instance]
+```
+
+KSM 會把它轉成 `label_app_kubernetes_io_instance`，值即 Application 名稱，原樣使用。
+沒有這項設定時，答案完全來自 annotation。DaemonSet、裸 ReplicaSet、Job 不讀 label。
+若 ArgoCD 以 annotation 追蹤資源，而這個 label 放的是別的值（Helm chart 常放
+release name），請把 `ApplicationSource` 設為 `annotation`。label 值最長 63 字元，
+更長的 Application 名稱會被截斷。
 
 另外，**controller chain 的 series 必須帶有相同的 `cluster`、`namespace`，以及相同的
 az / env label**（預設名稱 `az`、`env`，可替換，見第 8 節）。有 owner 時，
@@ -167,7 +184,7 @@ case err != nil:
     // 請求欄位不合法，或任一上游 query 失敗
 case app == "":
     // 查無 Application（無 controller owner、owner 種類沒有 annotation family、
-    // 或 controller 沒有可用的 tracking-id）
+    // 或 controller 沒有可用的 label 與 tracking-id）
 default:
     // app 例如 "shop-app"
 }
@@ -204,6 +221,7 @@ query 會 fan-out 到所有服務 `ksm` 的 backend。
 | `AZ` | ❌ | 可用區。有值時所有 query 都路由到該 zone 並帶 az matcher；留空時從 pod-owner series 讀出並釘住。 |
 | `Env` | ❌ | 環境。有值時所有 query 帶 env 等式；留空時從 pod-owner series 讀出並釘住。 |
 | `LabelKeys` | ❌ | 上游 az / env **label 名稱**，零值 = `az` / `env`。見第 8 節。 |
+| `ApplicationSource` | ❌ | `build.ApplicationSourceLabel`（零值同此）或 `build.ApplicationSourceAnnotation`。未知的值在任何 query 之前回錯。 |
 
 `Cluster` / `Namespace` / `Pod` 任一為空、`At` 為零、`Window <= 0`，都會在
 **發出任何上游 query 之前**回錯，例如
@@ -226,7 +244,13 @@ query 會 fan-out 到所有服務 `ksm` 的 backend。
                    有 → 視為 Deployment；無 → 維持 ReplicaSet（裸 RS）
       多個 owner 時，先完成 RS→Deployment 折疊，再取字典序最小的 (kind, name)
       ▼
-(3) kube_<kind>_annotations{<identity label>=<name>}
+(3) kube_<kind>_labels{<identity label>=<name>}
+      僅 Deployment / StatefulSet / CronJob，且 ApplicationSource 不是 annotation
+      取 label_app_kubernetes_io_instance，多個值取字典序最小者
+      │  有 → 回傳（不發 annotation query）
+      │  無 → 往下
+      ▼
+    kube_<kind>_annotations{<identity label>=<name>}
       取 annotation_argocd_argoproj_io_tracking_id；
       先剔除「解析後 Application 為空」的值（如 ":apps/..."），
       再取字典序最小的原始值；回傳第一個 ':' 之前的片段
@@ -236,20 +260,20 @@ query 會 fan-out 到所有服務 `ksm` 的 backend。
 (4) kube_job_owner{job_name, owner_kind="CronJob", owner_is_controller="true"}
       │  無 → 回傳 ""
       ▼
-(5) kube_cronjob_annotations{cronjob=<name>}
+(5) kube_cronjob_labels{cronjob=<name>}，沒有值再讀 kube_cronjob_annotations{cronjob=<name>}
       → 回傳 CronJob 的 Application（或 ""）
 ```
 
-### 7.2 owner 種類 → annotation family 對照
+### 7.2 owner 種類 → label / annotation family 對照
 
-| 解析後的 owner kind | Annotation series | 名稱 label |
-|---|---|---|
-| `Deployment` | `kube_deployment_annotations` | `deployment` |
-| `StatefulSet` | `kube_statefulset_annotations` | `statefulset` |
-| `DaemonSet` | `kube_daemonset_annotations` | `daemonset` |
-| `ReplicaSet`（裸 RS） | `kube_replicaset_annotations` | `replicaset` |
-| `Job` | `kube_job_annotations` | `job_name`（**不是** `job`） |
-| `CronJob`（僅經 Job hop） | `kube_cronjob_annotations` | `cronjob` |
+| 解析後的 owner kind | Label series | Annotation series | 名稱 label |
+|---|---|---|---|
+| `Deployment` | `kube_deployment_labels` | `kube_deployment_annotations` | `deployment` |
+| `StatefulSet` | `kube_statefulset_labels` | `kube_statefulset_annotations` | `statefulset` |
+| `DaemonSet` | 無 | `kube_daemonset_annotations` | `daemonset` |
+| `ReplicaSet`（裸 RS） | 無 | `kube_replicaset_annotations` | `replicaset` |
+| `Job` | 無 | `kube_job_annotations` | `job_name`（**不是** `job`） |
+| `CronJob`（僅經 Job hop） | `kube_cronjob_labels` | `kube_cronjob_annotations` | `cronjob` |
 
 其他 kind（`ReplicationController`、`Node`、`Rollout` 等 CRD）沒有 annotation
 family → 回傳 `""`、不報錯、**不發** annotation query。
@@ -258,11 +282,12 @@ family → 回傳 `""`、不報錯、**不發** annotation query。
 
 | Pod 的 owner | 依序發出的 query | 數量 |
 |---|---|---|
-| StatefulSet / DaemonSet | pod_owner → statefulset/daemonset_annotations | 2 |
-| Deployment（經 RS） | pod_owner → replicaset_owner → deployment_annotations | 3 |
+| DaemonSet | pod_owner → daemonset_annotations | 2 |
+| StatefulSet | pod_owner → statefulset_labels（沒有值再 → statefulset_annotations） | 2 或 3 |
+| Deployment（經 RS） | pod_owner → replicaset_owner → deployment_labels（沒有值再 → deployment_annotations） | 3 或 4 |
 | 裸 ReplicaSet | pod_owner → replicaset_owner → replicaset_annotations | 3 |
 | Job，Job 本身有 tracking-id | pod_owner → job_annotations | 2 |
-| Job，由 CronJob 管理 | pod_owner → job_annotations → job_owner → cronjob_annotations | 4 |
+| Job，由 CronJob 管理 | pod_owner → job_annotations → job_owner → cronjob_labels（沒有值再 → cronjob_annotations） | 4 或 5 |
 | 無 controller owner | pod_owner | 1 |
 | 同名 pod 在多個 az/env | pod_owner（之後回 `ErrAmbiguousPod`） | 1 |
 
@@ -290,10 +315,11 @@ family → 回傳 `""`、不報錯、**不發** annotation query。
 |---|---|
 | `kube_pod_owner` | `pod=<Pod>`、`owner_is_controller="true"` |
 | `kube_replicaset_owner` | `replicaset=<RS 名稱>`、`owner_kind="Deployment"` |
-| `kube_<kind>_annotations` | `<名稱 label>=<controller 名稱>`（見 7.2） |
+| `kube_<kind>_labels`、`kube_<kind>_annotations` | `<名稱 label>=<controller 名稱>`（見 7.2） |
 | `kube_job_owner` | `job_name=<Job 名稱>`、`owner_kind="CronJob"`、`owner_is_controller="true"` |
 
-讀取的結果 label：`owner_kind`、`owner_name`、`annotation_argocd_argoproj_io_tracking_id`，
+讀取的結果 label：`owner_kind`、`owner_name`、`label_app_kubernetes_io_instance`、
+`annotation_argocd_argoproj_io_tracking_id`，
 以及 az / env（僅第一條 query，用於釘住）。
 
 ### 8.3 az / env 的帶法
@@ -323,7 +349,8 @@ ReplicaSet `web-7d9` → Deployment `web` 管理。
 last_over_time(kube_pod_owner{az="zone-a",cluster="c1",namespace="shop",owner_is_controller="true",pod="web-abc"}[5m])
 # (2) env 已從 (1) 釘住
 last_over_time(kube_replicaset_owner{az="zone-a",cluster="c1",env="prod",namespace="shop",owner_kind="Deployment",replicaset="web-7d9"}[5m])
-# (3)
+# (3) label 沒有值時才發下一條 annotation query
+last_over_time(kube_deployment_labels{az="zone-a",cluster="c1",deployment="web",env="prod",namespace="shop"}[5m])
 last_over_time(kube_deployment_annotations{az="zone-a",cluster="c1",deployment="web",env="prod",namespace="shop"}[5m])
 ```
 
@@ -331,11 +358,13 @@ CronJob 管理的 pod（Job `nightly-28000000` → CronJob `nightly`）後兩步
 
 ```promql
 last_over_time(kube_job_owner{az="zone-a",cluster="c1",env="prod",job_name="nightly-28000000",namespace="shop",owner_is_controller="true",owner_kind="CronJob"}[5m])
+last_over_time(kube_cronjob_labels{az="zone-a",cluster="c1",cronjob="nightly",env="prod",namespace="shop"}[5m])
 last_over_time(kube_cronjob_annotations{az="zone-a",cluster="c1",cronjob="nightly",env="prod",namespace="shop"}[5m])
 ```
 
-> 與 graph build 的差異：這裡的 annotation query **不帶**
-> `annotation_argocd_argoproj_io_tracking_id!=""` 這個固定 selector —
+> 與 graph build 的差異：這裡的 label / annotation query **不帶**
+> `label_app_kubernetes_io_instance!=""`、
+> `annotation_argocd_argoproj_io_tracking_id!=""` 這些固定 selector —
 > 已經用 controller 名稱精確收斂到單一物件，空值在 Go 端剔除。
 
 ---
@@ -386,7 +415,7 @@ last_over_time(kube_replicaset_owner{zone="zone-a",cluster="c1",namespace="shop"
 - `cluster`、`namespace`
 - `pod`、`owner_kind`、`owner_name`、`owner_is_controller`
 - `replicaset`、`deployment`、`statefulset`、`daemonset`、`job_name`、`cronjob`
-- `annotation_argocd_argoproj_io_tracking_id`
+- `label_app_kubernetes_io_instance`、`annotation_argocd_argoproj_io_tracking_id`
 - 所有 metric 名稱（沒有 metric prefix 設定；`--metric-prefix` 已移除）
 
 上游若名稱不同，需要在 scrape / relabel 階段改成上述名稱。
@@ -397,8 +426,8 @@ last_over_time(kube_replicaset_owner{zone="zone-a",cluster="c1",namespace="shop"
 
 | 結果 | 意義 |
 |---|---|
-| `"<app>", nil` | 成功。值是 tracking-id 第一個 `:` 之前的片段（無 `:` 則原值）。 |
-| `"", nil` | 查無 Application：無 controller owner、owner kind 沒有 annotation family、或 controller 無可用 tracking-id。 |
+| `"<app>", nil` | 成功。值是 instance label 原值，或 tracking-id 第一個 `:` 之前的片段（無 `:` 則原值）。 |
+| `"", nil` | 查無 Application：無 controller owner、owner kind 沒有 annotation family、或 controller 無可用的 label 與 tracking-id。 |
 | `"", build.ErrAmbiguousPod` | 未帶 AZ/Env，且 pod-owner 列出現多組 (az, env)。用 `errors.Is` 判斷，補 `AZ` / `Env` 重查。 |
 | `"", 請求錯誤` | `Cluster/Namespace/Pod is required`、`evaluation instant is required`、`window must be positive`；未發出任何 query。 |
 | `"", 上游錯誤` | 格式 `pod application lookup: <metric>: <原錯誤>`。例如某個 backend 失敗（fail-closed）、family 無 backend、結果超過 `promql.DefaultLabelQueryLimit`（10000）筆、值超過 1024 bytes 等。 |
@@ -410,7 +439,8 @@ tracking-id 挑選規則（與 build 相同）：
 - 例：StatefulSet 同時有 `:apps/StatefulSet:shop/db` 與
   `db-app:apps/StatefulSet:shop/db` → 回傳 `db-app`。
 
-Job 自己的 tracking-id 優先於 CronJob 的；Job 有自己的值時**不會**發出
+label 有多個值時同樣取字典序最小者。選擇是逐個 controller 進行：Job 自己的
+tracking-id 優先於 CronJob 的 label 與 tracking-id；Job 有自己的值時**不會**發出
 `kube_job_owner` query。
 
 ---
@@ -441,6 +471,10 @@ func TestLookup(t *testing.T) {
         "az": "zone-a", "env": "prod", "cluster": "c1", "namespace": "shop",
         "pod": "db-0", "owner_kind": "StatefulSet", "owner_name": "db", "owner_is_controller": "true",
     }}, nil)
+    // 零值 ApplicationSource 會先讀 label；這裡回傳空值，再由 annotation 回答。
+    q.EXPECT().QueryLabels(mock.Anything, mock.MatchedBy(func(r promql.LabelQuery) bool {
+        return r.Metric == "kube_statefulset_labels"
+    })).Return(nil, nil)
     q.EXPECT().QueryLabels(mock.Anything, mock.MatchedBy(func(r promql.LabelQuery) bool {
         return r.Metric == "kube_statefulset_annotations" && r.Filters["statefulset"] == "db"
     })).Return([]map[string]string{{
@@ -468,7 +502,7 @@ func TestLookup(t *testing.T) {
 - **只處理 pod。** Service / PVC 的 Application（以及 PVC 從掛載 pod 繼承）
   不在此 API 範圍。
 - **沒有 HTTP route、沒有 `kubegraph` facade 方法。** 只能在 Go 程式內呼叫。
-- **循序 round-trip。** 最多約 4 次上游請求；每次的延遲疊加，timeout 請用
+- **循序 round-trip。** 最多 5 次上游請求；每次的延遲疊加，timeout 請用
   `ctx` 控制。
 - **`Cluster` 是精確等式。** `Cluster="unknown"` 只匹配字面值 `unknown`，
   **不**包含缺少 `cluster` label 的 series（與 graph request 的 `unknown`
@@ -479,8 +513,9 @@ func TestLookup(t *testing.T) {
 - **每條 query 各自讀一次路由表快照。** 查詢途中若 backends file 熱重載，
   不同步驟可能走到不同路由表；影響是暫時性的查無結果，不會得到錯誤的值。
 - **不降級。** 與 build 不同，`kube_replicaset_annotations` /
-  `kube_job_annotations` 查詢失敗會讓整個查詢失敗，而不是回空值 —— 避免把
-  CronJob 的 Application 錯配給 Job。
+  `kube_job_annotations` 或任何 label family 查詢失敗會讓整個查詢失敗，而不是回
+  空值或改用 annotation —— 避免把 CronJob 的 Application 錯配給 Job，或回報另一個
+  Application。
 
 ---
 
@@ -516,6 +551,7 @@ apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequ
 | `At` | 是 | 評估時間點 |
 | `Window` | 是 | 必須 > 0；每條 series 讀 `(At - Window, At]` 內的最後一個值 |
 | `LabelKeys` | 否 | az / env 的 label 名稱；不可為 `cluster`、`namespace` 或 `pod` |
+| `ApplicationSource` | 否 | 同單一 pod 版本 |
 
 上限：最多 1600 個不重複 pair，且依 byte budget 與 100 值 alternation 上限切塊後
 最多 16 條 `kube_pod_owner` query。超過任一上限即拒絕；檢查用的切塊就是實際發出的
@@ -525,9 +561,9 @@ apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequ
 
 1. 以 `(namespace, pod)` pair 讀 `kube_pod_owner`。兩條 alternation 彼此獨立，
    可能匹配到未請求的交叉 pair，這些 row 會在計算任何後續範圍之前丟棄。
-2. 一起讀各 controller family，並預讀 ReplicaSet / Job 名稱去掉最後一段 `-` 後
-   推得的 Deployment / CronJob annotation。
-3. 只在預讀猜錯時，補讀實際的 Deployment / CronJob annotation。
+2. 一起讀各 controller family（label 與 annotation），並預讀 ReplicaSet / Job 名稱
+   去掉最後一段 `-` 後推得的 Deployment / CronJob。
+3. 只在預讀猜錯時，補讀實際的 Deployment / CronJob。
 
 沒有 controller owner 的 pod 在第 1 round 後結束，所以總共 1～3 round。傳入
 `promql.QuerierSource`（`*promql.Router`）時只綁定一次 request zone，每個 round
@@ -545,5 +581,5 @@ apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequ
 - context 被取消或逾時時回傳 context 的錯誤；即使每個 read 都會命中
   query-result cache 也一樣。
 - 視窗語意與 graph build 相同：視窗內離開的 pod 仍可解析；同一 controller 在
-  視窗內有多個 tracking-id 時取字典序最小者（不是最新者）；一個 ReplicaSet 有
+  視窗內有多個 label 值或 tracking-id 時取字典序最小者（不是最新者）；一個 ReplicaSet 有
   多個 Deployment owner 時也取名稱最小的 Deployment。

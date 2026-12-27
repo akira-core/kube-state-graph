@@ -55,6 +55,7 @@ type Pod struct {
 	Name        string      `json:"name"`
 	UIDs        []string    `json:"uids"`
 	HostNetwork bool        `json:"host_network"`
+	Application string      `json:"application,omitempty"`
 	CPU         PodResource `json:"cpu"`
 	Memory      PodResource `json:"memory"`
 	IO          PodResource `json:"io"`

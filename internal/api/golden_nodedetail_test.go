@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -54,6 +55,22 @@ func compareNodeDetailGolden(t *testing.T, file string, body []byte) {
 	want, err := os.ReadFile(path)
 	require.NoErrorf(t, err, "read golden (run with -update)")
 	assert.Truef(t, bytes.Equal(want, got), "golden mismatch for %s\n--- want\n%s\n--- got\n%s", file, want, got)
+}
+
+// controlledBy names the direct controller of a listed pod in its
+// kube_pod_info row.
+func (u *nodeDetailUpstream) controlledBy(pod, kind, name string) {
+	for _, row := range u.rows {
+		if row["pod"] == model.LabelValue(pod) {
+			row["created_by_kind"], row["created_by_name"] = model.LabelValue(kind), model.LabelValue(name)
+		}
+	}
+}
+
+// controllerRow adds one series of a controller family in namespace of the
+// request's identity.
+func (u *nodeDetailUpstream) controllerRow(q promql.Query, namespace string, labels ...string) {
+	u.add(q, 1, append([]string{"az", "zone-a", "env", "prod", "cluster", "c1", "namespace", namespace}, labels...)...)
 }
 
 // podSignal adds one figure of a pod; containerSignal one of a container.
@@ -127,6 +144,16 @@ func contendedNodeUpstream() *nodeDetailUpstream {
 	u.podUsage("batch", "hog", 204, 60*8*gib)
 	u.podUsage("shop", "api", 30, 60*2*gib)
 	u.podUsage("shop", "web", 162, 60*1*gib)
+
+	// hog is a CronJob's pod whose label and annotation differ, web a
+	// Deployment's with a label, and api names no controller.
+	u.controlledBy("hog", "Job", "hog-29")
+	u.controllerRow(promql.QJobOwner, "batch", "job_name", "hog-29", "owner_kind", "CronJob", "owner_name", "hog", "owner_is_controller", "true")
+	u.controllerRow(promql.QCronJobLabels, "batch", "cronjob", "hog", promql.InstanceLabel, "batch-jobs")
+	u.controllerRow(promql.QCronJobAnnotations, "batch", "cronjob", "hog", "annotation_argocd_argoproj_io_tracking_id", "batch:batch/CronJob:batch/hog")
+	u.controlledBy("web", "ReplicaSet", "web-6c9")
+	u.controllerRow(promql.QReplicaSetOwner, "shop", "replicaset", "web-6c9", "owner_kind", "Deployment", "owner_name", "web")
+	u.controllerRow(promql.QDeploymentLabels, "shop", "deployment", "web", promql.InstanceLabel, "web-prod")
 
 	u.signal(promql.QNodeDetailNodeUsage, promql.ResourceCPU, 474)
 	u.signal(promql.QNodeDetailNodeUsage, promql.ResourceMemory, 60*12*gib)
@@ -245,11 +272,12 @@ func noPressureUpstream() *nodeDetailUpstream {
 }
 
 // failedInputsUpstream is the contended node with its capacity, container
-// pressure and I/O under-pressure reads failing.
+// pressure, I/O under-pressure and CronJob label reads failing.
 func failedInputsUpstream() *nodeDetailUpstream {
 	u := contendedNodeUpstream()
 	for _, q := range []promql.Query{
 		promql.QNodeDetailCapacity, promql.QNodeDetailContainerPressure, promql.QNodeDetailIOUnderPressure,
+		promql.QCronJobLabels,
 	} {
 		u.errs[string(q)] = errors.New("boom")
 	}

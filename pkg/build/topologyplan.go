@@ -27,10 +27,10 @@ type topologyLeg struct {
 // topologyLegs is the first wave of the topology fan-out under fullPlan. The
 // QoS workload six are always a second wave (readScopedQoS); under a
 // by-reference plan (storagePlan) the two pod families, the four kube_node_*
-// families and the eight controller-owner / controller-annotation families
-// are ALSO withdrawn from this first-wave list and become three more second
+// families and the eleven controller-owner / controller-annotation /
+// controller-label families are ALSO withdrawn from this first-wave list and become three more second
 // waves (readScopedPods, readScopedNodes, readScopedControllers) — none of
-// the fourteen are listed here in that case. issuesFirstWave is what decides,
+// the seventeen are listed here in that case. issuesFirstWave is what decides,
 // per plan, which of the legs below actually launch; a family a plan does not
 // launch here has no topologyVectors slot written until its own second wave
 // runs (or stays nil if its scope came out empty).
@@ -73,6 +73,11 @@ func topologyLegs(v *topologyVectors) []topologyLeg {
 		{query: promql.QReplicaSetAnnotations, dst: &v.ReplicaSetAnnotations, optional: true},
 		{query: promql.QJobAnnotations, dst: &v.JobAnnotations, optional: true},
 		{query: promql.QCronJobAnnotations, dst: &v.CronJobAnnotations},
+		// The controller-label families degrade: a failed one leaves its kind
+		// to the annotation above.
+		{query: promql.QDeploymentLabels, dst: &v.DeploymentLabels, optional: true},
+		{query: promql.QStatefulSetLabels, dst: &v.StatefulSetLabels, optional: true},
+		{query: promql.QCronJobLabels, dst: &v.CronJobLabels, optional: true},
 		// NetApp Harvest: OPTIONAL, so a non-NetApp deployment builds cleanly.
 		{query: promql.QQoSPolicyFixedMaxIOPS, dst: &v.QoSPolicyMaxIOPS, optional: true},
 		{query: promql.QQoSPolicyFixedMaxMBps, dst: &v.QoSPolicyMaxMBps, optional: true},
@@ -113,8 +118,8 @@ type topologyPlan struct {
 	// REFERENCE instead of in the first wave: kube_pod_info / kube_pod_owner
 	// restricted to the pods a claim-binding series names plus the pod roots
 	// (readScopedPods); the four kube_node_* families restricted to those
-	// pods' nodes plus nodeRoots (readScopedNodes); and the eight
-	// controller-owner / controller-annotation families restricted to those
+	// pods' nodes plus nodeRoots (readScopedNodes); and the eleven
+	// controller-owner / -annotation / -label families restricted to those
 	// pods' resolved owners (readScopedControllers). One bit governs all
 	// three waves together — pods, nodes and controllers are by-reference or
 	// not as a unit, since a plan that scoped controllers over an
@@ -705,6 +710,19 @@ func (p topologyPlan) prepareApplicationSeed(budget int) (topologyPlan, error) {
 		return p, NewError(ReasonInvalidScope, RootScopeCapMessage, nil)
 	}
 	return p, nil
+}
+
+// withoutLabelLegs returns p with the controller-label families skipped, for
+// the annotation source. The skip map is a new one: p.skip is nil or a package
+// map every request shares.
+func (p topologyPlan) withoutLabelLegs() topologyPlan {
+	skip := make(map[promql.Query]bool, len(p.skip)+len(controllerLabelFamilies))
+	maps.Copy(skip, p.skip)
+	for _, f := range controllerLabelFamilies {
+		skip[f.query] = true
+	}
+	p.skip = skip
+	return p
 }
 
 // tallySeries is RawSeriesCount for one read: one entry per family the read

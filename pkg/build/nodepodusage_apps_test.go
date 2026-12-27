@@ -469,7 +469,7 @@ func (c *routedUsageClient) QueryRange(_ context.Context, name, _ string, _ prom
 }
 
 // routedEstate puts one pod of every controller kind on the node, so the
-// lookup reaches all nine controller-chain families.
+// lookup reaches every controller-chain family.
 func routedEstate() ([]map[string]string, map[promql.Query]model.Vector) {
 	rows := []map[string]string{
 		podRow("shop", "web", "u1", false),
@@ -507,11 +507,12 @@ func chainNames() []promql.Query {
 		promql.QPodOwner, promql.QReplicaSetOwner, promql.QReplicaSetAnnotations,
 		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
 		promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations,
+		promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels,
 	}
 }
 
 // Through a real Router the opted-in request reaches the upstream under the
-// usage lookup's nine fixed names plus the nine controller-chain names only.
+// usage lookup's nine fixed names plus the controller-chain names only.
 func TestResolveNodePodUsage_ApplicationsSelfMetricNamesAreFixed(t *testing.T) {
 	tbl, err := promql.SingleBackendTable("http://vm:8428", "", "")
 	require.NoError(t, err)
@@ -704,4 +705,23 @@ func TestResolveNodePodUsage_ApplicationsCancelledCallerGetsTheContextError(t *t
 	got, err := build.ResolveNodePodUsage(ctx, fullUpstream().appsQuerierOver(t, q), appsRequest())
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, got)
+}
+
+// The opt-in follows the request's Application source: the label wins by
+// default and is not read at all under the annotation source.
+func TestResolveNodePodUsage_ApplicationsFollowTheSource(t *testing.T) {
+	for source, want := range map[build.ApplicationSource]string{
+		"":                                "web-label",
+		build.ApplicationSourceAnnotation: "web-app",
+	} {
+		fx := fullAppsEstate()
+		fx[promql.QDeploymentLabels] = model.Vector{usageZoneRow("shop", "deployment", "web", promql.InstanceLabel, "web-label")}
+		fake := promqlfake.New(fx)
+		req := appsRequest()
+		req.ApplicationSource = source
+		got, err := build.ResolveNodePodUsage(t.Context(), fullUpstream().appsQuerierOver(t, fake), req)
+		require.NoError(t, err)
+		assert.Equal(t, want, applicationsOf(got)["shop/web"], "source %q", source)
+		assert.Equal(t, source == "", len(fake.QueriesFor(promql.QDeploymentLabels)) > 0, "source %q", source)
+	}
 }

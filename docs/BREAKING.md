@@ -1,3 +1,47 @@
+# BREAKING — a pod's Application comes from its controller's instance label first
+
+*Change: `resolve-application-from-labels`.*
+
+**What changed.** A pod's ArgoCD Application is now its controller's `app.kubernetes.io/instance` label (`kube_deployment_labels`, `kube_statefulset_labels`, `kube_cronjob_labels`), and the `argocd.argoproj.io/tracking-id` annotation only where the label gives nothing. The choice is made per controller, before the Job → CronJob hop. It holds for `/v1/graph`, `/v1/storage-graph` (the `application=` root included), `/v1/k8s-graph`, `/v1/node-detail` and the three Go lookups. Where the two names differ, `data.application`, the `application` groups, a claim's inherited Application and the result of an `application=` root change. DaemonSets, Jobs, bare ReplicaSets, Services and PersistentVolumeClaims are read from their annotation as before, so where the names differ a pod can show the label's name and its Service or claim the annotation's.
+
+`/v1/node-detail` now reports `application` on each pod that resolves one, and two new `failed_inputs` names, `application_labels` and `controllers`.
+
+**The new setting.** `--application-source` / `KSG_APPLICATION_SOURCE` takes `label` (default) or `annotation`; any other value stops startup. `annotation` issues no label query, so the queries and graph bodies are those of the previous release.
+
+**Upstream.** A `/v1/graph` build issues three more queries in the existing wave (40 without a matched volume, 46 with one). A failed one is logged, the annotation answers for that kind, and the family is named in the build's degraded inputs. `/v1/storage-graph`, `/v1/k8s-graph` and the lookups read the label families beside the annotation families with no further round, and fail on their errors as on any other. A node detail adds at most two rounds of controller reads. The series need `--metric-labels-allowlist=deployments=[app.kubernetes.io/instance],statefulsets=[app.kubernetes.io/instance],cronjobs=[app.kubernetes.io/instance]` on kube-state-metrics; without it nothing changes. A label series that lacks the `az` / `env` external labels matches no filtered request. A routing table whose `ksm` and `kubelet` series live in one store needs `families: [kubelet, ksm]` on that backend, for the node detail's controller reads.
+
+**For embedders.** New: `build.ApplicationSource` with `build.ApplicationSourceLabel` / `ApplicationSourceAnnotation`, the `ApplicationSource` field on `build.Options`, `kubegraph.Options`, `build.PodApplicationRequest`, `PodApplicationsRequest`, `NodePodUsageRequest` and `NodeDetailRequest`, `build.NodeDetailPod.Application`, `nodedetail.Pod.Application`, `promql.QDeploymentLabels` / `QStatefulSetLabels` / `QCronJobLabels`, `promql.InstanceLabel` and `promql.RenderInstanceLabelScoped`. The zero value of the source means label first. `build.NodeDetailQuerier` also requires `Instant` (a `*promql.Router` has it). `kubegraph.BodyVersion` is raised, so bodies stored under the previous one are not read. The source is **not** part of `Engine.CacheKey`: change your cache namespace when you change it.
+
+**Who is affected.** A deployment whose store carries the instance label with a value other than the Application name. Helm charts commonly set it to the release name, and ArgoCD tracks by annotation by default since 3.0 (`application.resourceTrackingMethod` in `argocd-cm`). A label value also ends at 63 characters, so a longer Application name is cut. A controller with the label and no tracking-id is affected too: its pods had no Application and now get the label's value, for example the release name of a Helm release that ArgoCD does not manage.
+
+**Migration.** Before upgrading, run two queries against your store. Both need the label allowlist entry to be in place. The first lists the Deployments whose tracking-id names another Application than their instance label; repeat it with `statefulset` and `cronjob` in place of `deployment`:
+
+```promql
+(
+  label_replace(
+    kube_deployment_annotations{annotation_argocd_argoproj_io_tracking_id!=""},
+    "application", "$1", "annotation_argocd_argoproj_io_tracking_id", "([^:]*).*")
+  unless on (az, env, cluster, namespace, deployment, application)
+  label_replace(
+    kube_deployment_labels{label_app_kubernetes_io_instance!=""},
+    "application", "$1", "label_app_kubernetes_io_instance", "(.*)")
+)
+and on (az, env, cluster, namespace, deployment)
+  kube_deployment_labels{label_app_kubernetes_io_instance!=""}
+```
+
+The second lists the Deployments with the label and no tracking-id, whose pods gain an Application; repeat it in the same way:
+
+```promql
+kube_deployment_labels{label_app_kubernetes_io_instance!=""}
+unless on (az, env, cluster, namespace, deployment)
+  kube_deployment_annotations{annotation_argocd_argoproj_io_tracking_id!=""}
+```
+
+Only when both are empty for all three kinds does no pod's Application change. If either lists objects and the annotation is right, set `KSG_APPLICATION_SOURCE=annotation`. Rollback is that setting, or pinning the previous version.
+
+---
+
 # NOT breaking — node detail summary (`GET /v1/node-detail`) and pressure series
 
 *Change: `add-node-detail-api`.*
@@ -126,7 +170,7 @@ One graph-build rule is made deterministic. When a ReplicaSet reports several De
 
 **Unchanged.** No HTTP route, flag, parameter, self-metric name, routing-table requirement or existing signature moves. `NodeUsageQuerier` is not widened and no mock is regenerated. With the opt-in off, `ResolveNodePodUsage` issues exactly the queries it did. The new fields are zero by default, so keyed literals compile unchanged.
 
-**Who is affected.** Nobody, unless they call the new function or set the opt-in. An embedder that passes `ResolveNodePodUsage` a querier implementing only `NodeUsageQuerier` gets `ErrInvalidNodePodUsageRequest` once it sets `ResolveApplications`. Clusters that track Argo CD by label rather than by the `argocd.argoproj.io/tracking-id` annotation resolve no Application, as in the graph.
+**Who is affected.** Nobody, unless they call the new function or set the opt-in. An embedder that passes `ResolveNodePodUsage` a querier implementing only `NodeUsageQuerier` gets `ErrInvalidNodePodUsageRequest` once it sets `ResolveApplications`. The lookups also read the controller's `app.kubernetes.io/instance` label, so a cluster that tracks Argo CD by that label resolves its pods' Applications (see [the label source](#breaking--a-pods-application-comes-from-its-controllers-instance-label-first)).
 
 **Migration.** None. Rollback is a revert.
 
@@ -689,7 +733,8 @@ unchanged.
 
 Not a compatibility break on the wire. `application=<argo-app>` is an optional,
 repeatable workload root. A value is the ArgoCD Application name exactly as
-`data.application` carries it (the tracking-id segment before the first `:`).
+`data.application` carries it (the controller's instance label, or the
+tracking-id segment before the first `:`).
 A path is retained when its pod or its claim carries that Application. Every
 loaded pod that resolves it is materialised, including a pod that mounts no
 claim; a claim is never materialised on its own. A request that does not send

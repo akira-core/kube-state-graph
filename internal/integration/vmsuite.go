@@ -507,6 +507,7 @@ func (s *VMSuite) StartAPIServer(configure func(*config.Config), opts ...APIOpti
 		RouteResolver:       o.routeResolver,
 		RouteResolveTimeout: o.routeResolveTimeout,
 		LabelKeys:           promql.LabelKeys{AZ: cfg.AZLabel, Env: cfg.EnvLabel},
+		ApplicationSource:   build.ApplicationSource(cfg.ApplicationSource),
 	}, metrics, o.clk)
 	// The node detail route needs a router; this one sends every family to the
 	// same client, uncached like the graph routes of this server.

@@ -39,6 +39,8 @@ type PodApplicationRequest struct {
 	At        time.Time
 	Window    time.Duration
 	LabelKeys promql.LabelKeys
+	// ApplicationSource is as on Options; the zero value means label.
+	ApplicationSource ApplicationSource
 }
 
 // ErrAmbiguousPod reports that the raw (cluster, namespace, pod) names pods in
@@ -47,12 +49,13 @@ var ErrAmbiguousPod = errors.New("pod application lookup: pod matches more than 
 
 // ResolvePodApplication resolves one pod's ArgoCD Application on demand with
 // the same rules the topology build applies to every pod: controller owner
-// (ReplicaSet collapsed to its Deployment), that controller's tracking-id
-// annotation, and the Job → CronJob hop when the Job carries none of its own.
-// It returns "" and a nil error when the pod resolves no Application, an
-// ownerless pod included. Any upstream error fails the lookup — unlike the
-// build, nothing degrades, because a skipped leg could substitute the CronJob's
-// Application for a Job's.
+// (ReplicaSet collapsed to its Deployment), that controller's instance label or,
+// failing that, its tracking-id annotation (the annotation alone under
+// ApplicationSourceAnnotation), and the Job → CronJob hop when the Job carries
+// none of its own. It returns "" and a nil error when the pod resolves no
+// Application, an ownerless pod included. Any upstream error fails the lookup —
+// unlike the build, nothing degrades, because a skipped read could substitute an
+// annotation for a label, or the CronJob's Application for a Job's.
 //
 // The pod-owner query runs first. Its rows alone pin az / env for every later
 // query.
@@ -87,6 +90,9 @@ func ResolvePodApplication(ctx context.Context, q LabelQuerier, req PodApplicati
 }
 
 func (r PodApplicationRequest) validate() error {
+	if err := r.ApplicationSource.validate(); err != nil {
+		return fmt.Errorf("pod application lookup: %w", err)
+	}
 	for _, f := range []struct{ name, val string }{
 		{"Cluster", r.Cluster}, {"Namespace", r.Namespace}, {"Pod", r.Pod},
 	} {
@@ -205,15 +211,25 @@ func (l *podAppLookup) controllerOwner(ctx context.Context, owners []map[string]
 	return kind, name, ok, nil
 }
 
-// controllerApp reads one controller's tracking-id from its annotation family.
-// ok is false for a kind with no family and for a controller carrying no
-// usable tracking-id.
+// controllerApp reads one controller's Application: its instance label where
+// the kind has a label family and the source reads it, else its tracking-id.
+// The lookup is sequential, so a label that answers spares the annotation
+// query. ok is false for a kind with no family and for a controller carrying
+// neither.
 func (l *podAppLookup) controllerApp(ctx context.Context, kind, name string) (string, bool, error) {
-	i := slices.IndexFunc(controllerAnnotationFamilies, func(f controllerAnnotationFamily) bool { return f.kind == kind })
-	if i < 0 {
+	if f, found := familyOf(controllerLabelFamilies, kind); found && l.req.ApplicationSource.readsLabels() {
+		sets, err := l.query(ctx, f.query, map[string]string{string(f.nameLabel): name})
+		if err != nil {
+			return "", false, err
+		}
+		if app, ok := minLabel(sets, promql.InstanceLabel); ok {
+			return app, true, nil
+		}
+	}
+	f, found := familyOf(controllerAnnotationFamilies, kind)
+	if !found {
 		return "", false, nil
 	}
-	f := controllerAnnotationFamilies[i]
 	sets, err := l.query(ctx, f.query, map[string]string{string(f.nameLabel): name})
 	if err != nil {
 		return "", false, err
@@ -228,6 +244,14 @@ func (l *podAppLookup) controllerApp(ctx context.Context, kind, name string) (st
 		return "", false, nil
 	}
 	return argoAppName(best), true, nil
+}
+
+func familyOf(families []controllerFamily, kind string) (controllerFamily, bool) {
+	i := slices.IndexFunc(families, func(f controllerFamily) bool { return f.kind == kind })
+	if i < 0 {
+		return controllerFamily{}, false
+	}
+	return families[i], true
 }
 
 // cronJobOf reads the CronJob controlling a Job from kube_job_owner.

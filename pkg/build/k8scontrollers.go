@@ -9,12 +9,12 @@ import (
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
-// controllerReads decides which controller-owner and controller-annotation reads
-// a Kubernetes-only build issues in each round, and remembers every name it has
+// controllerReads decides which controller-owner, controller-annotation and
+// controller-label reads a Kubernetes-only build issues in each round, and remembers every name it has
 // already asked a family for, so a name that more than one round's pods share —
 // a StatefulSet owning a root pod and a co-mounter — is read once.
 //
-// The eight families split into two stages (controllerScope / deploymentScope /
+// The families split into two stages (controllerScope / deploymentScope /
 // cronJobScope): the first reads what the loaded pods' owners name directly; the
 // second reads the Deployments and CronJobs only the first stage's
 // ReplicaSet-owner and Job-owner rows reveal.
@@ -27,8 +27,11 @@ import (
 // first stage returns, secondStage reads whatever it resolved that the guess did
 // not cover, so a wrong or missing guess costs a round and never a row. A row the
 // guess returned that no loaded pod's owner chain consults leaves the body
-// unchanged: the annotation indexes are read only by that chain.
+// unchanged: the controller indexes are read only by that chain.
 type controllerReads struct {
+	// readLabels issues each label family in the round, and on the names, of
+	// its annotation family, so it costs no round.
+	readLabels bool
 	// requested is, per family, every name a read has already been issued for.
 	requested map[promql.Query]map[string]struct{}
 	// directDeployments and directCronJobs are the Deployment and CronJob names
@@ -58,9 +61,9 @@ func (c *controllerReads) unrequested(q promql.Query, names []string) []string {
 }
 
 // firstStage returns the reads of the controllers the pods' kube_pod_owner rows
-// name: the ReplicaSet and Job owner and annotation families, and the
-// StatefulSet and DaemonSet annotations; and, ahead of time, the Deployment and
-// CronJob annotations of the names those owners imply. Each is restricted to the
+// name: the ReplicaSet and Job owner and annotation families, the StatefulSet
+// and DaemonSet annotations and the StatefulSet labels; and, ahead of time, the
+// Deployment and CronJob annotations and labels of the names those owners imply. Each is restricted to the
 // names no earlier round has read.
 func (c *controllerReads) firstStage(v *topologyVectors, podOwner model.Vector) []nameRead {
 	byKind := controllerScope(podOwner)
@@ -68,7 +71,7 @@ func (c *controllerReads) firstStage(v *topologyVectors, podOwner model.Vector) 
 	c.directCronJobs = append(c.directCronJobs, byKind["CronJob"]...)
 	deployments := slices.Concat(byKind["Deployment"], withoutFinalSegment(byKind["ReplicaSet"]))
 	cronJobs := slices.Concat(byKind["CronJob"], withoutFinalSegment(byKind["Job"]))
-	return c.nonEmpty([]nameRead{
+	reads := []nameRead{
 		{query: promql.QReplicaSetOwner, slot: &v.ReplicaSetOwner, scope: c.unrequested(promql.QReplicaSetOwner, byKind["ReplicaSet"])},
 		{query: promql.QReplicaSetAnnotations, slot: &v.ReplicaSetAnnotations, scope: c.unrequested(promql.QReplicaSetAnnotations, byKind["ReplicaSet"])},
 		{query: promql.QJobOwner, slot: &v.JobOwner, scope: c.unrequested(promql.QJobOwner, byKind["Job"])},
@@ -77,7 +80,15 @@ func (c *controllerReads) firstStage(v *topologyVectors, podOwner model.Vector) 
 		{query: promql.QDaemonSetAnnotations, slot: &v.DaemonSetAnnotations, scope: c.unrequested(promql.QDaemonSetAnnotations, byKind["DaemonSet"])},
 		{query: promql.QDeploymentAnnotations, slot: &v.DeploymentAnnotations, scope: c.unrequested(promql.QDeploymentAnnotations, deployments)},
 		{query: promql.QCronJobAnnotations, slot: &v.CronJobAnnotations, scope: c.unrequested(promql.QCronJobAnnotations, cronJobs)},
-	})
+	}
+	if c.readLabels {
+		reads = append(reads,
+			nameRead{query: promql.QStatefulSetLabels, slot: &v.StatefulSetLabels, scope: c.unrequested(promql.QStatefulSetLabels, byKind["StatefulSet"])},
+			nameRead{query: promql.QDeploymentLabels, slot: &v.DeploymentLabels, scope: c.unrequested(promql.QDeploymentLabels, deployments)},
+			nameRead{query: promql.QCronJobLabels, slot: &v.CronJobLabels, scope: c.unrequested(promql.QCronJobLabels, cronJobs)},
+		)
+	}
+	return c.nonEmpty(reads)
 }
 
 // withoutFinalSegment is each name with its final `-` segment removed — the
@@ -99,16 +110,19 @@ func withoutFinalSegment(names []string) []string {
 // It reads the accumulated owner vectors, so it must run after the rounds that
 // landed them.
 func (c *controllerReads) secondStage(v *topologyVectors) []nameRead {
-	return c.nonEmpty([]nameRead{
-		{
-			query: promql.QDeploymentAnnotations, slot: &v.DeploymentAnnotations,
-			scope: c.unrequested(promql.QDeploymentAnnotations, deploymentScope(c.directDeployments, v.ReplicaSetOwner)),
-		},
-		{
-			query: promql.QCronJobAnnotations, slot: &v.CronJobAnnotations,
-			scope: c.unrequested(promql.QCronJobAnnotations, cronJobScope(c.directCronJobs, v.JobOwner)),
-		},
-	})
+	deployments := deploymentScope(c.directDeployments, v.ReplicaSetOwner)
+	cronJobs := cronJobScope(c.directCronJobs, v.JobOwner)
+	reads := []nameRead{
+		{query: promql.QDeploymentAnnotations, slot: &v.DeploymentAnnotations, scope: c.unrequested(promql.QDeploymentAnnotations, deployments)},
+		{query: promql.QCronJobAnnotations, slot: &v.CronJobAnnotations, scope: c.unrequested(promql.QCronJobAnnotations, cronJobs)},
+	}
+	if c.readLabels {
+		reads = append(reads,
+			nameRead{query: promql.QDeploymentLabels, slot: &v.DeploymentLabels, scope: c.unrequested(promql.QDeploymentLabels, deployments)},
+			nameRead{query: promql.QCronJobLabels, slot: &v.CronJobLabels, scope: c.unrequested(promql.QCronJobLabels, cronJobs)},
+		)
+	}
+	return c.nonEmpty(reads)
 }
 
 // nonEmpty drops the reads with nothing to restrict on, so a round that has no

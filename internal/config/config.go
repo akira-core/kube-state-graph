@@ -73,6 +73,11 @@ type Config struct {
 	// and required to differ.
 	AZLabel  string
 	EnvLabel string
+	// ApplicationSource chooses what a pod's ArgoCD Application is read from
+	// (KSG_APPLICATION_SOURCE, --application-source): "label" (the default:
+	// the controller's app.kubernetes.io/instance label, then its tracking-id
+	// annotation) or "annotation" (the annotation alone).
+	ApplicationSource string
 	// NetAppVolumeKeyRewrite is the ordered list of `<pattern>=<replacement>`
 	// rewrite rules deriving the Harvest match token from a PVC's bound
 	// PersistentVolume name (--netapp-volume-key-rewrite, repeatable;
@@ -171,6 +176,7 @@ func Defaults() Config {
 		PromPassword:          "",
 		AZLabel:               promql.DefaultAZLabel,
 		EnvLabel:              promql.DefaultEnvLabel,
+		ApplicationSource:     string(build.ApplicationSourceLabel),
 		// Nil, not an empty slice: nil means "the operator configured none"
 		// and adopts build.DefaultVolumeKeyRules, while an explicitly empty
 		// list is an identity rewrite.
@@ -213,6 +219,7 @@ func Parse(args []string, lookup LookupEnvFunc) (Config, error) {
 	fs.DurationVar(&cfg.BackendsReloadInterval, "backends-reload-interval", cfg.BackendsReloadInterval, "How often to re-read --backends-file. Set to 0 to disable hot reload.")
 	fs.StringVar(&cfg.AZLabel, "az-label", cfg.AZLabel, "Upstream label the ?az= request parameter is matched against on every topology query.")
 	fs.StringVar(&cfg.EnvLabel, "env-label", cfg.EnvLabel, "Upstream label the ?env= request parameter is matched against on every topology query.")
+	fs.StringVar(&cfg.ApplicationSource, "application-source", cfg.ApplicationSource, "What a pod's ArgoCD Application is read from: label (the controller's app.kubernetes.io/instance label, then its tracking-id annotation) or annotation (the annotation alone).")
 	fs.Var(&volumeKeyRewriteFlag{dst: &cfg.NetAppVolumeKeyRewrite}, "netapp-volume-key-rewrite", "Ordered `<regex>=<replacement>` rule deriving the Harvest match token from a PVC's bound PV name. Repeat for several rules, applied in order. Unset uses `-=_`. Splits on the first `=`; write \\x3d for a literal one.")
 	fs.IntVar(&cfg.NetAppQoSScopeBatchBytes, "netapp-qos-scope-batch-bytes", cfg.NetAppQoSScopeBatchBytes, "Byte budget for one data-derived alternation: a scoped QoS query's `volume`, a storage-graph pod/node/controller-name read's scope, an application recovery's tracking-id or owner-name alternation, or a storage-rooted volume_labels read's aggregate / cluster / token set. A larger set is split across several queries; a literal alternation is also split at 100 values, independently of this budget.")
 	fs.IntVar(&cfg.UpstreamMaxConcurrency, "upstream-max-concurrency", cfg.UpstreamMaxConcurrency, "Maximum upstream queries in flight to each backend store, shared by every request. Excess queries wait until their build deadline. 0 disables the bound.")
@@ -310,6 +317,7 @@ func applyEnv(cfg *Config, lookup LookupEnvFunc) error {
 	getStr("KSG_LOG_LEVEL", &cfg.LogLevel)
 	getStr("KSG_AZ_LABEL", &cfg.AZLabel)
 	getStr("KSG_ENV_LABEL", &cfg.EnvLabel)
+	getStr("KSG_APPLICATION_SOURCE", &cfg.ApplicationSource)
 	// Semicolon-separated, not comma-separated: a regular expression may
 	// legitimately contain a comma (`a{2,3}`) but a semicolon is far rarer, and
 	// the flag form exists for anything the separator cannot express.
@@ -422,6 +430,14 @@ func (c Config) Validate() error {
 	case "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("invalid log-level: %q", c.LogLevel)
+	}
+	// Stricter than build.ApplicationSource.Valid, whose empty value is for Go
+	// callers: a configured setting names one of the two.
+	switch build.ApplicationSource(c.ApplicationSource) {
+	case build.ApplicationSourceLabel, build.ApplicationSourceAnnotation:
+	default:
+		return fmt.Errorf("application-source (KSG_APPLICATION_SOURCE) must be %q or %q, got %q",
+			build.ApplicationSourceLabel, build.ApplicationSourceAnnotation, c.ApplicationSource)
 	}
 	// Route-store credentials must be configured as a pair. The error names
 	// the env vars only — never echo the configured values.

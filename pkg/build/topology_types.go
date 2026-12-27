@@ -157,16 +157,17 @@ type Topology struct {
 	// were all discarded in Go (count > 0 but parsed 0, e.g. kube_pod_info
 	// samples with an empty uid).
 	//
-	// It is a POST-selector count, not a raw object count. Seven legs carry a
+	// It is a POST-selector count, not a raw object count. Ten legs carry a
 	// fixed selector that pre-filters what the reader would have discarded
-	// anyway — kube_job_owner (CronJob controllers only) and the six
-	// controller-annotation families (annotated objects only) — so for those a
+	// anyway — kube_job_owner (CronJob controllers only), the six
+	// controller-annotation families (annotated objects only) and the three
+	// controller-label families (labelled objects only) — so for those a
 	// 0 means "nothing matched the fixed selector", never "the collector is
 	// off". Every leg is also narrowed by the request's own az/env/cluster/
 	// namespace matchers per promql.queryDims. And because
-	// kube_replicaset_annotations, kube_job_annotations and
-	// kube_pod_container_info are fetchOptional, a 0 for those three ALSO
-	// covers "the query errored and the leg degraded" — the accompanying
+	// kube_replicaset_annotations, kube_job_annotations,
+	// kube_pod_container_info and the controller-label families are
+	// fetchOptional, a 0 for those ALSO covers "the query errored and the leg degraded" — the accompanying
 	// `optional topology query failed` Warn is the only thing that separates
 	// the two.
 	//
@@ -175,7 +176,7 @@ type Topology struct {
 	// families) and a second-wave family whose scope came out empty (no claim
 	// matched a FlexVol; no pod, node or controller name reached its scope).
 	// An absent key means "never read"; 0 means "read, matched nothing". This
-	// covers the twelve by-reference families under a storage build
+	// covers the seventeen by-reference families under a storage build
 	// exactly as it already covers the
 	// QoS workload six: a StatefulSet-only estate, for example, carries a
 	// `kube_statefulset_annotations` entry but no key at all for
@@ -233,14 +234,18 @@ type topologyVectors struct {
 	ServiceAnnotations model.Vector
 	PVCAnnotations     model.Vector
 	// Pod ArgoCD Application resolution — one annotation family per controller
-	// kind kube-state-metrics can describe. ArgoCD stamps its tracking-id on the
-	// managed controller, never on the pods it spawns.
+	// kind kube-state-metrics can describe, and a label family, which wins, for
+	// three of them. ArgoCD marks the managed controller, never the pods it
+	// spawns.
 	DeploymentAnnotations  model.Vector
 	StatefulSetAnnotations model.Vector
 	DaemonSetAnnotations   model.Vector
 	ReplicaSetAnnotations  model.Vector
 	JobAnnotations         model.Vector
 	CronJobAnnotations     model.Vector
+	DeploymentLabels       model.Vector
+	StatefulSetLabels      model.Vector
+	CronJobLabels          model.Vector
 	// Degraded records the queries whose error was swallowed, so an empty slot
 	// can be told apart from one that genuinely matched nothing. readTopology
 	// reports it as Topology.DegradedInputs. Writes go through markDegraded

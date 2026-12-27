@@ -61,6 +61,7 @@ func readK8sWorkload(
 		ctx: ctx, q: q, window: window, end: end, opts: opts, sel: sel, plan: plan, v: v, mu: scopeMu,
 		lk:        opts.LabelKeys.OrDefault(),
 		nodesRead: map[string]struct{}{},
+		ctrl:      controllerReads{readLabels: opts.ApplicationSource.readsLabels()},
 	}
 	switch plan.kind {
 	case graph.StorageRootNode:

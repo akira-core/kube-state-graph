@@ -25,13 +25,14 @@ var PodScopedQueries = []Query{QPodInfo, QPodOwner}
 // are scheduled on, plus the request's `node=` roots.
 var NodeScopedQueries = []Query{QNodeInfo, QNodeAddresses, QNodeLabels, QNodeStatusCondition}
 
-// ControllerScopedQueries are the eight kube-state-metrics owner /
-// controller-annotation families the storage build reads BY REFERENCE:
+// ControllerScopedQueries are the eleven kube-state-metrics owner,
+// controller-annotation and controller-label families the storage build reads BY REFERENCE:
 // restricted to the controller names the loaded pods' resolved owners name.
 var ControllerScopedQueries = []Query{
 	QReplicaSetOwner, QReplicaSetAnnotations,
 	QJobOwner, QJobAnnotations,
 	QDeploymentAnnotations, QStatefulSetAnnotations, QDaemonSetAnnotations, QCronJobAnnotations,
+	QDeploymentLabels, QStatefulSetLabels, QCronJobLabels,
 }
 
 // ReferenceScopedQueries is the complete set of families a by-reference
@@ -81,6 +82,10 @@ var scopedLabel = map[Query]string{
 	QStatefulSetAnnotations: "statefulset",
 	QDaemonSetAnnotations:   "daemonset",
 	QCronJobAnnotations:     "cronjob",
+
+	QDeploymentLabels:  "deployment",
+	QStatefulSetLabels: "statefulset",
+	QCronJobLabels:     "cronjob",
 
 	// The claim-binding family is scoped on `persistentvolumeclaim` only. An
 	// exporter labelling it with `claim_name` alone is outside the documented

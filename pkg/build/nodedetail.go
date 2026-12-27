@@ -12,11 +12,13 @@ import (
 )
 
 // NodeDetailQuerier is the upstream seam ResolveNodeDetail reads through: one
-// routed label query for pod discovery and routed instant queries for the
-// summary figures. *promql.Router satisfies it.
+// routed label query for pod discovery, routed instant queries for the summary
+// figures, and plain instant queries for the pods' controllers.
+// *promql.Router satisfies it.
 type NodeDetailQuerier interface {
 	QueryLabels(ctx context.Context, req promql.LabelQuery) ([]map[string]string, error)
 	QueryNodeDetail(ctx context.Context, req promql.NodeDetailQuery) (model.Vector, error)
+	Instant(ctx context.Context, name, query string, ts time.Time) (model.Vector, error)
 }
 
 // Bounds of a node detail. An answer over a bound is an error, never a
@@ -58,6 +60,8 @@ type NodeDetailRequest struct {
 	End   time.Time
 	// LabelKeys names the az / env labels; the zero value means the defaults.
 	LabelKeys promql.LabelKeys
+	// ApplicationSource is as on Options; the zero value means label.
+	ApplicationSource ApplicationSource
 }
 
 // nodeDetailSteps are the step spacings, shortest first. A window too long for
@@ -93,7 +97,10 @@ type nodeDetailPlan struct {
 // plan validates the whole request before any query.
 func (r NodeDetailRequest) plan() (nodeDetailPlan, error) {
 	identity := NodePodUsageRequest{Cluster: r.Cluster, AZ: r.AZ, Env: r.Env, Node: r.Node}
-	err := identity.validateIdentity()
+	err := r.ApplicationSource.validate()
+	if err == nil {
+		err = identity.validateIdentity()
+	}
 	if err == nil {
 		// Every label a node detail query matches on or groups by.
 		err = validateLabelKeyBinding(r.LabelKeys,
@@ -137,9 +144,17 @@ func (r NodeDetailRequest) span() (nodeDetailPlan, error) {
 // pods and their containers. It issues one kube_pod_info label query and eleven
 // instant queries concurrently.
 //
+// Each pod's ArgoCD Application is resolved by the graph build's rules from the
+// controller its kube_pod_info rows name, with up to two rounds of controller
+// reads by name that start when discovery returns. A node with more than
+// MaxNodeDetailPods pods reads no controller.
+//
 // The pod list, pod CPU, pod memory and node usage reads are required. A failed
 // read of pressure or capacity data is named in NodeDetail.FailedInputs, logged
-// at Warn, and leaves the figures that depend on it unknown.
+// at Warn, and leaves the figures that depend on it unknown. A failed
+// controller-label read is named application_labels and leaves the annotation
+// to answer for that controller kind; any other failed controller read is named
+// controllers and leaves every Application empty.
 //
 // Outcomes are checked in a fixed order: a validation failure
 // (ErrInvalidNodeDetailRequest, before any query); a required read failure or a
@@ -165,6 +180,10 @@ func ResolveNodeDetail(ctx context.Context, q NodeDetailQuerier, req NodeDetailR
 		return NodeDetail{}, err
 	}
 	out := assembleNodeDetail(ctx, data)
+	for i := range out.Pods {
+		pod := &out.Pods[i]
+		pod.Application = reads.apps.byPod[promql.NamePair{Namespace: pod.Namespace, Name: pod.Name}]
+	}
 	out.Cluster = req.AZ + "-" + req.Env + "-" + req.Cluster
 	out.Node = req.Node
 	out.FailedInputs = reads.failedInputs()

@@ -50,7 +50,8 @@ const (
 	// (no --metric-labels-allowlist required). kube_pod_owner carries NO
 	// application information: ArgoCD stamps its tracking-id on the managed
 	// controller, never on the pods a controller spawns, so the pod's
-	// Application is resolved from the controller-annotation families below.
+	// Application is resolved from the controller label and annotation families
+	// below.
 	QPodOwner        Query = "kube_pod_owner"
 	QReplicaSetOwner Query = "kube_replicaset_owner"
 
@@ -117,7 +118,8 @@ const (
 	// Pod ArgoCD Application resolution — the controller-annotation families.
 	// ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
 	// applies, never on the pods a controller spawns, so a pod's Application is
-	// read from its CONTROLLER's annotation series. Each family carries the same
+	// read from its CONTROLLER's series: the annotation families here, and the
+	// label families below them, which take precedence. Each annotation family carries the same
 	// sanitised `annotation_argocd_argoproj_io_tracking_id` label and the same
 	// <app>:<group>/<kind>:<ns>/<name> grammar as the service / PVC families
 	// above, and each is keyed by its own resource-identity label:
@@ -158,6 +160,15 @@ const (
 	QReplicaSetAnnotations  Query = "kube_replicaset_annotations"
 	QJobAnnotations         Query = "kube_job_annotations"
 	QCronJobAnnotations     Query = "kube_cronjob_annotations"
+
+	// The controller-label families feeding the pod ArgoCD Application. A
+	// controller's app.kubernetes.io/instance label decides before its
+	// tracking-id annotation. Only these three kinds have a family here; the
+	// others resolve from their annotation. The label requires the operator's
+	// --metric-labels-allowlist, and without it nothing changes.
+	QDeploymentLabels  Query = "kube_deployment_labels"
+	QStatefulSetLabels Query = "kube_statefulset_labels"
+	QCronJobLabels     Query = "kube_cronjob_labels"
 
 	// NetApp Harvest volume label series — the SOLE source of the storage
 	// topology (hop A of the storage join): the pvc-to-netapp-aggr edge, the
@@ -350,6 +361,11 @@ var queryDims = map[Query]dims{
 	QJobAnnotations:         dimsNamespaced,
 	QCronJobAnnotations:     dimsNamespaced,
 
+	// The controller-label families, narrowed like the annotation families.
+	QDeploymentLabels:  dimsNamespaced,
+	QStatefulSetLabels: dimsNamespaced,
+	QCronJobLabels:     dimsNamespaced,
+
 	// kubelet — namespaced.
 	QKubeletVolumeUsedBytes:     dimsNamespaced,
 	QKubeletVolumeCapacityBytes: dimsNamespaced,
@@ -448,6 +464,11 @@ const jobOwnerCronJobSelector = `owner_kind="CronJob",owner_is_controller="true"
 // at all), as docs/kube-state-metrics-preconditions.md records; there is
 // nothing there to drop.
 const argoTrackingIDPresentSelector = `annotation_argocd_argoproj_io_tracking_id!=""`
+
+// instanceLabelPresentSelector keeps each controller-label family at series
+// that carry the instance label. The reader discards an empty value before it
+// keys or tallies a series, so selecting upstream is output-preserving.
+const instanceLabelPresentSelector = InstanceLabel + `!=""`
 
 // selectorBraces joins a query's fixed selector with the request matchers its
 // queryDims entry admits, omitting the braces entirely when neither is present.
@@ -581,6 +602,9 @@ var fixedSelector = map[Query]string{
 	QReplicaSetAnnotations:           argoTrackingIDPresentSelector,
 	QJobAnnotations:                  argoTrackingIDPresentSelector,
 	QCronJobAnnotations:              argoTrackingIDPresentSelector,
+	QDeploymentLabels:                instanceLabelPresentSelector,
+	QStatefulSetLabels:               instanceLabelPresentSelector,
+	QCronJobLabels:                   instanceLabelPresentSelector,
 	QAlerts:                          alertsFiringSelector,
 	QServiceGraphTotal:               serviceGraphSentinelSelector,
 	QServiceGraphFailedTotal:         serviceGraphFailedSelector,
@@ -595,7 +619,8 @@ var fixedSelector = map[Query]string{
 // Two selector layers meet here and MUST NOT be conflated. A query's FIXED
 // selector (`type=~"ExternalIP|InternalIP"`, `condition="Ready"`,
 // `owner_kind="CronJob",owner_is_controller="true"`,
-// `annotation_argocd_argoproj_io_tracking_id!=""`, the service-graph
+// `annotation_argocd_argoproj_io_tracking_id!=""`,
+// `label_app_kubernetes_io_instance!=""`, the service-graph
 // sentinel and link matchers) is a request-invariant metric-selection
 // contract, identical for every request. `sel` carries the
 // caller's `az` / `env` / `cluster` / `namespace` values and reaches only the
@@ -656,8 +681,9 @@ func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string 
 	case QPVCAnnotations:
 		return fmt.Sprintf(`last_over_time(kube_persistentvolumeclaim_annotations%s[%s])`, fx, w)
 	case QDeploymentAnnotations, QStatefulSetAnnotations, QDaemonSetAnnotations,
-		QReplicaSetAnnotations, QJobAnnotations, QCronJobAnnotations:
-		// One grouped arm for the six controller-annotation families (same
+		QReplicaSetAnnotations, QJobAnnotations, QCronJobAnnotations,
+		QDeploymentLabels, QStatefulSetLabels, QCronJobLabels:
+		// One grouped arm for the controller annotation and label families (same
 		// shape as the QQoS* arm below): each Query constant IS its bare
 		// metric name, so `q` renders it and a seventh family costs one
 		// constant in the case list rather than a copy-pasted Sprintf whose

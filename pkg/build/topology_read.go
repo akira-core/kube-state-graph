@@ -109,6 +109,9 @@ func ReadTopology(
 	opts Options,
 	sel promql.Selector,
 ) (Topology, error) {
+	if err := opts.ApplicationSource.validate(); err != nil {
+		return Topology{}, NewError(ReasonInvalidScope, err.Error(), nil)
+	}
 	return readTopology(ctx, q, window, end, opts, sel, fullPlan)
 }
 
@@ -153,6 +156,9 @@ func readTopology(
 	plan, prepErr := plan.prepare(window, opts.qosScopeBatchBytes(), opts.LabelKeys, sel)
 	if prepErr != nil {
 		return Topology{}, prepErr
+	}
+	if !opts.ApplicationSource.readsLabels() {
+		plan = plan.withoutLabelLegs()
 	}
 	v.VolumeLabelsRestricted = plan.rootedClaims()
 	v.MaterialiseUnboundClaims = plan.claimSeeded()
@@ -423,7 +429,7 @@ func readTopology(
 			plan.ioRollup, plan.ioDelta, pvcInfoDone, volumeLabelsFinal)
 	}))
 	// Under a by-reference plan, kube_pod_info / kube_pod_owner, the four
-	// kube_node_* families and the eight controller-owner /
+	// kube_node_* families and the eleven controller-owner /
 	// controller-annotation families are three more second waves: pods
 	// restricted to the pods a claim-binding series names plus the request's
 	// pod roots, issued once the binding family has landed; nodes and

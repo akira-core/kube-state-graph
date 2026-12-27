@@ -135,14 +135,16 @@ func TestBuildK8s_ANameOutsideTheConventionIsReadAfterwards(t *testing.T) {
 }
 
 // Spec: "A wrong early name leaves the body unchanged". ReplicaSet api-5d4f has
-// no Deployment owner, yet a Deployment api carrying a tracking-id exists in its
-// namespace: the guess returns api's annotation row, which no loaded pod's owner
-// chain consults, so the pod stays owned by the bare ReplicaSet and resolves no
+// no Deployment owner, yet a Deployment api carrying a tracking-id and an instance
+// label exists in its namespace: the guess returns api's rows, which no loaded
+// pod's owner chain consults, so the pod stays owned by the bare ReplicaSet and resolves no
 // Application.
 func TestBuildK8s_AWrongEarlyNameLeavesTheBodyUnchanged(t *testing.T) {
 	fx := miniEstate(miniPod{ns: "shop", name: "api-pod", node: "worker-1", owner: "api-5d4f", ownerKind: "ReplicaSet"})
 	appendRows(fx, promql.QDeploymentAnnotations, planKSM("namespace", "shop", "deployment", "api",
 		trackingIDLabel, "ledger:apps/Deployment:shop/api"))
+	appendRows(fx, promql.QDeploymentLabels, planKSM("namespace", "shop", "deployment", "api",
+		promql.InstanceLabel, "ledger-label"))
 
 	for kind, kindRoots := range map[graph.StorageRootKind]string{
 		graph.StorageRootNode: "worker-1",
@@ -157,6 +159,7 @@ func TestBuildK8s_AWrongEarlyNameLeavesTheBodyUnchanged(t *testing.T) {
 		_, q := buildK8sOver(t, fx, Options{}, scope.Roots)
 		assert.Equal(t, [][]string{{"api"}}, q.ScopeValues(promql.QDeploymentAnnotations, "deployment"),
 			"the guess was issued, and nothing followed it")
+		assert.Equal(t, [][]string{{"api"}}, q.ScopeValues(promql.QDeploymentLabels, "deployment"))
 	}
 }
 

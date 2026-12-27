@@ -19,7 +19,7 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
 
 ## Shape
 
-- **`/v1/node-detail` is a summary from instant queries; the series lookup stays range-only and Go-only.** Instant queries pass the result cache and coalescing, range queries do not. One summary is one `kube_pod_info` label query plus eleven `QNodeDetail*` queries in one errgroup, whatever the pod count or window (`TestResolveNodeDetail_TwelveQueriesForAnyPodCount`).
+- **`/v1/node-detail` is a summary from instant queries; the series lookup stays range-only and Go-only.** Instant queries pass the result cache and coalescing, range queries do not. The figures and the pod list are one `kube_pod_info` label query plus eleven `QNodeDetail*` queries in one errgroup, whatever the pod count or window (`TestResolveNodeDetail_TwelveQueriesForAnyPodCount`); the controller reads for the pods' Applications come on top.
 - **It is evidence, never a verdict**: no cause, culprit, severity or yes/no field. PSI marks who waited, not who caused it, and a pod held back by its own limit raises the node's figure.
 - **It is not a graph build**: no `ALERTS`, no service graph, no last-build gauge, no build or serialise histogram, no `CacheKey` / `BodyVersion`. Its goldens live in `internal/api/testdata/golden-node-detail/`, apart from the graph goldens, so a change there invalidates no stored graph (`TestGolden_NodeDetailResponses`).
 
@@ -43,6 +43,12 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
 - **A validation failure carries no `build.Reason`** (500 `internal`): the HTTP parser has already rejected the client's mistakes, so what is left is a server setting, such as a label key that collides with a label the queries use.
 - **A `kube_pod_info` row without a `uid` still lists its pod** and its `host_network` (`TestResolveNodeDetail_RowsWithoutUID`); the node pod usage lookup ignores such a row.
 - **Cached vectors are read only** (`TestResolveNodeDetail_ResultsDoNotShareTheCache`), and the result does not depend on series order (`_UpstreamOrderDoesNotMatter`).
+
+## Pod Applications (`pkg/build/nodedetail_apps.go`)
+
+- **The direct controller comes from the discovery rows** (`created_by_kind` / `created_by_name`, restated as `kube_pod_owner` samples), never from a `kube_pod_owner` query. It is used only to find the Application: neither the result nor the body carries an owner. `<none>` and empty values name none.
+- **The reads reuse `controllerReads`** (at most two rounds, by name), start in the same errgroup when discovery returns 1 to 1000 pods, and are evaluated at `End` over window plus one lookback. They are ordinary instant queries, so `NodeDetailQuerier` carries `Instant`; the source setting applies (`NodeDetailRequest.ApplicationSource`).
+- **They never cancel a figure**: the errgroup member always returns nil. Each label family is read by its own call, so a failure costs only that family (`application_labels`, the annotation answers); any other failure is `controllers` and no pod has an Application.
 
 ## Body (`pkg/nodedetail`)
 

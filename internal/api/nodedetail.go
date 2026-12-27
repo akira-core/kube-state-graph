@@ -18,13 +18,13 @@ const nodeDetailSerialiser = "node_detail"
 // handleNodeDetail returns the evidence summary of one node for [start,end].
 //
 //	@Summary		Get the evidence summary of one node
-//	@Description	For one Kubernetes node and the `[start, end]` window: how much of the time work was waiting (kernel pressure stall information, PSI) for CPU, memory and I/O, the node's usage and capacity, and for each pod that ran on it its usage, its share of the node's use, its own and its containers' waiting, its CPU throttling and how many other pods were waiting. It is evidence, never a verdict: no field names a cause, and a waiting pod is one that was held up, not one that held up others.
+//	@Description	For one Kubernetes node and the `[start, end]` window: how much of the time work was waiting (kernel pressure stall information, PSI) for CPU, memory and I/O, the node's usage and capacity, and for each pod that ran on it its usage, its share of the node's use, its own and its containers' waiting, its CPU throttling and how many other pods were waiting, and its ArgoCD Application (`application`) where one resolves. It is evidence, never a verdict: no field names a cause, and a waiting pod is one that was held up, not one that held up others.
 //	@Description
 //	@Description	**Required**: `start`, `end`, `cluster`, `az`, `env`, `node`, each of the last four with one distinct value. `cluster` is the RAW cluster name, as on `/v1/graph`; `unknown` is rejected. Every other parameter is ignored.
 //	@Description
 //	@Description	**Window**: `start` / `end` accept RFC 3339 or Unix seconds, at least 2 minutes apart, and, when the server runs with `--max-window`, at most that far apart. `end` is floored to the server's `--end-align` grid (default 30s) and `start` shifted equally. Figures are computed over evaluation steps whose spacing grows with the window (1 minute up to 5 hours, 5 minutes for 24 hours); the newest part of a long window, up to one step, is in no figure.
 //	@Description
-//	@Description	**Unknown is absent**: a figure that is not known is left out, never `null` or 0. Every ratio read from PSI sits in an object named `psi`. `psi_status`, `pod_psi_status` and `container_psi_status` say whether pressure data was `available`, `absent`, `all_zero` (pods and containers only) or `failed`. A failed read of pressure or capacity data does not fail the request: it is named in `failed_inputs`.
+//	@Description	**Unknown is absent**: a figure that is not known is left out, never `null` or 0. Every ratio read from PSI sits in an object named `psi`. `psi_status`, `pod_psi_status` and `container_psi_status` say whether pressure data was `available`, `absent`, `all_zero` (pods and containers only) or `failed`. A failed read of pressure, capacity or controller data does not fail the request: it is named in `failed_inputs`. `application_labels` means a controller-label read failed and the tracking-id annotation answered for that kind; `controllers` means no pod has an `application`.
 //	@Description
 //	@Description	**Fails closed** on the pod list, pod CPU, pod memory and node usage reads (502 `upstream query failed: <query>`). A node no series names is 404 `node_not_observed`; pods with no cAdvisor usage series at all are 404 `no_usage_series`. More than 1000 pods or 5000 containers is 400 `too_many_series`, never a truncated list.
 //	@Tags			node
@@ -89,6 +89,7 @@ func (s *Server) handleNodeDetail(c *gin.Context) {
 func (s *Server) resolveNodeDetail(ctx context.Context, req build.NodeDetailRequest) (build.NodeDetail, error) {
 	req.Start, req.End = kubegraph.AlignWindow(req.Start, req.End, s.cfg.EndAlign)
 	req.LabelKeys = promql.LabelKeys{AZ: s.cfg.AZLabel, Env: s.cfg.EnvLabel}
+	req.ApplicationSource = build.ApplicationSource(s.cfg.ApplicationSource)
 	detail, err := build.ResolveNodeDetail(ctx, s.nodeDetail, req)
 	if err != nil {
 		return build.NodeDetail{}, s.deadlineErr(ctx, err)

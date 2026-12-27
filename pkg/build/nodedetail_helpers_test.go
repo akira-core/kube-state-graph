@@ -15,6 +15,7 @@ import (
 
 	"github.com/akira-core/kube-state-graph/pkg/build"
 	"github.com/akira-core/kube-state-graph/pkg/build/mocks"
+	"github.com/akira-core/kube-state-graph/pkg/internal/promqlfake"
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
@@ -39,6 +40,12 @@ type detailUpstream struct {
 	errs     map[promql.Query]error
 	// hook replaces the answer of one query.
 	hook map[promql.Query]func(context.Context) (model.Vector, error)
+	// ksm answers the controller reads, filtered by their matchers, and
+	// instantHook, when set, runs before each and may fail it.
+	ksm         map[promql.Query]model.Vector
+	instantHook func(ctx context.Context, name, query string) error
+	controllers *promqlfake.Querier
+	instants    []time.Time
 
 	mu     sync.Mutex
 	labels []promql.LabelQuery
@@ -55,6 +62,20 @@ func newDetailUpstream() *detailUpstream {
 
 func (u *detailUpstream) querier(t *testing.T) *mocks.MockNodeDetailQuerier {
 	m := mocks.NewMockNodeDetailQuerier(t)
+	u.controllers = promqlfake.New(u.ksm)
+	m.EXPECT().Instant(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, name, query string, at time.Time) (model.Vector, error) {
+			u.mu.Lock()
+			u.instants = append(u.instants, at)
+			hook := u.instantHook
+			u.mu.Unlock()
+			if hook != nil {
+				if err := hook(ctx, name, query); err != nil {
+					return nil, err
+				}
+			}
+			return u.controllers.Instant(ctx, name, query, at)
+		}).Maybe()
 	m.EXPECT().QueryLabels(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, req promql.LabelQuery) ([]map[string]string, error) {
 			u.mu.Lock()

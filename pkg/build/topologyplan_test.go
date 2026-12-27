@@ -26,7 +26,7 @@ func TestLargestLeg(t *testing.T) {
 
 func TestTopologyPlans(t *testing.T) {
 	legs := topologyLegs(&topologyVectors{})
-	require.Len(t, legs, 37, "the first wave of the /v1/graph read")
+	require.Len(t, legs, 40, "the first wave of the /v1/graph read")
 	for _, l := range legs {
 		assert.True(t, fullPlan.issuesFirstWave(l.query), "the full plan issues %s", l.query)
 	}
