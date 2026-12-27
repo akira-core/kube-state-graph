@@ -99,7 +99,7 @@ Every query SHALL be a `ksm`-family instant query evaluated at the request's ins
 #### Scenario: Fixed self-metric query names
 
 - **WHEN** a batch lookup completes
-- **THEN** upstream self-metrics gain observations only under the fixed names of `kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner` and the six controller-annotation queries, none carrying a pod, namespace or cluster name
+- **THEN** upstream self-metrics gain observations only under the fixed names of `kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner`, the three controller-label and the six controller-annotation queries, none carrying a pod, namespace or cluster name
 
 #### Scenario: Querier without zone routing
 
@@ -108,18 +108,18 @@ Every query SHALL be a `ksm`-family instant query evaluated at the request's ins
 
 ### Requirement: Pods are read by pair in a fixed round order
 
-The lookup SHALL read the requested pods' `kube_pod_owner` rows by `(namespace, pod)` pair first. It SHALL then read the controller families those rows name, by controller name. It SHALL issue at most one further round, for the Deployment and CronJob annotations the first controller round revealed and did not already read. An issued round SHALL read only names no earlier round of the same family read.
+The lookup SHALL read the requested pods' `kube_pod_owner` rows by `(namespace, pod)` pair first. It SHALL then read the controller families those rows name, labels and annotations together, by controller name. It SHALL issue at most one further round, for the Deployments and CronJobs the first controller round revealed and did not already read. An issued round SHALL read only names no earlier round of the same family read.
 
 #### Scenario: Deployment guessed from the ReplicaSet name
 
 - **WHEN** pod `web-7d9-x` is owned by ReplicaSet `web-7d9`, which is owned by Deployment `web` carrying a tracking-id
-- **THEN** the lookup issues the pod-owner round and one controller round, which reads both `kube_replicaset_owner` for `web-7d9` and `kube_deployment_annotations` for `web`
+- **THEN** the lookup issues the pod-owner round and one controller round, which reads `kube_replicaset_owner` for `web-7d9` and both `kube_deployment_labels` and `kube_deployment_annotations` for `web`
 - **AND** it issues no third round
 
 #### Scenario: Guess misses
 
 - **WHEN** ReplicaSet `api-5f` is owned by Deployment `backend`, so the name `api` guessed by dropping the ReplicaSet name's final `-` segment misses
-- **THEN** a third round reads `kube_deployment_annotations` for `backend` only
+- **THEN** a third round reads `kube_deployment_labels` and `kube_deployment_annotations` for `backend` only
 
 #### Scenario: Ownerless pods
 
@@ -138,7 +138,7 @@ Rows of a pod the request did not name SHALL NOT appear in the result and SHALL 
 
 ### Requirement: Batch resolution matches the graph build
 
-For the same upstream data, the window and the composed cluster identity, the Application the batch returns for a pod SHALL equal the one the graph build attaches to that pod node. It SHALL also equal what the single-pod lookup returns when given the same `az` and `env`. The rules are the controller-owner pick, the ReplicaSet collapse, the per-kind annotation family, the tracking-id pick, and the Job to CronJob hop.
+For the same upstream data, window, composed cluster identity and Application source, the Application the batch returns for a pod SHALL equal the one the graph build attaches to that pod node, and the one the single-pod lookup returns when given the same `az` and `env`. The rules are the controller-owner pick, the ReplicaSet collapse, the label before the annotation, the tracking-id pick, and the Job to CronJob hop.
 
 #### Scenario: Deployment-managed pod
 
@@ -165,9 +165,14 @@ For the same upstream data, the window and the composed cluster identity, the Ap
 - **WHEN** the batch and the single-pod lookup are run with the same `az`, `env`, cluster, instant and window over the same data, which includes a ReplicaSet with two Deployment owner rows and a malformed tracking-id
 - **THEN** the batch result for each pod equals the single-pod lookup's answer, an empty answer being an absent entry
 
+#### Scenario: Label before annotation
+
+- **WHEN** Deployment `shop/web` carries label value `web-prod` and tracking-id `storefront:apps/Deployment:shop/web`
+- **THEN** the batch, the single-pod lookup and the graph all give its pods `web-prod`
+
 ### Requirement: Result holds only resolved pods
 
-The result SHALL map `(namespace, pod)` to the Application name, the segment of the winning tracking-id before its first `:`. It SHALL hold an entry only for a requested pod that resolves a non-empty Application. It SHALL NOT hold an empty value, and it SHALL NOT be nil on success.
+The result SHALL map `(namespace, pod)` to the pod's Application: the deciding controller's label value, or, where the label gives nothing, the segment of its winning tracking-id before the first `:`. It SHALL hold an entry only for a requested pod that resolves a non-empty Application. It SHALL NOT hold an empty value, and it SHALL NOT be nil on success.
 
 #### Scenario: Mixed resolution
 

@@ -40,7 +40,7 @@ A lookup request SHALL carry a cluster, a namespace, a pod name, an evaluation i
 
 ### Requirement: Resolution matches the graph build through the controller chain
 
-The lookup SHALL return the same Application the graph build attaches to the pod node for the same upstream data. The lookup SHALL resolve only through the controller-annotation chain.
+The lookup SHALL return the same Application the graph build attaches to the pod node for the same upstream data and the same Application source. The lookup SHALL resolve only through the pod's controller chain.
 
 #### Scenario: Controller chain decides
 
@@ -55,12 +55,12 @@ The lookup SHALL return the same Application the graph build attaches to the pod
 
 #### Scenario: Nothing resolves
 
-- **WHEN** a pod has either no controller owner, an owner kind with no annotation family, or a controller with no usable tracking-id
+- **WHEN** a pod has either no controller owner, an owner kind with no annotation family, or a controller with no usable label or tracking-id
 - **THEN** the lookup returns an empty Application and no error
 
 ### Requirement: Controller-annotation chain resolution
 
-The lookup SHALL read the pod's controller owner, follow it to the controller whose ArgoCD tracking-id it reads, and return the segment of the tracking-id before the first `:`.
+The lookup SHALL read the pod's controller owner, follow it to the controller that carries the Application, and return that controller's label value. When the controller's kind has no label family, the label gives nothing, or the source is `annotation`, it SHALL return the segment of the controller's tracking-id before the first `:`.
 
 #### Scenario: Controller owner pick
 
@@ -74,13 +74,13 @@ The lookup SHALL read the pod's controller owner, follow it to the controller wh
 
 #### Scenario: Tracking-id read
 
-- **WHEN** the lookup reads the controller's tracking-id
+- **WHEN** the lookup needs the controller's tracking-id
 - **THEN** it reads `annotation_argocd_argoproj_io_tracking_id` from the annotation family for the controller's kind, skipping values whose Application would be empty and keeping the lexically-smallest remaining raw value
 
 #### Scenario: Job falls back to its CronJob
 
 - **WHEN** the controller owner is a `Job` with no usable tracking-id
-- **THEN** the lookup reads the owning CronJob from `kube_job_owner` rows with `owner_kind="CronJob"` and `owner_is_controller="true"` and reads the CronJob's tracking-id
+- **THEN** the lookup reads the owning CronJob from `kube_job_owner` rows with `owner_kind="CronJob"` and `owner_is_controller="true"` and resolves the CronJob, label first
 
 #### Scenario: Deployment-managed pod
 
@@ -106,6 +106,16 @@ The lookup SHALL read the pod's controller owner, follow it to the controller wh
 
 - **WHEN** a pod's controller owner is a `ReplicationController`
 - **THEN** the lookup returns an empty Application, no error, and issues no annotation query
+
+#### Scenario: Label read
+
+- **WHEN** Deployment `shop/web` carries label value `web-prod`
+- **THEN** the lookup returns `web-prod` and issues no annotation query
+
+#### Scenario: Failed label read
+
+- **WHEN** the label query fails upstream
+- **THEN** the lookup fails, and does not return the annotation's Application
 
 ### Requirement: Zone and environment are pinned, never guessed
 

@@ -347,7 +347,7 @@ A `/v1/storage-graph` request SHALL carry exactly ONE root kind with at least on
 #### Scenario: An Application root matches pods and claims
 
 - **WHEN** a client roots at `application=<name>`
-- **THEN** the value is matched in the form `data.application` carries it (the segment of the tracking-id before the first `:`), and a path is retained when its **pod or its claim** carries that Application — the claim's own annotation or the Application it inherited from a mounting pod, exactly as the body reports it
+- **THEN** the value is matched in the form `data.application` carries it (for a pod its controller's label value, or else the segment of the tracking-id before the first `:`), and a path is retained when its **pod or its claim** carries that Application — the claim's own annotation or the Application it inherited from a mounting pod, exactly as the body reports it
 - **AND** a value containing `:` can name no Application and matches nothing
 
 ### Requirement: Every root kind is tracked from its own tier to its claims
@@ -720,7 +720,7 @@ The storage build SHALL NOT issue `kube_pod_container_info`, `kube_service_info`
 #### Scenario: Controller read is restricted to the loaded pods' owners
 
 - **WHEN** the loaded pods are owned by StatefulSet `orders` and by ReplicaSet `web-7d9f` (whose `kube_replicaset_owner` series names Deployment `web`), while the estate holds thousands of other controllers
-- **THEN** `kube_statefulset_annotations` restricts `statefulset` to `{orders}`, `kube_replicaset_owner` and `kube_replicaset_annotations` restrict `replicaset` to `{web-7d9f}`, `kube_deployment_annotations` restricts `deployment` to `{web}` and is issued only after the ReplicaSet read returned, every one of those queries also carries its fixed selector and the request's matchers, no `kube_job_owner`, `kube_job_annotations`, `kube_daemonset_annotations` or `kube_cronjob_annotations` query is issued, and the body is byte-identical to the body an unrestricted read would produce
+- **THEN** `kube_statefulset_labels` and `kube_statefulset_annotations` restrict `statefulset` to `{orders}`, `kube_replicaset_owner` and `kube_replicaset_annotations` restrict `replicaset` to `{web-7d9f}`, `kube_deployment_labels` and `kube_deployment_annotations` restrict `deployment` to `{web}` and are issued only after the ReplicaSet read returned, every one of those queries also carries its fixed selector and the request's matchers, no `kube_job_owner`, `kube_job_annotations`, `kube_daemonset_annotations` or `kube_cronjob_annotations` query is issued, and the body is byte-identical to the body an unrestricted read would produce
 
 #### Scenario: Accumulated Job history does not reach the storage build
 
@@ -730,12 +730,12 @@ The storage build SHALL NOT issue `kube_pod_container_info`, `kube_service_info`
 #### Scenario: Job-owned mounting pod resolves its CronJob Application through two stages
 
 - **WHEN** a loaded pod is owned by Job `nightly-28901`, that Job carries no annotation of its own, `kube_job_owner` names CronJob `nightly` as its controller, and `kube_cronjob_annotations{cronjob="nightly"}` carries `reports:batch/CronJob:batch/nightly`
-- **THEN** the first stage issues `kube_job_owner` and `kube_job_annotations` restricted to `{nightly-28901}`, the second stage issues `kube_cronjob_annotations` restricted to `{nightly}` only after the first returned, and the pod carries `data.application="reports"` with `data.owner={kind:"Job", name:"nightly-28901"}` unchanged
+- **THEN** the first stage issues `kube_job_owner` and `kube_job_annotations` restricted to `{nightly-28901}`, the second stage issues `kube_cronjob_labels` and `kube_cronjob_annotations` restricted to `{nightly}` only after the first returned, and the pod carries `data.application="reports"` with `data.owner={kind:"Job", name:"nightly-28901"}` unchanged
 
 #### Scenario: A kind no loaded pod is owned by issues no query
 
 - **WHEN** every loaded pod is owned by a StatefulSet
-- **THEN** no `kube_replicaset_owner`, `kube_job_owner`, `kube_deployment_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations` or `kube_cronjob_annotations` query is issued and the per-family tally carries none of them
+- **THEN** no `kube_replicaset_owner`, `kube_job_owner`, `kube_deployment_labels`, `kube_cronjob_labels`, `kube_deployment_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations` or `kube_cronjob_annotations` query is issued and the per-family tally carries none of them
 
 #### Scenario: A required controller chunk failure fails the build
 
@@ -844,14 +844,14 @@ The storage build SHALL NOT issue `kube_pod_container_info`, `kube_service_info`
 #### Scenario: First controller stage reads the pods' direct owners
 
 - **WHEN** the build reads the controller families for the loaded pods
-- **THEN** the eight controller families are read in two stages, each restricted to the owner names the loaded pods carry
-- **AND** the first stage groups, from every loaded `kube_pod_owner` series with `owner_is_controller="true"` and a non-empty `owner_name`, the names by `owner_kind`, and issues `kube_replicaset_owner` and `kube_replicaset_annotations` on `replicaset` for the `ReplicaSet` names, `kube_job_owner` and `kube_job_annotations` on `job_name` for the `Job` names, `kube_statefulset_annotations` on `statefulset` for the `StatefulSet` names, and `kube_daemonset_annotations` on `daemonset` for the `DaemonSet` names
+- **THEN** the controller families (two owner, six annotation and, under the `label` source, three label) are read in two stages, each restricted to the owner names the loaded pods carry
+- **AND** the first stage groups, from every loaded `kube_pod_owner` series with `owner_is_controller="true"` and a non-empty `owner_name`, the names by `owner_kind`, and issues `kube_replicaset_owner` and `kube_replicaset_annotations` on `replicaset` for the `ReplicaSet` names, `kube_job_owner` and `kube_job_annotations` on `job_name` for the `Job` names, `kube_statefulset_labels` and `kube_statefulset_annotations` on `statefulset` for the `StatefulSet` names, and `kube_daemonset_annotations` on `daemonset` for the `DaemonSet` names
 
 #### Scenario: Second controller stage reads the owners' owners
 
 - **WHEN** the first controller stage has returned
-- **THEN** the second stage, waiting on the first alone, issues `kube_deployment_annotations` on `deployment` for the union of the pods' direct `Deployment` owner names and the `owner_name` of every loaded `kube_replicaset_owner` series naming a `Deployment` owner
-- **AND** `kube_cronjob_annotations` on `cronjob` for the union of the pods' direct `CronJob` owner names and the `owner_name` of every loaded `kube_job_owner` series
+- **THEN** the second stage, waiting on the first alone, issues `kube_deployment_labels` and `kube_deployment_annotations` on `deployment` for the union of the pods' direct `Deployment` owner names and the `owner_name` of every loaded `kube_replicaset_owner` series naming a `Deployment` owner
+- **AND** `kube_cronjob_labels` and `kube_cronjob_annotations` on `cronjob` for the union of the pods' direct `CronJob` owner names and the `owner_name` of every loaded `kube_job_owner` series
 
 #### Scenario: Unpopulated controller scopes issue nothing
 
@@ -895,7 +895,7 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 #### Scenario: A Deployment-managed stateless pod is recovered and drawn
 
 - **WHEN** a client sends `?az=zone-a&env=prod&application=checkout`, Deployment `shop/web` carries tracking-id `checkout:apps/Deployment:shop/web`, `kube_replicaset_owner` names ReplicaSet `web-7d9f` as owned by Deployment `web`, `kube_pod_owner` names pod `web-7d9f-abc` as controlled by that ReplicaSet, and the pod mounts no claim
-- **THEN** stage 1 issues the six annotation families each with a matcher on `annotation_argocd_argoproj_io_tracking_id` admitting exactly the values whose segment before the first `:` is `checkout`, alongside `annotation_argocd_argoproj_io_tracking_id!=""` and `<az-key>="zone-a",<env-key>="prod"`; stage 2 issues `kube_replicaset_owner` restricted to `owner_kind="Deployment"` and `owner_name` in `{web}` and no `kube_job_owner`; stage 3 issues `kube_pod_owner` restricted to `owner_is_controller="true"`, `owner_kind="ReplicaSet"` and `owner_name` in `{web-7d9f}`; the pod read restricts `pod` to `{web-7d9f-abc}` plus every mounter of a tracked claim; and the body contains `web-7d9f-abc` with `data.application="checkout"`, its compound parents, and no edge
+- **THEN** stage 1 issues the three label families each with a matcher on `label_app_kubernetes_io_instance` equal to `checkout`, and the six annotation families each with a matcher on `annotation_argocd_argoproj_io_tracking_id` admitting exactly the values whose segment before the first `:` is `checkout`, alongside `annotation_argocd_argoproj_io_tracking_id!=""` and `<az-key>="zone-a",<env-key>="prod"`; stage 2 issues `kube_replicaset_owner` restricted to `owner_kind="Deployment"` and `owner_name` in `{web}` and no `kube_job_owner`; stage 3 issues `kube_pod_owner` restricted to `owner_is_controller="true"`, `owner_kind="ReplicaSet"` and `owner_name` in `{web-7d9f}`; the pod read restricts `pod` to `{web-7d9f-abc}` plus every mounter of a tracked claim; and the body contains `web-7d9f-abc` with `data.application="checkout"`, its compound parents, and no edge
 
 #### Scenario: A CronJob-managed pod is recovered through the reverse Job hop
 
@@ -909,7 +909,7 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 
 #### Scenario: No controller or claim carries the Application
 
-- **WHEN** a client sends `?application=typo`, and no controller-annotation or claim-annotation series in the selected estate carries a tracking-id naming `typo`
+- **WHEN** a client sends `?application=typo`, and no controller-label series in the selected estate carries the value `typo` and no controller-annotation or claim-annotation series a tracking-id naming it
 - **THEN** stage 1 and the claim-annotation read issue their queries, no stage-2, stage-3, claim-binding or pod query is issued, and the body is empty
 
 #### Scenario: Only the recovered pods' bindings are read
@@ -955,7 +955,7 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 #### Scenario: A request with another root kind issues no recovery
 
 - **WHEN** a client sends `?az=zone-a&env=prod&aggr=aggr1`
-- **THEN** no query restricted on `annotation_argocd_argoproj_io_tracking_id` or on `owner_name` is issued
+- **THEN** no query restricted to an Application, by `label_app_kubernetes_io_instance` or `annotation_argocd_argoproj_io_tracking_id`, or on `owner_name` is issued
 
 #### Scenario: The recovery is tallied under the family name
 
@@ -970,7 +970,7 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 #### Scenario: The two tracked sets and their sources
 
 - **WHEN** the root kind is `application`
-- **THEN** the first set is fed by one candidate source: the pods owned by a controller whose ArgoCD tracking-id names one of the root Applications, recovered in three stages
+- **THEN** the first set is fed by one candidate source: the pods owned by a controller whose instance label or ArgoCD tracking-id names one of the root Applications, recovered in three stages
 - **AND** the second set is the claims carrying a root Application of their own, read from `kube_persistentvolumeclaim_annotations` restricted on `annotation_argocd_argoproj_io_tracking_id` exactly as stage 1 restricts the controller families
 
 #### Scenario: Recovered pods' bindings name the tracked claims
@@ -982,8 +982,8 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 #### Scenario: The forward resolution alone decides a root
 
 - **WHEN** a pod is recovered
-- **THEN** it is read exactly like any other scoped pod, its Application is resolved by the same controller-annotation rules every pod's is, and whether it is a root is decided solely by the projection over that resolved value
-- **AND** a recovered pod whose resolved Application is not a root value — a controller whose lexically-smallest tracking-id in the window names a different Application — is loaded and then dropped, so the body is a pure function of the forward resolution and never of the recovery
+- **THEN** it is read exactly like any other scoped pod, its Application is resolved by the same controller rules every pod's is, and whether it is a root is decided solely by the projection over that resolved value
+- **AND** a recovered pod whose resolved Application is not a root value — a controller whose label, or without one whose lexically-smallest tracking-id in the window, names a different Application — is loaded and then dropped, so the body is a pure function of the forward resolution and never of the recovery
 
 #### Scenario: The stages are gated in order
 
@@ -994,6 +994,7 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 
 - **WHEN** stage 1 runs
 - **THEN** each of the six controller-annotation families (`kube_deployment_annotations`, `kube_statefulset_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations`, `kube_cronjob_annotations`) is issued restricted on `annotation_argocd_argoproj_io_tracking_id` to exactly the values whose segment before the first `:` is one of the root values (a value with no `:` matches when it equals a root value verbatim), composed with the family's fixed selector and the request-scoped matchers — never replacing either
+- **AND** under the `label` source each of the three controller-label families is issued restricted on `label_app_kubernetes_io_instance` to exactly the root values, composed the same way, and the names both kinds of family return for a controller kind are united
 - **AND** root values are sorted, de-duplicated and escaped so a value carrying a regex metacharacter matches itself and nothing else
 - **AND** the stage yields one name set per kind from each family's identity label (`deployment`, `statefulset`, `daemonset`, `replicaset`, `job_name`, `cronjob`)
 
@@ -1013,7 +1014,7 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 
 - **WHEN** a recovery restriction is issued
 - **THEN** it is chunked deterministically under the shared byte budget, one query per chunk, results merged in chunk order, each chunk issued under the bare family name
-- **AND** a chunk error on any recovery family — the six controller-annotation families, `kube_persistentvolumeclaim_annotations`, `kube_replicaset_owner`, `kube_job_owner` and `kube_pod_owner` — fails the build, as "Storage build fails closed on upstream query errors" requires, and caller-originated cancellation fails the request whatever the family
+- **AND** a chunk error on any recovery family — the three controller-label families, the six controller-annotation families, `kube_persistentvolumeclaim_annotations`, `kube_replicaset_owner`, `kube_job_owner` and `kube_pod_owner` — fails the build, as "Storage build fails closed on upstream query errors" requires, and caller-originated cancellation fails the request whatever the family
 
 #### Scenario: Only request-derived reads are bounded
 
@@ -1037,6 +1038,17 @@ When a `/v1/storage-graph` request's root kind is `application`, the build SHALL
 
 - **WHEN** a stage returns no series
 - **THEN** nothing downstream of it is issued on its account, and when no controller and no claim carries a root Application, no binding, pod or later query is issued
+
+#### Scenario: Label and annotation name different Applications
+
+- **WHEN** Deployment `shop/web` carries label value `web-prod` and tracking-id `storefront:apps/Deployment:shop/web`, and one client sends `?application=web-prod` and another `?application=storefront`
+- **THEN** the first body holds the pods of `web`, each with `data.application="web-prod"`
+- **AND** for the second, stage 1 admits `web` by its tracking-id, its pods are loaded, resolve `web-prod` and are dropped, and the body is byte-identical to one from an estate where `web` carries no tracking-id
+
+#### Scenario: A label chunk failure fails the build
+
+- **WHEN** a stage-1 `kube_statefulset_labels` chunk fails with an upstream error while every other query succeeds
+- **THEN** the request fails with an upstream error naming `kube_statefulset_labels`, so a pod is never silently missing
 
 ### Requirement: Roots are always materialised when the upstream knows them
 

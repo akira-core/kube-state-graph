@@ -47,7 +47,7 @@ The topology reader SHALL consume at minimum the `kube-state-metrics` series lis
 #### Scenario: Pod, node and claim-binding series consumed
 
 - **WHEN** a `/v1/graph` build runs
-- **THEN** the reader consumes `kube_pod_info{cluster, namespace, pod, uid, node, pod_ip, host_ip, ...}` **[AECN]**, surfacing `pod_ip` and `host_ip` when present
+- **THEN** the reader consumes `kube_pod_info{cluster, namespace, pod, uid, node, pod_ip, host_ip, ...}` **[AECN]**, surfacing `pod_ip` when present; `host_ip` is not read
 - **AND** it consumes `kube_node_info{cluster, node, ...}` **[AEC]**
 - **AND** it consumes `kube_node_status_addresses{cluster, node, type=~"ExternalIP|InternalIP", address, ...}` **[AEC]**, whose anchored alternation selects exactly the two address types; ExternalIP is preferred and InternalIP is the fallback for the node `ipaddress` attribute
 - **AND** it consumes `kube_pod_spec_volumes_persistentvolumeclaims_info{cluster, namespace, pod, volume, claim_name, ...}` **[AECN]**
@@ -104,7 +104,7 @@ The topology reader SHALL consume at minimum the `kube-state-metrics` series lis
 #### Scenario: Pod-level tracking-id label is not read
 
 - **WHEN** the upstream contains `kube_pod_owner` series carrying a non-empty `argocd_tracking_id` label
-- **THEN** the reader ignores that label entirely and resolves each pod's Application solely from its controller's `annotation_argocd_argoproj_io_tracking_id` — a pod whose controller carries no such annotation has no `application` attribute even though the pod-level label is populated
+- **THEN** the reader ignores that label entirely and resolves each pod's Application solely from its controller — a pod whose controller carries neither the instance label nor a tracking-id annotation has no `application` attribute even though the pod-level label is populated
 
 #### Scenario: Namespace-scoped series narrowed at the source
 
@@ -154,7 +154,7 @@ The reader SHALL query `kube_job_owner` with the fixed, request-invariant matche
 
 ### Requirement: Topology family selection per endpoint
 
-A `/v1/graph` build SHALL issue every topology family unrestricted. A `/v1/storage-graph` build SHALL issue only the subset that the `storage-graph-api` capability's "Storage build reads every family by reference" requirement defines, reading `ALERTS` under the request-scoped matchers alone and every other family by reference.
+A `/v1/graph` build SHALL issue every topology family unrestricted, except as "All families queried" states. A `/v1/storage-graph` build SHALL issue only the subset that the `storage-graph-api` capability's "Storage build reads every family by reference" requirement defines, reading `ALERTS` under the request-scoped matchers alone and every other family by reference.
 
 #### Scenario: Storage build reads only what its body can carry
 
@@ -168,12 +168,14 @@ A `/v1/graph` build SHALL issue every topology family unrestricted. A `/v1/stora
 - **WHEN** a `/v1/storage-graph` build reads a family by reference
 - **THEN** pods are restricted by Kubernetes node or by `(namespace, pod)` pair, claim bindings by `(namespace, pod)` pair or by `(namespace, claim)` pair, and claims by PersistentVolume or by `(namespace, claim)` pair
 - **AND** claim annotations are restricted by `(namespace, claim)` pair or by Application tracking-id, and the kubelet volume-stats families by `(namespace, claim)` pair
-- **AND** Kubernetes nodes are restricted by name, controllers by owner name or tracking-id, and the Harvest families by ONTAP component, token or `(ONTAP cluster, SVM)`
+- **AND** Kubernetes nodes are restricted by name, controllers by owner name, tracking-id or instance-label value, and the Harvest families by ONTAP component, token or `(ONTAP cluster, SVM)`
 
 #### Scenario: All families queried
 
 - **WHEN** a `/v1/graph` build runs against an upstream containing all families above
 - **THEN** the reader emits exactly one PromQL query per family for the build, each evaluated at the caller-supplied `end` over `end - start`; a `/v1/storage-graph` build against the same upstream issues only the subset the `storage-graph-api` capability defines, its by-reference families one query per chunk of their scope
+- **AND** under the `annotation` source the three controller-label families are not issued
+- **AND** a Harvest QoS workload family is restricted to the volumes the build's claims matched: one query per chunk of them, none when no claim matched
 
 #### Scenario: Storage build reads no family but ALERTS across the zone
 
@@ -231,7 +233,7 @@ When an OPTIONAL topology family is absent, or no series of it matches a given e
 
 #### Scenario: Controller annotation unmatched or empty
 
-- **WHEN** no controller-annotation series matches a given pod's resolved controller owner, or the matched series' `annotation_argocd_argoproj_io_tracking_id` label is empty
+- **WHEN** no controller-label or controller-annotation series matches a given pod's resolved controller owner, or the matched series carry neither value
 - **THEN** that pod carries no `application` attribute and nests directly under its `controller` group (or its namespace group when it also has no controller owner), and the build does not fail
 
 #### Scenario: Service and endpointslice metrics absent
@@ -261,12 +263,12 @@ When an OPTIONAL topology family is absent, or no series of it matches a given e
 
 #### Scenario: Controller annotation metrics absent
 
-- **WHEN** the upstream contains `kube_pod_owner` and `kube_replicaset_owner` but none of the six controller-annotation families and no `kube_job_owner` series for the window
+- **WHEN** the upstream contains `kube_pod_owner` and `kube_replicaset_owner` but none of the three controller-label families, none of the six controller-annotation families and no `kube_job_owner` series for the window
 - **THEN** the reader produces a valid topology in which every pod entity keeps its `owner` attribute and carries no `application` attribute, no PVC inherits an Application from a mounting pod, and the build does not fail
 
 ### Requirement: Query errors degrade only the high-cardinality topology legs
 
-A query error SHALL be handled separately from an empty vector. Outside the `/v1/storage-graph` fail-closed rule, a query error on `kube_replicaset_annotations`, `kube_job_annotations` or `kube_pod_container_info` SHALL be logged and that family treated as an empty vector, while every other kube-state-metrics leg SHALL fail the build. Caller-originated cancellation SHALL still fail the request.
+A query error SHALL be handled separately from an empty vector. Outside the fail-closed endpoints, a query error on `kube_replicaset_annotations`, `kube_job_annotations`, `kube_pod_container_info` or a controller-label family SHALL be logged and that family treated as an empty vector, while every other kube-state-metrics leg SHALL fail the build. Caller-originated cancellation SHALL still fail the request.
 
 #### Scenario: Accumulating-cardinality legs degrade
 
@@ -282,9 +284,9 @@ A query error SHALL be handled separately from an empty vector. Outside the `/v1
 
 #### Scenario: Degrading leg reports through the build without what it supplied
 
-- **WHEN** one of the three degrading legs fails upstream
+- **WHEN** one of the degrading legs fails upstream
 - **THEN** the failure is logged, the family is treated as an empty vector, and the build completes without what that family would have supplied
-- **AND** caller-originated cancellation — a build timeout or a disconnected client — still fails the request on these three legs, since the caller is no longer waiting for any result
+- **AND** caller-originated cancellation — a build timeout or a disconnected client — still fails the request on these legs, since the caller is no longer waiting for any result
 
 #### Scenario: Accumulating-cardinality family degrades on a query error
 
@@ -313,7 +315,7 @@ A query error SHALL be handled separately from an empty vector. Outside the `/v1
 
 ### Requirement: Degraded Job annotation family suppresses the CronJob hop
 
-A degrade SHALL be **subtractive**: it removes Applications the failed family would have supplied and never substitutes a different one. When the `kube_job_annotations` query fails, the reader SHALL suppress the Job → CronJob hop for that build rather than let every Job miss fall through to its owning CronJob's Application.
+A degrade SHALL be **subtractive**: it removes Applications the failed family would have supplied and never substitutes a different one. The one exception is a failed controller-label family, for which the annotation answers. When the `kube_job_annotations` query fails, the reader SHALL suppress the Job → CronJob hop for that build rather than let every Job miss fall through to its owning CronJob's Application.
 
 #### Scenario: Why the hop needs the Job family
 
@@ -771,12 +773,12 @@ The topology reader SHALL resolve each pod's **container list** from `kube_pod_c
 
 ### Requirement: Pod ArgoCD Application attribute
 
-The topology reader SHALL resolve each pod's **ArgoCD Application** from the `annotation_argocd_argoproj_io_tracking_id` label of its **controller**'s annotation series and surface it as a typed, nullable `application` attribute (a string), serialised as `data.application` (`omitempty`) and **never inside `labels`**. It SHALL NOT read any `argocd_tracking_id` label from `kube_pod_owner`. The controller chain SHALL be its only source.
+The topology reader SHALL resolve each pod's **ArgoCD Application** from its **controller**, as "A controller's label decides before its annotation" states, and surface it as a typed, nullable `application` attribute (a string), serialised as `data.application` (`omitempty`) and **never inside `labels`**. It SHALL NOT read any `argocd_tracking_id` label from `kube_pod_owner`. The controller chain SHALL be its only source.
 
 #### Scenario: The controller is the only annotation source
 
 - **WHEN** ArgoCD applies a workload
-- **THEN** it stamps `argocd.argoproj.io/tracking-id` on the workload objects it applies, never on the pods a controller spawns, so the controller is the only place the annotation exists
+- **THEN** it stamps its tracking label or annotation on the workload objects it applies, never on the pods a controller spawns, so the controller is where both are read
 
 #### Scenario: Controller lookup key
 
@@ -794,9 +796,9 @@ The topology reader SHALL resolve each pod's **ArgoCD Application** from the `an
 
 #### Scenario: Unconfigured allowlist and missing label emit no Application
 
-- **WHEN** the annotation allowlist is not configured (the common state under stock kube-state-metrics), so the six controller-annotation families and `kube_job_owner` return empty vectors
+- **WHEN** neither the label nor the annotation allowlist is configured (the common state under stock kube-state-metrics), so the controller-label and controller-annotation families return empty vectors
 - **THEN** no pod resolves an Application from the controller chain and the build does not fail
-- **AND** when the label is absent, empty, or unmatched for a pod, the reader emits a nil `application` so `data.application` is omitted entirely, never an empty string or any application key in `labels`
+- **AND** when both values are absent, empty, or unmatched for a pod, the reader emits a nil `application` so `data.application` is omitted entirely, never an empty string or any application key in `labels`
 
 #### Scenario: Application adds no node or edge type
 
@@ -825,22 +827,22 @@ The topology reader SHALL resolve each pod's **ArgoCD Application** from the `an
 
 #### Scenario: Pod with no ArgoCD label
 
-- **WHEN** a pod's resolved owner is `{kind:"Deployment", name:"checkout"}` and the matching `kube_deployment_annotations` series carries an empty `annotation_argocd_argoproj_io_tracking_id` (or no series matches)
+- **WHEN** a pod's resolved owner is `{kind:"Deployment", name:"checkout"}` and the matching `kube_deployment_annotations` series carries an empty `annotation_argocd_argoproj_io_tracking_id` (or no series matches), and no `kube_deployment_labels` series gives it a value
 - **THEN** the emitted pod entity has a nil `application` (`data.application` omitted entirely) and carries no application key in `labels`
 
 #### Scenario: Pod with no controller owner
 
 - **WHEN** no `kube_pod_owner` series with `owner_is_controller="true"` exists for a pod
-- **THEN** the emitted pod entity has a nil `application` and no controller-annotation lookup is attempted
+- **THEN** the emitted pod entity has a nil `application` and no controller lookup is attempted
 
 #### Scenario: ArgoCD label absent entirely
 
-- **WHEN** the upstream contains `kube_pod_owner` series but none of the six controller-annotation families for the window
+- **WHEN** the upstream contains `kube_pod_owner` series but none of the controller-label and controller-annotation families for the window
 - **THEN** the reader produces a valid topology with no `application` on any pod and does not fail the build
 
 ### Requirement: Job to CronJob hop for the pod Application
 
-When a pod's resolved owner kind is `Job` and the controller-annotation index holds no entry for that Job, the reader SHALL resolve the Job's owning CronJob via `kube_job_owner` and look the index up again for that CronJob. The hop SHALL be **resolution-only**: it SHALL NOT change the pod's `owner` attribute or its `controller` compound group.
+When a pod's resolved owner kind is `Job` and that Job has no Application of its own, the reader SHALL resolve the Job's owning CronJob via `kube_job_owner` and use that CronJob's Application, its label before its annotation. The hop SHALL be **resolution-only**: it SHALL NOT change the pod's `owner` attribute or its `controller` compound group.
 
 #### Scenario: Hop lookup keys
 
@@ -871,7 +873,7 @@ When a pod's resolved owner kind is `Job` and the controller-annotation index ho
 
 ### Requirement: Pod Application name parsed from the tracking-id
 
-The pod Application name SHALL be the part of the tracking-id **before the first `:`**; a value with no `:` SHALL be used verbatim, and an empty leading segment SHALL resolve to **no** Application, never an empty string. Among several distinct non-empty tracking-ids for one controller, the reader SHALL pick the **lexically-smallest** raw value whose derived Application is non-empty.
+Where a controller's Application comes from its tracking-id, it SHALL be the part **before the first `:`**; a value with no `:` SHALL be used verbatim, and an empty leading segment SHALL resolve to **no** Application, never an empty string. Among several distinct non-empty tracking-ids for one controller, the reader SHALL pick the **lexically-smallest** raw value whose derived Application is non-empty. A label value SHALL NOT be parsed.
 
 #### Scenario: One grammar for workloads, services and claims
 
@@ -886,17 +888,17 @@ The pod Application name SHALL be the part of the tracking-id **before the first
 
 #### Scenario: Pod with a bare Application name (no colon)
 
-- **WHEN** a pod's controller annotation value is `checkout` (no `:`)
+- **WHEN** a pod's controller has no instance label and its annotation value is `checkout` (no `:`)
 - **THEN** the emitted pod entity has `application="checkout"`
 
 #### Scenario: Empty leading segment yields no Application
 
-- **WHEN** a pod's controller annotation value is `:apps/Deployment:shop/checkout`
+- **WHEN** a pod's controller has no instance label and its annotation value is `:apps/Deployment:shop/checkout`
 - **THEN** the emitted pod entity has a nil `application` (`data.application` omitted entirely)
 
 #### Scenario: Deterministic pick on duplicate controller annotation series
 
-- **WHEN** two `kube_deployment_annotations` series for the same `(cluster, namespace, deployment)` report tracking-ids `zeta:apps/Deployment:shop/x` and `alpha:apps/Deployment:shop/x`
+- **WHEN** two `kube_deployment_annotations` series for the same `(cluster, namespace, deployment)` report tracking-ids `zeta:apps/Deployment:shop/x` and `alpha:apps/Deployment:shop/x`, and the Deployment has no instance label
 - **THEN** every pod owned by that Deployment resolves `application="alpha"` (the lexically-smallest raw value) and the choice is identical across rebuilds
 
 ### Requirement: Unsupported owner kinds resolve no pod Application
@@ -1252,7 +1254,7 @@ The build SHALL accept four request-scoped selector dimensions — `az`, `env`, 
 #### Scenario: Fixed selectors the request matchers compose with
 
 - **WHEN** a query is rendered under a request-scoped selector
-- **THEN** its fixed selectors are kept: `type=~"ExternalIP|InternalIP"`, `condition="Ready"`, `lun=""`, `owner_kind="CronJob",owner_is_controller="true"` on `kube_job_owner`, `annotation_argocd_argoproj_io_tracking_id!=""` on each of the six controller-annotation families, and the service-graph sentinel and `edge_relation!="link"` matchers
+- **THEN** its fixed selectors are kept: `type=~"ExternalIP|InternalIP"`, `condition="Ready"`, `owner_kind="CronJob",owner_is_controller="true"` on `kube_job_owner`, `annotation_argocd_argoproj_io_tracking_id!=""` on each of the six controller-annotation families, `label_app_kubernetes_io_instance!=""` on each of the three controller-label families, and the service-graph sentinel and `edge_relation!="link"` matchers
 
 #### Scenario: Zone, environment and cluster reach
 
@@ -1264,13 +1266,13 @@ The build SHALL accept four request-scoped selector dimensions — `az`, `env`, 
 #### Scenario: Namespace reach
 
 - **WHEN** `namespace` is non-empty
-- **THEN** it renders on every kube-state-metrics and kubelet series that carries a `namespace` label — the pod-, claim-, Service-, EndpointSlice-, and **controller**-scoped series, the six controller-annotation families and `kube_job_owner` being namespaced like every other workload family
+- **THEN** it renders on every kube-state-metrics and kubelet series that carries a `namespace` label — the pod-, claim-, Service-, EndpointSlice-, and **controller**-scoped series, the six controller-annotation families, the three controller-label families and `kube_job_owner` being namespaced like every other workload family
 - **AND** it never renders on a node series, a Harvest series, or a service-graph series
 
 #### Scenario: Series that take no request matcher
 
 - **WHEN** any request runs
-- **THEN** the three `traces_service_graph_*` series, the `up{}` probe and every NetApp Harvest series carry **no** request-scoped matcher, and the `qos_*` families keep their fixed `lun=""` selector
+- **THEN** the three `traces_service_graph_*` series, the `up{}` probe and every NetApp Harvest series carry **no** request-scoped matcher, and the `qos_*` families carry no `lun` matcher either, because the reader is what leaves LUN rows out of the sums
 
 #### Scenario: Unmatched families are narrowed by reference
 
@@ -1286,7 +1288,7 @@ The build SHALL accept four request-scoped selector dimensions — `az`, `env`, 
 #### Scenario: Controller-annotation families receive all four dimensions
 
 - **WHEN** a build runs with `az={zone-a}`, `env={prod}`, `cluster={cluster-alpha}` and `namespace={shop}`
-- **THEN** each of the six controller-annotation queries and the `kube_job_owner` query is issued with exactly `az="zone-a",env="prod",cluster="cluster-alpha",namespace="shop"` added, in that fixed order, following that query's own fixed selector
+- **THEN** each of the six controller-annotation queries, the three controller-label queries and the `kube_job_owner` query is issued with exactly `az="zone-a",env="prod",cluster="cluster-alpha",namespace="shop"` added, in that fixed order, following that query's own fixed selector
 
 #### Scenario: Controller-annotation fixed selectors precede the request matchers
 
@@ -1530,6 +1532,7 @@ Under a `/v1/storage-graph` request carrying an `application=` root, the topolog
 
 - **WHEN** the recovery reads the owner and annotation families
 - **THEN** the six controller-annotation families are restricted on `annotation_argocd_argoproj_io_tracking_id` to the values whose segment before the first `:` is a root Application, beside their fixed `annotation_argocd_argoproj_io_tracking_id!=""` matcher
+- **AND** under the `label` source the three controller-label families are restricted on `label_app_kubernetes_io_instance` to the root Applications, beside their fixed matcher
 - **AND** `kube_replicaset_owner` is restricted to `owner_kind="Deployment"` and `owner_name` in the recovered Deployment names
 - **AND** `kube_job_owner` is restricted on `owner_name` to the recovered CronJob names, beside its fixed `owner_kind="CronJob",owner_is_controller="true"` matcher
 - **AND** `kube_pod_owner` is restricted to `owner_is_controller="true"`, one query per `owner_kind`, with `owner_name` in that kind's recovered names
@@ -1555,7 +1558,7 @@ Under a `/v1/storage-graph` request carrying an `application=` root, the topolog
 #### Scenario: A recovered pod's attributes come from the by-reference reads
 
 - **WHEN** the recovery returns pod `web-7d9f-abc` and the by-reference `kube_pod_owner` read for that name returns its ReplicaSet owner
-- **THEN** the pod's `data.owner` and `data.application` are resolved from the by-reference `kube_pod_owner`, `kube_replicaset_owner` and `kube_deployment_annotations` reads, byte-identical to the attributes the same pod carries when loaded through a claim binding
+- **THEN** the pod's `data.owner` and `data.application` are resolved from the by-reference `kube_pod_owner`, `kube_replicaset_owner`, `kube_deployment_labels` and `kube_deployment_annotations` reads, byte-identical to the attributes the same pod carries when loaded through a claim binding
 
 #### Scenario: Recovery series are tallied under the family name
 
@@ -1566,3 +1569,97 @@ Under a `/v1/storage-graph` request carrying an `application=` root, the topolog
 
 - **WHEN** a `/v1/storage-graph` build for `?az=zone-a&env=prod&application=billing` runs and claim `shop/ledger-data` carries tracking-id `billing:/PersistentVolumeClaim:shop/ledger-data`
 - **THEN** a `kube_persistentvolumeclaim_annotations` query restricted to the tracking-id values whose segment before the first `:` is `billing` is issued beside the request-scoped matchers, it returns the `shop/ledger-data` series, and the claim's `data.application` is still resolved by the ordinary claim-annotation rules
+
+### Requirement: Controller-label families queried with a fixed instance-label matcher
+
+The reader SHALL consume three OPTIONAL **[AECN]** controller-label families that feed the pod ArgoCD Application, each keyed by its own resource-identity label and each queried with the fixed, request-invariant matcher `label_app_kubernetes_io_instance!=""`. The matcher SHALL be output-preserving. No other `kube_*_labels` family SHALL be read for an Application.
+
+#### Scenario: Three controller-label families
+
+- **WHEN** a `/v1/graph` build runs under the default Application source
+- **THEN** the reader issues `kube_deployment_labels{cluster, namespace, deployment, label_app_kubernetes_io_instance!="", ...}` **[AECN]**
+- **AND** `kube_statefulset_labels{cluster, namespace, statefulset, label_app_kubernetes_io_instance!="", ...}` **[AECN]**
+- **AND** `kube_cronjob_labels{cluster, namespace, cronjob, label_app_kubernetes_io_instance!="", ...}` **[AECN]**
+- **AND** each family carries the `label_app_kubernetes_io_instance` label only under the operator's `--metric-labels-allowlist=<plural-resource>=[app.kubernetes.io/instance]`
+
+#### Scenario: Store without the label families
+
+- **WHEN** the upstream holds none of the three families, or none of their series carries the label
+- **THEN** each query returns an empty vector, the build does not fail, and the body is byte-identical to the one built under the `annotation` source
+
+#### Scenario: Other kinds have no label family
+
+- **WHEN** the upstream also holds `kube_daemonset_labels`, `kube_replicaset_labels` or `kube_job_labels` series carrying the label
+- **THEN** the reader never queries them, and those kinds resolve from their annotation
+
+### Requirement: A controller's label decides before its annotation
+
+The Application of one controller SHALL be the value of its `label_app_kubernetes_io_instance` label, used verbatim, when its kind has a label family and a series of the window carries a non-empty value; otherwise it SHALL be the one its tracking-id annotation gives. The two sources SHALL NOT be pooled into one pick. Among several label values the lexically-smallest SHALL win. The choice SHALL NOT affect the pod's `owner`.
+
+#### Scenario: Label and annotation disagree
+
+- **WHEN** Deployment `shop/web` carries label value `web-prod` and tracking-id `alpha:apps/Deployment:shop/web`
+- **THEN** its pods have `application="web-prod"`, although `alpha` sorts first
+
+#### Scenario: Controller without the label
+
+- **WHEN** Deployment `shop/web` has no series carrying the label and tracking-id `storefront:apps/Deployment:shop/web`
+- **THEN** its pods have `application="storefront"`
+
+#### Scenario: Label only
+
+- **WHEN** StatefulSet `db/mongo` carries label value `mongo` and no tracking-id
+- **THEN** its pods have `application="mongo"`
+
+#### Scenario: DaemonSet resolves from its annotation
+
+- **WHEN** a pod is owned by a DaemonSet
+- **THEN** its Application comes from `kube_daemonset_annotations` alone, and without a tracking-id there it has none
+
+#### Scenario: Label changed inside the window
+
+- **WHEN** the window holds label values `zeta` and `beta` for one Deployment
+- **THEN** its pods have `application="beta"` on every rebuild
+
+#### Scenario: CronJob label reached through the Job
+
+- **WHEN** a pod's Job carries no tracking-id and is controlled by CronJob `batch/nightly`, which carries label value `reports`
+- **THEN** the pod has `application="reports"` and its `owner` stays the Job
+
+#### Scenario: Job annotation decides before the CronJob's label
+
+- **WHEN** a pod's Job carries tracking-id `migrations:batch/Job:shop/migrate-1` and its CronJob carries label value `reports`
+- **THEN** the pod has `application="migrations"`
+
+### Requirement: The Application source is a setting
+
+The server SHALL accept `--application-source` / `KSG_APPLICATION_SOURCE` with the values `label` (the default: label, then annotation) and `annotation` (annotation only); any other value SHALL be a startup error. The setting SHALL hold for every endpoint. Go consumers SHALL be able to set the same choice on the engine and on each Application lookup, with `label` as the zero value, and an unknown value SHALL be an error before any query.
+
+#### Scenario: Annotation source is the earlier behaviour
+
+- **WHEN** the source is `annotation`
+- **THEN** no endpoint and no lookup issues a `kube_*_labels` query for an Application, and every graph body and query set is the one produced before the label source existed
+
+#### Scenario: Unknown value
+
+- **WHEN** the server starts with `--application-source=both`
+- **THEN** it exits with an error naming the flag and the two accepted values
+
+#### Scenario: Unknown value from a Go caller
+
+- **WHEN** a Go caller builds a graph or runs a lookup with an unknown source
+- **THEN** the call returns an error and the querier receives no query, the service-graph queries of an unfiltered build included
+
+### Requirement: A failed label read falls back to the annotation on the graph
+
+When a controller-label query fails upstream during a `/v1/graph` build, the reader SHALL log it, resolve that kind from its annotation family, name the query among the build's degraded inputs, and complete the build. Endpoints and lookups that fail closed SHALL fail on it as on any other query.
+
+#### Scenario: Deployment labels fail
+
+- **WHEN** the `kube_deployment_labels` query of a `/v1/graph` build fails and Deployment `shop/web` carries tracking-id `storefront:apps/Deployment:shop/web`
+- **THEN** the request returns 200, its pods have `application="storefront"`, and the build's degraded inputs name `kube_deployment_labels`
+
+#### Scenario: The same failure on a storage build
+
+- **WHEN** a `kube_deployment_labels` query of a `/v1/storage-graph` build fails
+- **THEN** the request fails with an upstream error naming `kube_deployment_labels`

@@ -1277,13 +1277,13 @@ Every `data` object for a `type="pod"`, `type="service"`, or `type="pvc"` node S
 #### Scenario: Application is the resolved ArgoCD Application name
 
 - **WHEN** a node carries `application`
-- **THEN** it is a `string`, the node's ArgoCD Application name as resolved by the `cluster-topology-source` capability from the `annotation_argocd_argoproj_io_tracking_id` label that kube-state-metrics derives from the `argocd.argoproj.io/tracking-id` annotation
+- **THEN** it is a `string`, the node's ArgoCD Application name as resolved by the `cluster-topology-source` capability: for a pod its controller's `app.kubernetes.io/instance` label, and where that gives nothing, or for a service or PVC, the `argocd.argoproj.io/tracking-id` annotation
 - **AND** wherever the annotation is the source, all three node types derive the value from the same `<app>:<group>/<kind>:<ns>/<name>` parse
 
 #### Scenario: Pod application source order
 
 - **WHEN** a `type="pod"` node's Application is resolved
-- **THEN** it comes only from the annotation series of the pod's **controller** (`kube_deployment_annotations`, `kube_statefulset_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations`, `kube_cronjob_annotations` — see "Pod ArgoCD Application attribute")
+- **THEN** it comes only from the pod's **controller**: first its label series (`kube_deployment_labels`, `kube_statefulset_labels`, `kube_cronjob_labels`) unless the configured source is `annotation`, then its annotation series (`kube_deployment_annotations`, `kube_statefulset_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations`, `kube_cronjob_annotations` — see "Pod ArgoCD Application attribute")
 - **AND** no other series is a source of a pod's Application, on any endpoint
 
 #### Scenario: Service and PVC application source
@@ -1326,7 +1326,7 @@ Every `data` object for a `type="pod"`, `type="service"`, or `type="pvc"` node S
 
 #### Scenario: Pod node omits application when its controller has no annotation
 
-- **WHEN** the response contains a pod node whose resolved controller carries no `argocd.argoproj.io/tracking-id` annotation — including a pod whose own `kube_pod_owner` series carried a non-standard `argocd_tracking_id` label
+- **WHEN** the response contains a pod node whose resolved controller carries neither the instance label nor a `argocd.argoproj.io/tracking-id` annotation — including a pod whose own `kube_pod_owner` series carried a non-standard `argocd_tracking_id` label
 - **THEN** the corresponding `type="pod"` node's `data` object includes no `application` field, and the pod nests under its `controller` group with no `application` group between it and its namespace
 
 #### Scenario: Service node carries application when resolved
