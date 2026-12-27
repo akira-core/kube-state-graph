@@ -110,7 +110,7 @@ The topology reader SHALL consume at minimum the `kube-state-metrics` series lis
 #### Scenario: Pod, node and claim-binding series consumed
 
 - **WHEN** a `/v1/graph` build runs
-- **THEN** the reader consumes `kube_pod_info{cluster, namespace, pod, uid, node, pod_ip, host_ip, ...}` **[AECN]**, surfacing `pod_ip` and `host_ip` when present
+- **THEN** the reader consumes `kube_pod_info{cluster, namespace, pod, uid, node, pod_ip, host_ip, ...}` **[AECN]**, surfacing `pod_ip` when present; `host_ip` is not read
 - **AND** it consumes `kube_node_info{cluster, node, ...}` **[AEC]**
 - **AND** it consumes `kube_node_status_addresses{cluster, node, type=~"ExternalIP|InternalIP", address, ...}` **[AEC]**, whose anchored alternation selects exactly the two address types; ExternalIP is preferred and InternalIP is the fallback for the node `ipaddress` attribute
 - **AND** it consumes `kube_pod_spec_volumes_persistentvolumeclaims_info{cluster, namespace, pod, volume, claim_name, ...}` **[AECN]**
@@ -480,7 +480,7 @@ Where a controller's Application comes from its tracking-id, it SHALL be the par
 
 ### Requirement: Topology family selection per endpoint
 
-A `/v1/graph` build SHALL issue every topology family unrestricted. A `/v1/storage-graph` build SHALL issue only the subset that the `storage-graph-api` capability's "Storage build reads every family by reference" requirement defines, reading `ALERTS` under the request-scoped matchers alone and every other family by reference.
+A `/v1/graph` build SHALL issue every topology family unrestricted, except as "All families queried" states. A `/v1/storage-graph` build SHALL issue only the subset that the `storage-graph-api` capability's "Storage build reads every family by reference" requirement defines, reading `ALERTS` under the request-scoped matchers alone and every other family by reference.
 
 #### Scenario: Storage build reads only what its body can carry
 
@@ -500,6 +500,8 @@ A `/v1/graph` build SHALL issue every topology family unrestricted. A `/v1/stora
 
 - **WHEN** a `/v1/graph` build runs against an upstream containing all families above
 - **THEN** the reader emits exactly one PromQL query per family for the build, each evaluated at the caller-supplied `end` over `end - start`; a `/v1/storage-graph` build against the same upstream issues only the subset the `storage-graph-api` capability defines, its by-reference families one query per chunk of their scope
+- **AND** under the `annotation` source the three controller-label families are not issued
+- **AND** a Harvest QoS workload family is restricted to the volumes the build's claims matched: one query per chunk of them, none when no claim matched
 
 #### Scenario: Storage build reads no family but ALERTS across the zone
 
@@ -513,7 +515,7 @@ The build SHALL accept four request-scoped selector dimensions — `az`, `env`, 
 #### Scenario: Fixed selectors the request matchers compose with
 
 - **WHEN** a query is rendered under a request-scoped selector
-- **THEN** its fixed selectors are kept: `type=~"ExternalIP|InternalIP"`, `condition="Ready"`, `lun=""`, `owner_kind="CronJob",owner_is_controller="true"` on `kube_job_owner`, `annotation_argocd_argoproj_io_tracking_id!=""` on each of the six controller-annotation families, `label_app_kubernetes_io_instance!=""` on each of the three controller-label families, and the service-graph sentinel and `edge_relation!="link"` matchers
+- **THEN** its fixed selectors are kept: `type=~"ExternalIP|InternalIP"`, `condition="Ready"`, `owner_kind="CronJob",owner_is_controller="true"` on `kube_job_owner`, `annotation_argocd_argoproj_io_tracking_id!=""` on each of the six controller-annotation families, `label_app_kubernetes_io_instance!=""` on each of the three controller-label families, and the service-graph sentinel and `edge_relation!="link"` matchers
 
 #### Scenario: Zone, environment and cluster reach
 
@@ -531,7 +533,7 @@ The build SHALL accept four request-scoped selector dimensions — `az`, `env`, 
 #### Scenario: Series that take no request matcher
 
 - **WHEN** any request runs
-- **THEN** the three `traces_service_graph_*` series, the `up{}` probe and every NetApp Harvest series carry **no** request-scoped matcher, and the `qos_*` families keep their fixed `lun=""` selector
+- **THEN** the three `traces_service_graph_*` series, the `up{}` probe and every NetApp Harvest series carry **no** request-scoped matcher, and the `qos_*` families carry no `lun` matcher either, because the reader is what leaves LUN rows out of the sums
 
 #### Scenario: Unmatched families are narrowed by reference
 
