@@ -25,7 +25,7 @@ For `GET /v1/graph` and `GET /v1/node-detail`, the server SHALL apply a configur
 
 ### Requirement: Per-request timeout (non-graph endpoints)
 
-For non-graph endpoints other than `GET /v1/node-detail` that perform upstream calls (`GET /readyz` `up{}` probe), the server SHALL apply a `context.WithTimeout` derived from `--api-timeout` (default 5 seconds) to the upstream call, and on `context.DeadlineExceeded` SHALL respond `504 Gateway Timeout` with `reason: "timeout"`.
+For non-graph endpoints other than `GET /v1/node-detail` that perform upstream calls (`GET /readyz` `up{}` probe), the server SHALL apply a `context.WithTimeout` derived from `--api-timeout` (default 5 seconds) to the upstream call, and on `context.DeadlineExceeded` SHALL respond `503 Service Unavailable` with `reason: "upstream_unreachable"`, as for any failed readiness probe.
 
 #### Scenario: Same timeout bounds the retention probe
 
@@ -40,7 +40,7 @@ For non-graph endpoints other than `GET /v1/node-detail` that perform upstream c
 #### Scenario: Readiness probe stalls beyond api timeout
 
 - **WHEN** centralised VictoriaMetrics fails to respond to the `/readyz` `up{}` probe within `--api-timeout`
-- **THEN** the request returns 504 with `reason: "timeout"`
+- **THEN** the request returns 503 with `reason: "upstream_unreachable"`
 
 #### Scenario: Cluster discovery stalls beyond api timeout
 
