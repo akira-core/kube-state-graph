@@ -126,6 +126,9 @@ var queryFamily = map[Query]Family{
 	QReplicaSetAnnotations:  FamilyKSM,
 	QJobAnnotations:         FamilyKSM,
 	QCronJobAnnotations:     FamilyKSM,
+	QDeploymentLabels:       FamilyKSM,
+	QStatefulSetLabels:      FamilyKSM,
+	QCronJobLabels:          FamilyKSM,
 	QNodeDetailCapacity:     FamilyKSM,
 
 	// kubelet.

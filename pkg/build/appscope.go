@@ -52,8 +52,8 @@ func annotationRecoveryFamilies() []annotationRecovery {
 	}
 }
 
-// readScopedApplications recovers the pods owned by controllers whose
-// tracking-id names a root Application, as the (cluster, namespace, pod) their
+// readScopedApplications recovers the pods owned by controllers whose instance
+// label or tracking-id names a root Application, as the (cluster, namespace, pod) their
 // kube_pod_owner rows carry. It returns identities only: the pods are read by
 // the existing by-reference waves, and the projection decides which of them are
 // roots. An empty root set returns nothing and issues nothing.
@@ -82,9 +82,16 @@ func readScopedApplications(
 		return nil, NewError(ReasonInvalidScope, RootScopeCapMessage, nil)
 	}
 	families := annotationRecoveryFamilies()
+	// Both sources are read whole and their names united. Which one decides a
+	// pod's Application is left to the parse and the projection.
+	var labelled []controllerFamily
+	if opts.ApplicationSource.readsLabels() {
+		labelled = controllerLabelFamilies
+	}
 	namesByKind := map[string][]string{}
 	dsts := make([]model.Vector, len(families))
-	scoped := make([]scopedFamily, len(families), len(families)+1)
+	labelDsts := make([]model.Vector, len(labelled))
+	scoped := make([]scopedFamily, len(families), len(families)+len(labelled)+1)
 	for i, f := range families {
 		scoped[i] = scopedFamily{
 			query:         f.query,
@@ -95,6 +102,16 @@ func readScopedApplications(
 				return promql.RenderTrackingIDScoped(f.query, window, keys, sel, chunk)
 			},
 		}
+	}
+	for i, f := range labelled {
+		scoped = append(scoped, scopedFamily{
+			query: f.query,
+			dst:   &labelDsts[i],
+			scope: roots,
+			render: func(chunk []string) (string, bool) {
+				return promql.RenderInstanceLabelScoped(f.query, window, keys, sel, chunk)
+			},
+		})
 	}
 	// Own-annotated claims are discovered here, in parallel with stage 1.
 	// The rows land in v.PVCAnnotations; the claim expansion re-reads the
@@ -114,6 +131,11 @@ func readScopedApplications(
 	for i, f := range families {
 		addExtraSeries(v, scopeMu, f.query, len(dsts[i]))
 		namesByKind[f.kind] = namesFromTracking(dsts[i], f.label, apps)
+	}
+	for i, f := range labelled {
+		addExtraSeries(v, scopeMu, f.query, len(labelDsts[i]))
+		namesByKind[f.kind] = sortedNames(append(namesByKind[f.kind],
+			namesFromInstanceLabel(labelDsts[i], f.nameLabel, apps)...))
 	}
 
 	var rsVec, jobVec model.Vector
@@ -255,6 +277,15 @@ func namesFromTracking(vec model.Vector, label model.LabelName, apps map[string]
 		}
 	}
 	return sortedNames(out)
+}
+
+// namesFromInstanceLabel is namesFromTracking for a controller-label family,
+// whose label value is the Application as it stands.
+func namesFromInstanceLabel(vec model.Vector, label model.LabelName, apps map[string]struct{}) []string {
+	return filteredNames(vec, label, func(m model.Metric) bool {
+		_, ok := apps[string(m[promql.InstanceLabel])]
+		return ok
+	})
 }
 
 func filteredNames(vec model.Vector, label model.LabelName, keep func(model.Metric) bool) []string {

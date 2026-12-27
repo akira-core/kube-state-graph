@@ -57,15 +57,22 @@ type nodeDetailReads struct {
 	vecs      [nodeDetailLegCount]model.Vector
 	// errs holds the optional legs' failures.
 	errs [nodeDetailLegCount]error
+	// apps is written by the controller wave.
+	apps nodeDetailApps
 }
 
-// readNodeDetail runs the twelve reads in one errgroup. A required read's error
+// readNodeDetail runs the twelve figure reads in one errgroup, and the
+// controller reads in it once discovery has returned. A required read's error
 // cancels the rest; an optional one is recorded. The returned error is a
 // *Error. A done context wins over any recorded failure, which it may well
 // have caused.
 func readNodeDetail(ctx context.Context, q NodeDetailQuerier, req NodeDetailRequest, p nodeDetailPlan) (*nodeDetailReads, error) {
 	reads := &nodeDetailReads{}
 	g, gctx := errgroup.WithContext(ctx)
+	sel := promql.Selector{AZ: []string{req.AZ}, Env: []string{req.Env}, Cluster: []string{req.Cluster}}
+	// Bound once, so every controller read reaches the same routing snapshot
+	// and only the request zone's stores.
+	controllers := bindZone(q, sel)
 	g.Go(func() error {
 		rows, err := q.QueryLabels(gctx, nodeDetailDiscovery(req, p))
 		switch {
@@ -75,9 +82,11 @@ func readNodeDetail(ctx context.Context, q NodeDetailQuerier, req NodeDetailRequ
 			return wrapQueryError(promql.QPodInfo, err)
 		}
 		reads.rows = rows
+		if !reads.overLimit {
+			startControllerWave(g, gctx, controllers, req, p, rows, &reads.apps)
+		}
 		return nil
 	})
-	sel := promql.Selector{AZ: []string{req.AZ}, Env: []string{req.Env}, Cluster: []string{req.Cluster}}
 	for i, leg := range nodeDetailLegs {
 		g.Go(func() error {
 			vec, err := q.QueryNodeDetail(gctx, promql.NodeDetailQuery{
@@ -145,6 +154,10 @@ func (r *nodeDetailReads) warnFailed(ctx context.Context) {
 				"query", string(leg.query))
 		}
 	}
+	for _, f := range r.apps.failed {
+		slog.WarnContext(ctx, "node detail: optional read failed; continuing without it",
+			"query", f.query)
+	}
 }
 
 // failedInputs names the failed optional reads, sorted.
@@ -155,6 +168,10 @@ func (r *nodeDetailReads) failedInputs() []string {
 			out = append(out, strings.TrimPrefix(string(leg.query), "node_detail_"))
 		}
 	}
+	for _, f := range r.apps.failed {
+		out = append(out, f.input)
+	}
 	slices.Sort(out)
-	return out
+	// Several label families share one name.
+	return slices.Compact(out)
 }

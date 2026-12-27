@@ -34,6 +34,7 @@ func (e *Engine) NodeDetailFromValues(ctx context.Context, v url.Values) (nodede
 	}
 	req.Start, req.End = AlignWindow(req.Start, req.End, e.endAlign)
 	req.LabelKeys = e.labelKeys
+	req.ApplicationSource = e.applicationSource
 	detail, err := build.ResolveNodeDetail(ctx, q, req)
 	if err != nil {
 		return nodedetail.Body{}, err

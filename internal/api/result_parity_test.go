@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/akira-core/kube-state-graph/internal/config"
+	"github.com/akira-core/kube-state-graph/pkg/build"
 	"github.com/akira-core/kube-state-graph/pkg/kubegraph"
 )
 
@@ -45,22 +47,39 @@ func TestBuildResult_MatchesTheHTTPBody(t *testing.T) {
 }
 
 // The node detail route and the engine method, both at their default alignment,
-// ask the same queries at the same instant and give byte-identical bodies.
+// ask the same queries at the same instant and give byte-identical bodies, under
+// either Application source.
 func TestNodeDetail_MatchesTheHTTPBody(t *testing.T) {
 	// Off the grid, so both must align the window the same way.
 	params := nodeDetailQuery(url.Values{"start": {"1700000012"}, "end": {"1700003612"}})
 
-	route := contendedNodeUpstream()
-	rec := serveNodeDetail(t, nodeDetailServer(t, route, nil), params)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	for _, tc := range []struct {
+		source  build.ApplicationSource
+		queries int
+		app     string
+	}{
+		// Twelve reads of figures and pods, and the controller reads by name:
+		// six of owners and annotations, two of labels.
+		{build.ApplicationSourceLabel, 20, "batch-jobs"},
+		{build.ApplicationSourceAnnotation, 18, "batch"},
+	} {
+		t.Run(string(tc.source), func(t *testing.T) {
+			route := contendedNodeUpstream()
+			server := nodeDetailServer(t, route, func(c *config.Config) { c.ApplicationSource = string(tc.source) })
+			rec := serveNodeDetail(t, server, params)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-	engine := contendedNodeUpstream()
-	res, err := kubegraph.NewRouted(newRouterOver(t, engine.querier(t)), kubegraph.Options{}).NodeDetailFromValues(t.Context(), params)
-	require.NoError(t, err)
-	require.NotEmpty(t, res.Pods, "a vacuous body would prove nothing")
-	body, err := json.Marshal(res)
-	require.NoError(t, err)
-	assert.Equal(t, rec.Body.String(), string(body))
-	assert.Len(t, route.queries(), 12)
-	assert.ElementsMatch(t, engine.queries(), route.queries())
+			engine := contendedNodeUpstream()
+			opts := kubegraph.Options{ApplicationSource: tc.source}
+			res, err := kubegraph.NewRouted(newRouterOver(t, engine.querier(t)), opts).NodeDetailFromValues(t.Context(), params)
+			require.NoError(t, err)
+			require.NotEmpty(t, res.Pods, "a vacuous body would prove nothing")
+			assert.Equal(t, tc.app, res.Pods[0].Application)
+			body, err := json.Marshal(res)
+			require.NoError(t, err)
+			assert.Equal(t, rec.Body.String(), string(body))
+			assert.Len(t, route.queries(), tc.queries)
+			assert.ElementsMatch(t, engine.queries(), route.queries())
+		})
+	}
 }

@@ -78,6 +78,10 @@ func (b *Builder) querierFor(sel promql.Selector) promql.Querier {
 // exactly as it was before request-scoped selectors existed, and every
 // filtered-build rule below stays inert.
 func (b *Builder) Build(ctx context.Context, window time.Duration, end time.Time, sel promql.Selector) (*graph.Graph, error) {
+	// Before the service-graph prefetch, so a bad source issues no query.
+	if err := b.opts.ApplicationSource.validate(); err != nil {
+		return nil, NewError(ReasonInvalidScope, err.Error(), nil)
+	}
 	filtered := sel.Active()
 	q := b.querierFor(sel)
 	ctx, span := tracer.Start(ctx, "kube-state-graph.build",
@@ -436,6 +440,9 @@ func (b *Builder) BuildStorageWith(ctx context.Context, window time.Duration, en
 // binds, so no query reaches a store of another zone and no series of another
 // zone or environment reaches the body.
 func (b *Builder) buildStorage(ctx context.Context, window time.Duration, end time.Time, sel promql.Selector, plan topologyPlan) (*graph.Graph, error) {
+	if err := b.opts.ApplicationSource.validate(); err != nil {
+		return nil, NewError(ReasonInvalidScope, err.Error(), nil)
+	}
 	plan, err := plan.prepare(window, b.opts.qosScopeBatchBytes(), b.opts.LabelKeys, sel)
 	if err != nil {
 		// The cap is a pure function of the root values and the byte budget, so

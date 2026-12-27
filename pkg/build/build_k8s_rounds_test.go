@@ -64,9 +64,10 @@ func TestBuildK8s_RoundsCarryTheDocumentedReads(t *testing.T) {
 		string(promql.QNodeInfo), string(promql.QNodeAddresses),
 		string(promql.QNodeLabels), string(promql.QNodeStatusCondition),
 	}
+	statefulSetFamilies := []string{string(promql.QStatefulSetAnnotations), string(promql.QStatefulSetLabels)}
 	// What r3 of a node root, and r2 of a pod root, carries: everything that
 	// depends on the root pods alone.
-	fanOut := slices.Concat(claimFamilies, nodeFamilies, []string{string(promql.QStatefulSetAnnotations)})
+	fanOut := slices.Concat(claimFamilies, nodeFamilies, statefulSetFamilies)
 	slices.Sort(fanOut)
 
 	t.Run("node root", func(t *testing.T) {
@@ -87,7 +88,7 @@ func TestBuildK8s_RoundsCarryTheDocumentedReads(t *testing.T) {
 		require.Len(t, b.Rounds, 2, "rounds: %v", b.Rounds)
 		assert.Equal(t, []string{alerts, podInfo, podOwner, bindings}, b.Rounds[0],
 			"r1: the seed still reads the bindings, and finds none")
-		nodesAndControllers := slices.Concat(nodeFamilies, []string{string(promql.QStatefulSetAnnotations)})
+		nodesAndControllers := slices.Concat(nodeFamilies, statefulSetFamilies)
 		slices.Sort(nodesAndControllers)
 		assert.Equal(t, nodesAndControllers, b.Rounds[1], "r2: no claim read at all, only nodes and controllers")
 	})

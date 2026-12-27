@@ -332,14 +332,14 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
   no QoS match — under the scoped read its gate means "at least one issued chunk
   returned series", so a build that issued none is silent). No signal for a
   missing ceiling — an SVM with no fixed-policy series is normal. Tests: `pkg/build/volumekey_test.go`, `pkg/build/qosscope_test.go`,
-  `pkg/build/netapp_test.go` (incl. the fan-out pin: 37 legs with no matched
-  volume, 43 with one), `pkg/build/build_storage_plan_test.go` (the storage
+  `pkg/build/netapp_test.go` (incl. the fan-out pin: 40 legs with no matched
+  volume, 46 with one), `pkg/build/build_storage_plan_test.go` (the storage
   plan's parity pin and its by-reference fan-out pin: 18 legs with nothing
-  named, growing per named pod/node/owner up to 38 with every controller kind
-  present and a matched volume; an `application=` root adds 6 / 6+1+2 / 6+2+6
+  named, growing per named pod/node/owner up to 41 with every controller kind
+  present and a matched volume; an `application=` root adds 9 / 9+1+2 / 9+2+6
   as in docs/upstream-metrics.md; per-kind seed and expansion counts are pinned by
   `TestBuildStorage_FanOutLegCount` and `TestBuildStorage_FanOutLegCount_Hub`, whose
-  `pvc` / `pv` rows pin 2 / 7 / 25 / 32 queries), `pkg/build/claimseed_test.go`,
+  `pvc` / `pv` rows pin 2 / 7 / 25 / 33 queries), `pkg/build/claimseed_test.go`,
   `pkg/build/podscope_test.go`,
   `pkg/build/appscope_test.go`, `pkg/build/nodescope_test.go`,
   `pkg/build/controllerscope_test.go`, `pkg/build/scopedread_test.go`,

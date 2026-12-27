@@ -11,9 +11,9 @@ import (
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
-// controllerTargets are the eight kube-state-metrics owner /
-// controller-annotation families a by-reference plan reads by reference, with
-// the slot each lands in. They are exactly promql.ControllerScopedQueries.
+// controllerTargets are the eleven kube-state-metrics owner,
+// controller-annotation and controller-label families a by-reference plan
+// reads by reference, with the slot each lands in. They are exactly promql.ControllerScopedQueries.
 func controllerTargets(v *topologyVectors) []scopedTarget {
 	return []scopedTarget{
 		{promql.QReplicaSetOwner, &v.ReplicaSetOwner},
@@ -24,6 +24,9 @@ func controllerTargets(v *topologyVectors) []scopedTarget {
 		{promql.QStatefulSetAnnotations, &v.StatefulSetAnnotations},
 		{promql.QDaemonSetAnnotations, &v.DaemonSetAnnotations},
 		{promql.QCronJobAnnotations, &v.CronJobAnnotations},
+		{promql.QDeploymentLabels, &v.DeploymentLabels},
+		{promql.QStatefulSetLabels, &v.StatefulSetLabels},
+		{promql.QCronJobLabels, &v.CronJobLabels},
 	}
 }
 
@@ -104,8 +107,8 @@ func cronJobScope(direct []string, jobOwner model.Vector) []string {
 	return sortedNames(names)
 }
 
-// readScopedControllers issues the eight controller-owner /
-// controller-annotation families restricted to the controller names the
+// readScopedControllers issues the eleven controller-owner,
+// controller-annotation and controller-label families restricted to the controller names the
 // loaded pods' resolved owners name, in two stages.
 //
 // Stage A scopes six families directly off the loaded pods' owner refs
@@ -113,11 +116,13 @@ func cronJobScope(direct []string, jobOwner model.Vector) []string {
 // the ReplicaSet names, kube_job_owner / kube_job_annotations on the Job
 // names, kube_statefulset_annotations on the StatefulSet names,
 // kube_daemonset_annotations on the DaemonSet names. Stage B, which waits for
-// stage A's whole sub-wave to return, scopes the two families whose names are
+// stage A's whole sub-wave to return, scopes the two annotation families whose names are
 // only known ONE HOP LATER: kube_deployment_annotations on
 // deploymentScope(direct Deployment owners, the now-landed
 // v.ReplicaSetOwner), and kube_cronjob_annotations on cronJobScope(direct
-// CronJob owners, the now-landed v.JobOwner).
+// CronJob owners, the now-landed v.JobOwner). Each label family is read in the
+// stage, and on the scope, of its annotation family; under the annotation
+// source none is.
 //
 // A kind no loaded pod is owned by — and, for stage B, a two-hop kind no
 // stage-A series resolved — issues no query for its families at all: the
@@ -150,19 +155,27 @@ func readScopedControllers(
 		{query: promql.QStatefulSetAnnotations, dst: &v.StatefulSetAnnotations, scope: byKind["StatefulSet"]},
 		{query: promql.QDaemonSetAnnotations, dst: &v.DaemonSetAnnotations, scope: byKind["DaemonSet"]},
 	}
+	labels := opts.ApplicationSource.readsLabels()
+	if labels {
+		stageA = append(stageA, scopedFamily{
+			query: promql.QStatefulSetLabels, dst: &v.StatefulSetLabels, scope: byKind["StatefulSet"],
+		})
+	}
 	if err := issueScopedFamilies(ctx, q, window, end, opts, sel, v, scopeMu, stageA); err != nil {
 		return err
 	}
 
+	deployments := deploymentScope(byKind["Deployment"], v.ReplicaSetOwner)
+	cronJobs := cronJobScope(byKind["CronJob"], v.JobOwner)
 	stageB := []scopedFamily{
-		{
-			query: promql.QDeploymentAnnotations, dst: &v.DeploymentAnnotations,
-			scope: deploymentScope(byKind["Deployment"], v.ReplicaSetOwner),
-		},
-		{
-			query: promql.QCronJobAnnotations, dst: &v.CronJobAnnotations,
-			scope: cronJobScope(byKind["CronJob"], v.JobOwner),
-		},
+		{query: promql.QDeploymentAnnotations, dst: &v.DeploymentAnnotations, scope: deployments},
+		{query: promql.QCronJobAnnotations, dst: &v.CronJobAnnotations, scope: cronJobs},
+	}
+	if labels {
+		stageB = append(stageB,
+			scopedFamily{query: promql.QDeploymentLabels, dst: &v.DeploymentLabels, scope: deployments},
+			scopedFamily{query: promql.QCronJobLabels, dst: &v.CronJobLabels, scope: cronJobs},
+		)
 	}
 	return issueScopedFamilies(ctx, q, window, end, opts, sel, v, scopeMu, stageB)
 }

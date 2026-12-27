@@ -143,7 +143,8 @@ func runBatchLockstep(t *testing.T, fx map[promql.Query]model.Vector, pairs []pr
 func TestResolveApplicationsByPair_Rounds(t *testing.T) {
 	pair := batchAppPairs("api-1")
 	controllerRound := []string{
-		string(promql.QDeploymentAnnotations), string(promql.QReplicaSetAnnotations), string(promql.QReplicaSetOwner),
+		string(promql.QDeploymentAnnotations), string(promql.QDeploymentLabels),
+		string(promql.QReplicaSetAnnotations), string(promql.QReplicaSetOwner),
 	}
 	tests := []struct {
 		name        string
@@ -176,7 +177,7 @@ func TestResolveApplicationsByPair_Rounds(t *testing.T) {
 				promql.QReplicaSetOwner:       {zoneRow("shop", "replicaset", "api-5f", "owner_kind", "Deployment", "owner_name", "backend")},
 				promql.QDeploymentAnnotations: {trackingRow("shop", "deployment", "backend", "backend-app")},
 			},
-			rounds:      [][]string{{string(promql.QPodOwner)}, controllerRound, {string(promql.QDeploymentAnnotations)}},
+			rounds:      [][]string{{string(promql.QPodOwner)}, controllerRound, {string(promql.QDeploymentAnnotations), string(promql.QDeploymentLabels)}},
 			deployments: [][]string{{"api"}, {"backend"}},
 			want:        map[promql.NamePair]string{pair[0]: "backend-app"},
 		},
@@ -187,6 +188,8 @@ func TestResolveApplicationsByPair_Rounds(t *testing.T) {
 			assert.Equal(t, tt.rounds, rounds)
 			assert.Equal(t, tt.deployments, fake.ScopeValues(promql.QDeploymentAnnotations, "deployment"),
 				"the guess reads the implied Deployment; the next round reads only what it missed")
+			assert.Equal(t, tt.deployments, fake.ScopeValues(promql.QDeploymentLabels, "deployment"),
+				"the labels ride the rounds of the annotations")
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -227,6 +230,7 @@ func TestResolveApplicationsByPair_FailsClosedPerFamily(t *testing.T) {
 		promql.QPodOwner, promql.QReplicaSetOwner, promql.QReplicaSetAnnotations,
 		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
 		promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations,
+		promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels,
 	}
 	for _, family := range families {
 		t.Run(string(family), func(t *testing.T) {
@@ -568,6 +572,7 @@ func TestResolvePodApplications_FixedKSMNamesThroughARouter(t *testing.T) {
 		promql.QPodOwner, promql.QReplicaSetOwner, promql.QReplicaSetAnnotations,
 		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
 		promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations,
+		promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels,
 	}
 	want := make([]string, 0, len(chain))
 	for _, q := range chain {
@@ -605,6 +610,7 @@ func TestResolvePodApplications_ThreeWayParity(t *testing.T) {
 	for name, fixture := range map[string]func() *labelStore{
 		"controller chain":                      podAppFixture,
 		"ReplicaSet with two Deployment owners": twoDeploymentOwnersFixture,
+		"labels that disagree with annotations": labelledFixture,
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := fixture()
@@ -695,4 +701,24 @@ func TestResolvePodApplications_IdenticalRequestsRenderIdenticalQueries(t *testi
 	first := issued()
 	require.NotEmpty(t, first)
 	assert.Equal(t, first, issued())
+}
+
+func TestResolvePodApplications_AnnotationSourceReadsNoLabel(t *testing.T) {
+	fx := fakeEstate(labelledFixture())
+	for source, want := range map[ApplicationSource]string{
+		"":                          "web-label",
+		ApplicationSourceLabel:      "web-label",
+		ApplicationSourceAnnotation: "shop-app",
+	} {
+		q := promqlfake.New(fx)
+		req := PodApplicationsRequest{
+			Cluster: "c1", AZ: "zone-a", Env: "prod", Pods: batchAppPairs("web-abc"),
+			At: podAppAt, Window: 5 * time.Minute, ApplicationSource: source,
+		}
+		got, err := ResolvePodApplications(t.Context(), q, req)
+		require.NoError(t, err)
+		assert.Equal(t, want, got[req.Pods[0]], "source %q", source)
+		asked := len(q.QueriesFor(promql.QDeploymentLabels))
+		assert.Equal(t, source != ApplicationSourceAnnotation, asked > 0, "source %q", source)
+	}
 }

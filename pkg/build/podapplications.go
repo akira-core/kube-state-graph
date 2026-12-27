@@ -36,18 +36,22 @@ type PodApplicationsRequest struct {
 	Window time.Duration
 	// LabelKeys names the az / env labels; the zero value means the defaults.
 	LabelKeys promql.LabelKeys
+	// ApplicationSource is as on Options; the zero value means label.
+	ApplicationSource ApplicationSource
 }
 
 // ResolvePodApplications resolves the ArgoCD Application of every requested pod
 // with the rules the graph build applies to every pod — controller owner
-// (ReplicaSet collapsed to its Deployment), that controller's tracking-id
-// annotation, and the Job → CronJob hop when the Job carries none of its own —
-// in one to three rounds of routed ksm instant queries whatever the pod count.
+// (ReplicaSet collapsed to its Deployment), that controller's instance label or,
+// failing that, its tracking-id annotation (the annotation alone under
+// ApplicationSourceAnnotation), and the Job → CronJob hop when the Job carries
+// none of its own — in one to three rounds of routed ksm instant queries whatever the pod count.
 //
 // The result maps each requested pod that resolves a non-empty Application to
 // it; a pod resolving none is absent. It is never nil on success. Any upstream
-// error fails the call with no partial result: a skipped kube_job_annotations
-// read could otherwise substitute the CronJob's Application for a Job's.
+// error fails the call with no partial result: a skipped read could otherwise
+// substitute an annotation for a label, or the CronJob's Application for a
+// Job's.
 //
 // When q is a promql.QuerierSource the zone is bound ONCE, so every round
 // reaches the same routing snapshot and only the request zone's ksm backends;
@@ -90,6 +94,7 @@ type podApplicationsPlan struct {
 // label keys, instant and window, pairs, then the two caps.
 func (r PodApplicationsRequest) prepare() (podApplicationsPlan, error) {
 	checks := []func() error{
+		r.ApplicationSource.validate,
 		r.validateIdentity,
 		func() error { return validateLabelKeyBinding(r.LabelKeys, "cluster", "namespace", "pod") },
 		r.validateInstant,
@@ -103,7 +108,7 @@ func (r PodApplicationsRequest) prepare() (podApplicationsPlan, error) {
 	p := podApplicationsPlan{
 		pairs: promql.SortedNamePairs(r.Pods),
 		sel:   promql.Selector{AZ: []string{r.AZ}, Env: []string{r.Env}, Cluster: []string{r.Cluster}},
-		opts:  Options{LabelKeys: r.LabelKeys},
+		opts:  Options{LabelKeys: r.LabelKeys, ApplicationSource: r.ApplicationSource},
 	}
 	if len(p.pairs) > maxPodRootPairs {
 		return podApplicationsPlan{}, fmt.Errorf("%w: %d distinct pods, above the %d bound",
@@ -189,7 +194,8 @@ func validateLabelKeyBinding(lk promql.LabelKeys, reserved ...string) error {
 // Round 1 reads kube_pod_owner by (namespace, pod) pair and drops cross pairs
 // before anything else is scoped from it, so an unrequested pod never widens a
 // controller read. Round 2 is the controller first stage, which also reads the
-// Deployment and CronJob annotations the ReplicaSet and Job names imply; round
+// Deployment and CronJob annotations and labels the ReplicaSet and Job names
+// imply; round
 // 3, the second stage, runs only for what that guess missed. The scoped engine
 // fails closed, so the index resolvers run with the Job annotations never
 // degraded.
@@ -206,7 +212,7 @@ func resolveApplicationsByPair(
 	var (
 		v    topologyVectors
 		mu   sync.Mutex
-		ctrl controllerReads
+		ctrl = controllerReads{readLabels: opts.ApplicationSource.readsLabels()}
 	)
 	owners := []pairRead{{query: promql.QPodOwner, label: promql.PodLabel, pairs: pairs, chunks: chunks}}
 	if err := issuePairReads(ctx, q, window, end, opts, sel, &v, &mu, owners); err != nil {

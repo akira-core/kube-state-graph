@@ -98,6 +98,10 @@ type NodePodUsageRequest struct {
 	// throttling, through four more range queries on the same grid. A failed
 	// one degrades: its series are left empty and the statuses say so.
 	ResolvePressure bool
+	// ApplicationSource is as on Options; the zero value means label. It
+	// matters only with ResolveApplications, but an unknown value is rejected
+	// either way.
+	ApplicationSource ApplicationSource
 }
 
 // UsagePoint is one evaluated step of a usage series.
@@ -316,7 +320,7 @@ func startApplicationWave(g *errgroup.Group, gctx context.Context, req NodePodUs
 func resolveNodeApplications(ctx context.Context, req NodePodUsageRequest, p nodeUsageParams, pairs []promql.NamePair) (apps map[promql.NamePair]string, err error) {
 	defer recoverScopedPanic(ctx, promql.QPodOwner, &err)
 	return resolveApplicationsByPair(ctx, p.apps, req.End.Sub(req.Start)+p.lookback, req.End,
-		Options{LabelKeys: req.LabelKeys}, nodeUsageSelector(req), pairs, nil)
+		Options{LabelKeys: req.LabelKeys, ApplicationSource: req.ApplicationSource}, nodeUsageSelector(req), pairs, nil)
 }
 
 // settleNodeApplications classifies the Application wave's outcome: a done
@@ -467,7 +471,7 @@ type nodeUsageParams struct {
 // The order is the design's: identity, label keys, range and step, minimum
 // lookback, series bound, then the point count and the span.
 func (r NodePodUsageRequest) validate() (nodeUsageParams, error) {
-	checks := []func() error{r.validateIdentity, r.validateLabelKeys, r.validateRange}
+	checks := []func() error{r.ApplicationSource.validate, r.validateIdentity, r.validateLabelKeys, r.validateRange}
 	for _, check := range checks {
 		if err := check(); err != nil {
 			return nodeUsageParams{}, fmt.Errorf("%w: %w", ErrInvalidNodePodUsageRequest, err)

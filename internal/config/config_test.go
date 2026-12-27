@@ -240,6 +240,34 @@ func TestParse_LabelKeysRejected(t *testing.T) {
 	}
 }
 
+// The Application source is label by default, set by env and then by flag,
+// and takes exactly the two documented values.
+func TestParse_ApplicationSource(t *testing.T) {
+	noEnv := func(string) (string, bool) { return "", false }
+	lookup := func(k string) (string, bool) {
+		return "annotation", k == "KSG_APPLICATION_SOURCE"
+	}
+
+	cfg, err := Parse(nil, noEnv)
+	require.NoError(t, err)
+	assert.Equal(t, "label", cfg.ApplicationSource)
+
+	cfg, err = Parse(nil, lookup)
+	require.NoError(t, err)
+	assert.Equal(t, "annotation", cfg.ApplicationSource)
+
+	cfg, err = Parse([]string{"--application-source=label"}, lookup)
+	require.NoError(t, err)
+	assert.Equal(t, "label", cfg.ApplicationSource, "flag overrides env")
+
+	for _, v := range []string{"both", "", "Label"} {
+		_, err = Parse([]string{"--application-source=" + v}, noEnv)
+		require.Error(t, err, "%q", v)
+		assert.Contains(t, err.Error(), "application-source")
+		assert.Contains(t, err.Error(), `"label" or "annotation"`)
+	}
+}
+
 // The application-metadata settings were removed. A flag stops startup as an
 // unknown one; a leftover variable is not read, so it changes nothing. The
 // variables hold values the old validation rejected, which proves it.

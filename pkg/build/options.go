@@ -29,6 +29,10 @@ type Options struct {
 	// dimensions are matched against. The zero value means the defaults
 	// (`az`, `env`); validation lives where the keys are configured.
 	LabelKeys promql.LabelKeys
+	// ApplicationSource chooses what a pod's ArgoCD Application is read from.
+	// The zero value means label, then annotation. An unknown value fails
+	// every build before its first query.
+	ApplicationSource ApplicationSource
 	// VolumeKey derives a claim's bound PersistentVolume name into the token
 	// matched against the STOCK Harvest `volume` label (the ONTAP FlexVol
 	// name), and decides how that token is compared. Nil (the zero value)

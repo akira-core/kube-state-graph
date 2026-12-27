@@ -91,6 +91,9 @@ type NodeDetailPod struct {
 	// known only from usage series.
 	UIDs        []string
 	HostNetwork bool
+	// Application is the pod's ArgoCD Application, empty when it has none or
+	// when it is not known, which FailedInputs then tells.
+	Application string
 	CPU         NodeDetailPodResource
 	Memory      NodeDetailPodResource
 	IO          NodeDetailPodResource

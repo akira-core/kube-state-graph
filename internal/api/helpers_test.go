@@ -142,8 +142,9 @@ func newServerWithMocksAndKeys(t *testing.T, q *promqlmocks.MockQuerier, ks *aut
 	// Mirror cmd/kube-state-graph's wiring so a test that rebinds a label key
 	// through Config exercises the same path production does.
 	builder := build.New(q, build.Options{
-		APITimeout: cfg.APITimeout,
-		LabelKeys:  promql.LabelKeys{AZ: cfg.AZLabel, Env: cfg.EnvLabel},
+		APITimeout:        cfg.APITimeout,
+		LabelKeys:         promql.LabelKeys{AZ: cfg.AZLabel, Env: cfg.EnvLabel},
+		ApplicationSource: build.ApplicationSource(cfg.ApplicationSource),
 	}, metrics, clock.System{})
 	return New(cfg, builder, q, newRouterOver(t, q), metrics, logger, ks, clock.System{})
 }

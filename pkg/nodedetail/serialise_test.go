@@ -56,8 +56,9 @@ func TestSerialise_Figures(t *testing.T) {
 		CPU: node,
 		Pods: []build.NodeDetailPod{{
 			Namespace: "a", Name: "x", UIDs: []string{"u1", "u2"}, HostNetwork: true,
-			CPU:        pod,
-			Containers: []build.NodeDetailContainer{{Name: "app", CPU: psi}},
+			Application: "web-prod",
+			CPU:         pod,
+			Containers:  []build.NodeDetailContainer{{Name: "app", CPU: psi}},
 		}},
 		FailedInputs: []string{"capacity"},
 	})
@@ -72,7 +73,7 @@ func TestSerialise_Figures(t *testing.T) {
 				"capacity":67108900000,"utilization_under_pressure":`+n+`,"unattributed_share":0},
 			"memory":{},"io":{}},
 		"pod_psi_status":"","container_psi_status":"","waiting_threshold":0.1,
-		"pods":[{"namespace":"a","name":"x","uids":["u1","u2"],"host_network":true,
+		"pods":[{"namespace":"a","name":"x","uids":["u1","u2"],"host_network":true,"application":"web-prod",
 			"cpu":{"psi":`+psj+`,"usage":`+n+`,"usage_under_pressure":`+n+`,"share":`+n+`,
 				"throttled_under_pressure":`+n+`,"other_waiting_pods":0},
 			"memory":{},"io":{},

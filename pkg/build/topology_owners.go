@@ -163,15 +163,32 @@ func resolvePodContainers(vec model.Vector, mc *clusterResolver) map[podNameKey]
 // already produces per pod, so the pod → Application join is a single lookup.
 type controllerKey struct{ cluster, namespace, kind, name string }
 
-// controllerAnnotationFamily binds one owner kind to the kube-state-metrics
-// annotation family that describes it and to that family's resource-identity
-// label. The Job family's identity label is `job_name`, NOT `job` —
-// kube-state-metrics avoids Prometheus' reserved `job` target label.
-type controllerAnnotationFamily struct {
+// controllerFamily binds one owner kind to a kube-state-metrics family that
+// describes it and to that family's resource-identity label. The Job family's
+// identity label is `job_name`, NOT `job` — kube-state-metrics avoids
+// Prometheus' reserved `job` target label.
+type controllerFamily struct {
 	kind      string
 	query     promql.Query
 	nameLabel model.LabelName
 	vec       func(topologyVectors) model.Vector
+}
+
+// keyOf reads the controller a series of this family describes, tallying a
+// missing cluster label under the family's own query.
+func (f controllerFamily) keyOf(mc *clusterResolver) func(model.Metric) (controllerKey, bool) {
+	return func(m model.Metric) (controllerKey, bool) {
+		name := string(m[f.nameLabel])
+		if name == "" {
+			return controllerKey{}, false
+		}
+		return controllerKey{
+			cluster:   mc.bucket(f.query, m),
+			namespace: string(m["namespace"]),
+			kind:      f.kind,
+			name:      name,
+		}, true
+	}
 }
 
 // controllerAnnotationFamilies is the complete set of pod controller kinds a
@@ -180,7 +197,7 @@ type controllerAnnotationFamily struct {
 // Node (static / mirror pods), or any CRD controller such as argo-rollouts
 // Rollout or OpenKruise CloneSet — resolves no Application, keeps the pod's
 // owner attribute, and never fails the build.
-var controllerAnnotationFamilies = []controllerAnnotationFamily{
+var controllerAnnotationFamilies = []controllerFamily{
 	{"Deployment", promql.QDeploymentAnnotations, "deployment", func(v topologyVectors) model.Vector { return v.DeploymentAnnotations }},
 	{"StatefulSet", promql.QStatefulSetAnnotations, "statefulset", func(v topologyVectors) model.Vector { return v.StatefulSetAnnotations }},
 	{"DaemonSet", promql.QDaemonSetAnnotations, "daemonset", func(v topologyVectors) model.Vector { return v.DaemonSetAnnotations }},
@@ -189,38 +206,58 @@ var controllerAnnotationFamilies = []controllerAnnotationFamily{
 	{"CronJob", promql.QCronJobAnnotations, "cronjob", func(v topologyVectors) model.Vector { return v.CronJobAnnotations }},
 }
 
+// controllerLabelFamilies are the kinds whose app.kubernetes.io/instance label
+// is read. It takes precedence over the same controller's annotation.
+var controllerLabelFamilies = []controllerFamily{
+	{"Deployment", promql.QDeploymentLabels, "deployment", func(v topologyVectors) model.Vector { return v.DeploymentLabels }},
+	{"StatefulSet", promql.QStatefulSetLabels, "statefulset", func(v topologyVectors) model.Vector { return v.StatefulSetLabels }},
+	{"CronJob", promql.QCronJobLabels, "cronjob", func(v topologyVectors) model.Vector { return v.CronJobLabels }},
+}
+
 // resolveControllerApplications builds the (cluster, namespace, kind, name) →
-// ArgoCD Application index from the six controller-annotation families. Each
-// family goes through the SAME generic resolveApplications the service and PVC
-// resolvers use — same tracking-id label, same segment-before-":" parse, same
-// lexically-smallest-raw tie-break, same drop-when-the-Application-would-be-
-// empty rule — with a keyOf that stamps the family's constant owner kind.
+// ArgoCD Application index. For each controller the instance label decides,
+// else the tracking-id annotation; the two are resolved apart, never pooled
+// into one lexical pick.
 //
-// The six results are merged into one map. Their key spaces are disjoint by
-// construction (the kind component differs), so the merge needs no cross-family
-// tie-break and is independent of iteration order (determinism).
+// The annotation families go through the SAME generic resolveApplications the
+// service and PVC resolvers use — same tracking-id label, same
+// segment-before-":" parse, same lexically-smallest-raw tie-break, same
+// drop-when-the-Application-would-be-empty rule. Key spaces of different kinds
+// are disjoint, so the order within one source does not matter.
 //
 // OPTIONAL: every family is empty unless the operator allowlisted the
-// annotation, which is the stock kube-state-metrics state. An empty input
-// yields an empty index and no pod resolves an Application.
+// annotation or label, which is the stock kube-state-metrics state. An empty
+// input yields an empty index and no pod resolves an Application.
 func resolveControllerApplications(v topologyVectors, mc *clusterResolver) map[controllerKey]string {
 	out := map[controllerKey]string{}
 	for _, f := range controllerAnnotationFamilies {
-		apps := resolveApplications(f.vec(v), argoTrackingIDLabel,
-			func(m model.Metric) (controllerKey, bool) {
-				name := string(m[f.nameLabel])
-				if name == "" {
-					return controllerKey{}, false
-				}
-				return controllerKey{
-					cluster:   mc.bucket(f.query, m),
-					namespace: string(m["namespace"]),
-					kind:      f.kind,
-					name:      name,
-				}, true
-			})
-		// Key spaces are disjoint by kind, so a plain copy is order-free.
-		maps.Copy(out, apps)
+		maps.Copy(out, resolveApplications(f.vec(v), argoTrackingIDLabel, f.keyOf(mc)))
+	}
+	// Labels are copied last so they replace the annotation's answer.
+	for _, f := range controllerLabelFamilies {
+		maps.Copy(out, resolveInstanceLabels(f.vec(v), f.keyOf(mc)))
+	}
+	return out
+}
+
+// resolveInstanceLabels builds a key → Application index from the instance
+// label. The value is the Application as it stands, so it is not parsed; among
+// several the lexically-smallest wins.
+func resolveInstanceLabels[K comparable](vec model.Vector, keyOf func(model.Metric) (K, bool)) map[K]string {
+	out := make(map[K]string, len(vec))
+	for _, s := range vec {
+		app := string(s.Metric[promql.InstanceLabel])
+		// Filter before keyOf, which tallies missing-cluster samples.
+		if app == "" {
+			continue
+		}
+		key, ok := keyOf(s.Metric)
+		if !ok {
+			continue
+		}
+		if best := out[key]; best == "" || app < best {
+			out[key] = app
+		}
 	}
 	return out
 }
@@ -268,9 +305,9 @@ func resolveJobCronJobOwners(vec model.Vector, mc *clusterResolver) map[jobKey]s
 
 // resolvePodApplications builds the (cluster, namespace, pod) → ArgoCD
 // Application index by joining each pod's already-resolved controller owner to
-// the controller-annotation index. ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
+// the controller index. ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
 // applies, never on the pods a controller spawns, so the controller is the
-// only annotation source — no pod-level label is read.
+// only source — no pod-level label is read.
 //
 // Because the controller-owner ReplicaSet skip has already collapsed a
 // ReplicaSet owner to its Deployment, the Deployment case needs no extra hop.
@@ -326,8 +363,7 @@ type ownerAppSource interface {
 
 // resolveOwnerApplication is the ONE statement of how a pod's (already
 // ReplicaSet-collapsed) controller owner resolves an Application: the
-// controller's own annotation first, then — for a Job only — its owning
-// CronJob's. It returns "" when nothing resolves.
+// controller's own first, then — for a Job only — its owning CronJob's. It returns "" when nothing resolves.
 func resolveOwnerApplication[S ownerAppSource](ctx context.Context, src S, kind, name string) (string, error) {
 	app, ok, err := src.controllerApp(ctx, kind, name)
 	if err != nil || ok || kind != "Job" {
