@@ -1,0 +1,228 @@
+{
+  "apiVersion": "v1",
+  "node": {
+    "cluster": "zone-a-prod-c1",
+    "name": "worker-1",
+    "psi_status": "available",
+    "cpu": {
+      "psi": {
+        "waiting": 0.128,
+        "waiting_peak": 0.6
+      },
+      "usage": 7.9,
+      "usage_under_pressure": 14.9063,
+      "capacity": 16,
+      "utilization_under_pressure": 0.931641,
+      "unattributed_share": 0.0377358
+    },
+    "memory": {
+      "psi": {
+        "waiting": 0,
+        "waiting_peak": 0,
+        "stalled": 0
+      },
+      "usage": 12884900000,
+      "capacity": 68719500000
+    },
+    "io": {
+      "psi": {
+        "waiting": 0.05,
+        "waiting_peak": 0.05,
+        "stalled": 0.02
+      }
+    }
+  },
+  "pod_psi_status": "available",
+  "container_psi_status": "available",
+  "waiting_threshold": 0.1,
+  "pods": [
+    {
+      "namespace": "batch",
+      "name": "hog",
+      "uids": [
+        "uid-hog"
+      ],
+      "host_network": false,
+      "cpu": {
+        "psi": {
+          "waiting": 0.02,
+          "waiting_under_pressure": 0.02,
+          "stalled": 0,
+          "stalled_under_pressure": 0
+        },
+        "usage": 3.4,
+        "usage_under_pressure": 12.25,
+        "share": 0.821803,
+        "throttled_under_pressure": 0.01,
+        "other_waiting_pods": 2
+      },
+      "memory": {
+        "psi": {
+          "waiting": 0,
+          "stalled": 0
+        },
+        "usage": 8589930000
+      },
+      "io": {
+        "psi": {
+          "waiting": 0.02,
+          "waiting_under_pressure": 0.02,
+          "stalled": 0.01,
+          "stalled_under_pressure": 0.01
+        },
+        "other_waiting_pods": 1
+      },
+      "containers": [
+        {
+          "name": "main",
+          "cpu": {
+            "psi": {
+              "waiting": 0.02,
+              "waiting_under_pressure": 0.02,
+              "stalled": 0,
+              "stalled_under_pressure": 0
+            }
+          },
+          "memory": {
+            "psi": {
+              "waiting": 0,
+              "stalled": 0
+            }
+          },
+          "io": {
+            "psi": {
+              "waiting": 0.02,
+              "waiting_under_pressure": 0.02,
+              "stalled": 0.01,
+              "stalled_under_pressure": 0.01
+            }
+          }
+        }
+      ]
+    },
+    {
+      "namespace": "shop",
+      "name": "api",
+      "uids": [
+        "uid-api"
+      ],
+      "host_network": false,
+      "cpu": {
+        "psi": {
+          "waiting": 0.088,
+          "waiting_under_pressure": 0.375625,
+          "stalled": 0.02,
+          "stalled_under_pressure": 0.1
+        },
+        "usage": 0.5,
+        "usage_under_pressure": 0.5,
+        "share": 0.033543,
+        "other_waiting_pods": 1
+      },
+      "memory": {
+        "psi": {
+          "waiting": 0,
+          "stalled": 0
+        },
+        "usage": 2147480000
+      },
+      "io": {
+        "psi": {
+          "waiting": 0.2,
+          "waiting_under_pressure": 0.2,
+          "stalled": 0.1,
+          "stalled_under_pressure": 0.1
+        },
+        "other_waiting_pods": 0
+      }
+    },
+    {
+      "namespace": "shop",
+      "name": "web",
+      "uids": [
+        "uid-web"
+      ],
+      "host_network": false,
+      "cpu": {
+        "psi": {
+          "waiting": 0.128,
+          "waiting_under_pressure": 0.563125,
+          "stalled": 0.04,
+          "stalled_under_pressure": 0.2
+        },
+        "usage": 2.7,
+        "usage_under_pressure": 1.59375,
+        "share": 0.106918,
+        "other_waiting_pods": 1
+      },
+      "memory": {
+        "psi": {
+          "waiting": 0,
+          "stalled": 0
+        },
+        "usage": 1073740000
+      },
+      "io": {
+        "psi": {
+          "waiting": 0.01,
+          "waiting_under_pressure": 0.01,
+          "stalled": 0,
+          "stalled_under_pressure": 0
+        },
+        "other_waiting_pods": 1
+      },
+      "containers": [
+        {
+          "name": "app",
+          "cpu": {
+            "psi": {
+              "waiting": 0.12,
+              "waiting_under_pressure": 0.546875,
+              "stalled": 0.04,
+              "stalled_under_pressure": 0.2
+            }
+          },
+          "memory": {
+            "psi": {
+              "waiting": 0,
+              "stalled": 0
+            }
+          },
+          "io": {
+            "psi": {
+              "waiting": 0.01,
+              "waiting_under_pressure": 0.01,
+              "stalled": 0,
+              "stalled_under_pressure": 0
+            }
+          }
+        },
+        {
+          "name": "sidecar",
+          "cpu": {
+            "psi": {
+              "waiting": 0.01,
+              "waiting_under_pressure": 0.01,
+              "stalled": 0,
+              "stalled_under_pressure": 0
+            }
+          },
+          "memory": {
+            "psi": {
+              "waiting": 0,
+              "stalled": 0
+            }
+          },
+          "io": {
+            "psi": {
+              "waiting": 0,
+              "waiting_under_pressure": 0,
+              "stalled": 0,
+              "stalled_under_pressure": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

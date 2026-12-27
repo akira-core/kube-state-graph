@@ -394,6 +394,7 @@ type apiOptions struct {
 	routeResolver       build.RouteResolver
 	routeResolveTimeout time.Duration
 	queries             *queryLog
+	nodeDetail          build.NodeDetailQuerier
 }
 
 // queryLog records every upstream query a wrapped querier issued.
@@ -441,6 +442,12 @@ func (l *queryLog) harvestQueries() []loggedQuery {
 
 // WithQueryLog records the queries the in-process server issues.
 func WithQueryLog(l *queryLog) APIOption { return func(o *apiOptions) { o.queries = l } }
+
+// WithNodeDetailQuerier serves the node detail route from q instead of the
+// server's own uncached router.
+func WithNodeDetailQuerier(q build.NodeDetailQuerier) APIOption {
+	return func(o *apiOptions) { o.nodeDetail = q }
+}
 
 // WithClock pins the server's Clock dependency. nil falls back to clock.System.
 func WithClock(clk clock.Clock) APIOption { return func(o *apiOptions) { o.clk = clk } }
@@ -501,7 +508,18 @@ func (s *VMSuite) StartAPIServer(configure func(*config.Config), opts ...APIOpti
 		RouteResolveTimeout: o.routeResolveTimeout,
 		LabelKeys:           promql.LabelKeys{AZ: cfg.AZLabel, Env: cfg.EnvLabel},
 	}, metrics, o.clk)
-	srv := api.New(cfg, builder, prom, metrics, logger, ks, o.clk)
+	// The node detail route needs a router; this one sends every family to the
+	// same client, uncached like the graph routes of this server.
+	table, err := promql.SingleBackendTable(cfg.PromURL, "", "")
+	s.Require().NoError(err)
+	router, err := promql.NewRouter(table, metrics,
+		func(promql.Backend) (promql.Querier, error) { return prom, nil }, promql.WithQueryCache(0, 0))
+	s.Require().NoError(err)
+	var nodeDetail build.NodeDetailQuerier = router
+	if o.nodeDetail != nil {
+		nodeDetail = o.nodeDetail
+	}
+	srv := api.New(cfg, builder, prom, nodeDetail, metrics, logger, ks, o.clk)
 
 	httpSrv := httptest.NewServer(srv.Handler())
 	s.T().Cleanup(httpSrv.Close)

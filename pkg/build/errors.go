@@ -27,6 +27,14 @@ const (
 	// The builder never returns it: the API layer's admission control does, so
 	// the reason / status mapping stays in one table (503 overloaded).
 	ReasonOverloaded Reason = "overloaded"
+	// ReasonNodeNotObserved marks a node detail for a node no series names.
+	ReasonNodeNotObserved Reason = "node_not_observed"
+	// ReasonNoUsageSeries marks a node detail whose pods kube-state-metrics
+	// lists while no cAdvisor usage series matched them.
+	ReasonNoUsageSeries Reason = "no_usage_series"
+	// ReasonTooManySeries marks a node detail over its series bound. It is a
+	// client condition: a shorter window helps.
+	ReasonTooManySeries Reason = "too_many_series"
 )
 
 // OverloadedMessage is the client-facing text for ReasonOverloaded.

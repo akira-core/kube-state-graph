@@ -503,6 +503,19 @@ func TestQueryLabels_ResultBound(t *testing.T) {
 		assert.Nil(t, got)
 	})
 
+	t.Run("over bound is testable and keeps its message", func(t *testing.T) {
+		fakes := fakesFor(tbl)
+		fakes["zone-a"].vec = model.Vector{
+			sample("kube_pod_info", map[string]string{"pod": "a"}, 1),
+			sample("kube_pod_info", map[string]string{"pod": "b"}, 1),
+		}
+		q := labelQueryAt(FamilyKSM, "kube_pod_info")
+		q.Limit = 1
+		_, err := routerForTable(t, tbl, fakes).QueryLabels(t.Context(), q)
+		require.ErrorIs(t, err, ErrLabelQueryLimit)
+		assert.EqualError(t, err, "prom label query: result count 2 exceeds limit 1")
+	})
+
 	t.Run("caller-raised bound succeeds", func(t *testing.T) {
 		fakes := fakesFor(tbl)
 		fakes["zone-a"].vec = model.Vector{

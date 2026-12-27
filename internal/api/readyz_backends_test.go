@@ -62,7 +62,7 @@ func newRoutedServer(t *testing.T, fakes map[string]probeFake, names ...string) 
 	logger := observability.NewLogger("error")
 	metrics := observability.NewMetrics()
 	builder := build.New(r, build.Options{APITimeout: cfg.APITimeout}, metrics, clock.System{})
-	return New(cfg, builder, r, metrics, logger, auth.NewKeySet(), clock.System{})
+	return New(cfg, builder, r, r, metrics, logger, auth.NewKeySet(), clock.System{})
 }
 
 func getReadyz(t *testing.T, s *Server) (int, string) {

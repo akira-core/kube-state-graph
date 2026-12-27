@@ -29,10 +29,13 @@ type Server struct {
 	cfg     config.Config
 	builder *build.Builder
 	prom    promql.Querier
-	metrics *observability.Metrics
-	logger  *slog.Logger
-	keys    auth.Validator
-	clk     clock.Clock
+	// nodeDetail is the routed seam of /v1/node-detail, which builds no graph
+	// and so does not go through builder.
+	nodeDetail build.NodeDetailQuerier
+	metrics    *observability.Metrics
+	logger     *slog.Logger
+	keys       auth.Validator
+	clk        clock.Clock
 	// slots is the --max-inflight-builds semaphore shared by every handler the
 	// server builds; nil when the bound is disabled.
 	slots chan struct{}
@@ -40,7 +43,7 @@ type Server struct {
 
 // New wires up a Server. keys may be nil to run with API-key authentication
 // disabled. clk may be nil; nil falls back to clock.System.
-func New(cfg config.Config, builder *build.Builder, prom promql.Querier, m *observability.Metrics, logger *slog.Logger, keys auth.Validator, clk clock.Clock) *Server {
+func New(cfg config.Config, builder *build.Builder, prom promql.Querier, nodeDetail build.NodeDetailQuerier, m *observability.Metrics, logger *slog.Logger, keys auth.Validator, clk clock.Clock) *Server {
 	if clk == nil {
 		clk = clock.System{}
 	}
@@ -52,14 +55,15 @@ func New(cfg config.Config, builder *build.Builder, prom promql.Querier, m *obse
 		slots = make(chan struct{}, cfg.MaxInflightBuilds)
 	}
 	return &Server{
-		cfg:     cfg,
-		builder: builder,
-		prom:    prom,
-		metrics: m,
-		logger:  logger,
-		keys:    keys,
-		clk:     clk,
-		slots:   slots,
+		cfg:        cfg,
+		builder:    builder,
+		prom:       prom,
+		nodeDetail: nodeDetail,
+		metrics:    m,
+		logger:     logger,
+		keys:       keys,
+		clk:        clk,
+		slots:      slots,
 	}
 }
 
@@ -86,6 +90,7 @@ func (s *Server) Handler() http.Handler {
 	v1.GET("/graph", s.handleGraph)
 	v1.GET("/storage-graph", s.handleStorageGraph)
 	v1.GET("/k8s-graph", s.handleK8sGraph)
+	v1.GET("/node-detail", s.handleNodeDetail)
 
 	r.GET("/livez", s.handleLivez)
 	r.GET("/readyz", s.handleReadyz)

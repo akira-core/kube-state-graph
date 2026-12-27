@@ -80,8 +80,8 @@ Every query belongs to exactly one family. The mapping is hardcoded
 
 | Family | Series | Routed by zone? |
 |---|---|---|
-| `ksm` | every `kube_*` kube-state-metrics series — pod, node, claim, Service, EndpointSlice, owner, controller-annotation | yes |
-| `kubelet` | `kubelet_volume_stats_used_bytes`, `kubelet_volume_stats_capacity_bytes`; and the eight cAdvisor usage queries of the node pod usage lookup (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_network_{receive,transmit}_bytes_total`, `node_root_{cpu_usage,memory_working_set,network_receive,network_transmit}`), which no graph build issues | yes |
+| `ksm` | every `kube_*` kube-state-metrics series — pod, node, claim, Service, EndpointSlice, owner, controller-annotation; and `node_detail_capacity` | yes |
+| `kubelet` | `kubelet_volume_stats_used_bytes`, `kubelet_volume_stats_capacity_bytes`; and the eight cAdvisor usage queries of the node pod usage lookup (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_network_{receive,transmit}_bytes_total`, `node_root_{cpu_usage,memory_working_set,network_receive,network_transmit}`); its four [pressure queries](#range-query); and ten of the [node detail queries](#node-detail-query). These read cAdvisor and node_exporter series, and no graph build issues them | yes |
 | `harvest` | every NetApp Harvest series: `volume_labels`, the six `qos_*` families, the two `qos_policy_fixed_max_throughput_*`, `aggr_new_status`, `aggr_space_used`, `aggr_space_total`, `node_new_status`, `node_labels`, `node_cpu_busy`, `node_total_ops`, `node_total_latency`, `node_total_data` | yes — **without a matcher** |
 | `servicegraph` | the three `traces_service_graph_*` series | **no** |
 | `probe` | the `count(up)` store-health probe | **no** |
@@ -150,11 +150,18 @@ timestamp, so the copy with the GREATER value wins instead (HA vmalert writing
 to two stores must report the later sample, not the first store's). The
 maximum is just as order-free.
 
-A **range** query (the node pod usage lookup's only path, see
+A **range** query (the node pod usage lookup's series path, see
 [Range query](#range-query)) merges the same way: streams are concatenated in
 ascending backend order and a stream whose label set, `__name__` ignored, was
 already contributed is dropped, so the first backend's stream wins. A duplicate
 whose points differ is counted and logged at `DEBUG`.
+
+The `kubelet` queries of the [node detail](#node-detail-query) are **not merged**:
+the first backend in name order that returned any row supplies the whole answer.
+Their rows are sums beside the number of steps or the weight they are divided by.
+Two stores that cover different parts of the window would each contribute rows,
+and a sum of one over the count of the other can read as 50 cores on a 16-core
+node. Such a query still asks every selected backend and fails when one fails.
 
 ## Failure handling
 
@@ -165,7 +172,9 @@ claims and aggregates, and the response is a plausible, smaller, **wrong** graph
 
 Legs the builder already treats as optional (the Harvest and kubelet families,
 `kube_replicaset_annotations`, `kube_job_annotations`) keep degrading exactly as
-they do for any upstream error: that leg is dropped, the build continues.
+they do for any upstream error: that leg is dropped, the build continues. The
+[node detail](#node-detail-query) and the node pod usage
+[pressure opt-in](#node-pod-usage) have their own lists of what may fail.
 
 `/readyz` probes **every** backend concurrently within the one `--api-timeout`
 budget and returns 503 unless all of them answer. Its body names the backends
@@ -486,7 +495,7 @@ Other rules:
 - A filter whose key equals the configured `az` label key is rejected **when `AZ` is also set** (two matchers on one label). With `AZ` empty the filter is the escape hatch for a family that does not route by zone.
 - The result is one `map[string]string` per matched series — label sets only, no sample values — sorted as a pure function of those maps. The reserved `__name__` label is stripped, and the result is de-duplicated by the STRIPPED label set (the vector merge keys on `__name__` too, and whether an upstream preserves it through a rolling function varies by engine).
 - Every caller-supplied string that reaches the query is validated first: the metric name against the Prometheus metric-name grammar, every filter key and the configured `az` label key against the label-name grammar, and the `az` value and every filter value for control characters, invalid UTF-8 and a length cap (`promql.MaxLabelQueryValueLen`). A rejected request issues no upstream call.
-- The result is bounded (`LabelQuery.Limit`, default `promql.DefaultLabelQueryLimit`). Exceeding it is an error naming the bound and the observed count, never a truncation.
+- The result is bounded (`LabelQuery.Limit`, default `promql.DefaultLabelQueryLimit`). Exceeding it is an error naming the bound and the observed count, never a truncation; it wraps `promql.ErrLabelQueryLimit`.
 - A family **no backend serves** is an error naming the family (unlike the server's optional `alerts` leg, which is Debug-empty). A requested zone no backend covers stays empty-plus-Warn. A backend error fails the call naming that backend.
 
 #### Pod ArgoCD Application
@@ -609,9 +618,11 @@ rather than a quiet fallback.
 ### Range query
 
 `Router.QueryRange` is the routed range path (`/api/v1/query_range`). It accepts
-only the eight node usage queries; any other query, an empty node, a lookback
-that is not a whole number of seconds (at least 1s) or an invalid range is
-refused before any upstream call. A
+only the eight node usage queries and the four pressure queries
+(`node_usage_{cpu,memory,io}_pressure`, `node_usage_cpu_throttling`); any other
+query, a node detail query included, an empty node, a lookback that is not a
+whole number of seconds (at least 1s) or an invalid range is refused before any
+upstream call. A
 `promql.RangeQuery` carries the query, its lookback (`Window`), the label keys,
 the `Selector` (whose `az` picks the backends), the node and a
 `promql.Range{Start, End, Step}`, all passed through unchanged. Backend
@@ -645,14 +656,24 @@ usage, err := build.ResolveNodePodUsage(ctx, router, build.NodePodUsageRequest{
 ```
 
 It issues one `kube_pod_info` label query over `(start - lookback, end]` and the
-eight range queries concurrently; any failure fails the call. Every argument is
+eight range queries concurrently; a failure of any of these fails the call. Every argument is
 validated before any query (`build.ErrInvalidNodePodUsageRequest`): `start` and
 `end` must sit on the step grid, a series spans at most
 `build.MaxNodeUsagePoints` (11000) points, `MinLookback` is `0` (default 2m) or
 1s to 1h, and `MaxSeries` is `0` (default 1000) or 1 to 10000. A node nothing
 names is `build.ErrNodeNotObserved`; pods listed with no CPU or memory series
 is `build.ErrNoUsageSeries`. The series and their labelling prerequisites are in
-[`upstream-metrics.md`](upstream-metrics.md#cadvisor-node-pod-usage-lookup-only).
+[`upstream-metrics.md`](upstream-metrics.md#cadvisor-and-node_exporter).
+
+Set `ResolvePressure: true` to also read pressure (PSI) series for the node and
+each pod, and each pod's CPU throttling. It adds exactly four range queries on
+the same grid and needs no `promql.Querier` or label-key rule. The result gains
+`NodePodUsage.NodePressure`, `NodePodUsage.PodPressureStatus` and
+`PodUsage.Pressure`. An upstream error on one of the four keeps the usage result,
+sets the status to `failed` and logs a Warn naming the query; a done context
+still fails the request. With the opt-in off the queries, the result and the
+failures are those of a request without it. The series and statuses are in
+[`upstream-metrics.md`](upstream-metrics.md#pressure-series-opt-in).
 
 Set `ResolveApplications: true` to also fill each pod's `PodUsage.Application`
 with its ArgoCD Application, resolved as
@@ -682,7 +703,58 @@ with its ArgoCD Application, resolved as
 - **Usage-only pods.** A pod only cAdvisor names (no `kube_pod_info` row in the
   window) gets no Application and no query names it.
 
-With the opt-in off no instant query is issued.
+With the Application opt-in off no instant query is issued.
+
+### Node detail query
+
+`Router.QueryNodeDetail` is the routed instant path of the node summary. It takes
+a `promql.NodeDetailQuery`: the query, the evaluation instant (`At`), the
+`Window`, the `Step` and `Lookback`, the label keys, the `Selector` (whose `az`
+picks the backends) and one `Node`. It accepts only these eleven queries:
+
+| Query | Family | Failure in `ResolveNodeDetail` | Result, told apart by a `signal` label |
+|---|---|---|---|
+| `node_detail_pod_cpu` | `kubelet` | fails the lookup | a sum per pod, and the number of counted steps |
+| `node_detail_pod_memory` | `kubelet` | fails the lookup | a sum per pod, and the number of counted steps |
+| `node_detail_node_usage` | `kubelet` | fails the lookup | node CPU and memory sums, and the number of counted steps |
+| `node_detail_node_pressure` | `kubelet` | degrades | five node means, three peaks |
+| `node_detail_pod_pressure` | `kubelet` | degrades | six sums per pod, the number of counted steps, the highest raw CPU waiting counter |
+| `node_detail_container_pressure` | `kubelet` | degrades | six sums per container, the number of counted steps, the highest raw CPU waiting counter |
+| `node_detail_container_under_pressure` | `kubelet` | degrades | six weighted sums per container, a weight per resource |
+| `node_detail_cpu_under_pressure` | `kubelet` | degrades | weighted pod usage, waiting, stalled and throttling; node usage; weight |
+| `node_detail_memory_under_pressure` | `kubelet` | degrades | weighted pod usage, waiting and stalled; node usage; weight |
+| `node_detail_io_under_pressure` | `kubelet` | degrades | weighted pod waiting and stalled; weight |
+| `node_detail_capacity` | `ksm` | degrades | one series per resource (`resource` label) |
+
+Any other query, an empty node, a zero `At`, a window, step or lookback that is
+not a whole number of seconds (at least 1s), or a window shorter than the step is
+refused before any upstream call. Each query renders its matchers as `az`, `env`,
+`cluster` and `node`, and never a namespace. It is an instant query, so the
+result cache, coalescing, the per-store slot and the fail-closed fan-out apply.
+Only the capacity query is merged like any other; each `kubelet` one takes
+[one store's answer whole](#fan-out-and-merge). The returned vector may be shared with the cache: do not modify
+it. An `az` no backend declares returns no rows and logs a Warn, which the route
+answers with 404 `node_not_observed`.
+
+**node_exporter and cAdvisor share a store.** `node_pressure_*` series are looked
+up in the stores serving `kubelet`, so an existing routing file needs no edit.
+The figures under pressure multiply the two sources inside one query, evaluated
+by one store: a zone that splits them over two `kubelet` stores loses every such
+figure, with a Warn, while the other figures are still answered. Stores that share
+a zone should hold the same `kubelet` series for a node: the store that answers
+one query is chosen for that query alone, by name. Each figure is then right for
+the store it came from, but two figures may describe different parts of the
+window, and a figure under pressure whose series only another store holds is
+unknown.
+
+`build.ResolveNodeDetail(ctx, router, build.NodeDetailRequest{Cluster, AZ, Env,
+Node, Start, End, LabelKeys})` is built on this query and the label query: one
+pod discovery and these eleven, concurrently. It takes `End` as given.
+`kubegraph.Engine.NodeDetailFromValues` takes the `/v1/node-detail` query
+parameters, aligns the window and returns the route's body; an engine whose
+querier is not a `*promql.Router` (or another `build.NodeDetailQuerier`) returns
+`kubegraph.ErrNodeDetailNeedsRouter`. What the figures mean is in the
+[reading guide](upstream-metrics.md#reading-a-node-detail).
 
 ## Rollout
 

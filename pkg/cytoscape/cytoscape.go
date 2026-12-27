@@ -14,9 +14,9 @@ import (
 	"cmp"
 	"maps"
 	"slices"
-	"strconv"
 
 	"github.com/akira-core/kube-state-graph/pkg/graph"
+	"github.com/akira-core/kube-state-graph/pkg/internal/sigfig"
 )
 
 // APIVersion is the value stamped on the body's apiVersion field.
@@ -175,13 +175,8 @@ type EdgeData struct {
 	Metrics *EdgeMetricsDTO   `json:"metrics,omitempty"`
 }
 
-// round6 rounds v to 6 significant digits via decimal formatting.
-// Do NOT use math.Pow/math.Log10-based decimal-place rounding — it double-rounds,
-// is off-by-one at exact powers of ten, and is not bit-identical across platforms.
-func round6(v float64) float64 {
-	r, _ := strconv.ParseFloat(strconv.FormatFloat(v, 'g', 6, 64), 64)
-	return r
-}
+// round6 rounds v to 6 significant digits.
+func round6(v float64) float64 { return sigfig.Round6(v) }
 
 // metricsDTO merges at most one family into the wire DTO with rounding
 // applied. RED wins if both are set (the builder never sets both). Returns

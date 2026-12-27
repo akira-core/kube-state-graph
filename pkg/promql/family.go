@@ -17,10 +17,11 @@ const (
 	// FamilyKSM is every kube-state-metrics `kube_*` series — pod, node,
 	// claim, Service, EndpointSlice, owner and controller-annotation.
 	FamilyKSM Family = "ksm"
-	// FamilyKubelet is the kubelet volume-stats pair plus the eight cAdvisor
-	// queries of the node pod usage range path (four per pod, four on the
-	// root cgroup). Separate from KSM because it is a different exporter with
-	// its own scrape jobs, which a deployment may route elsewhere.
+	// FamilyKubelet is the kubelet volume-stats pair, the cAdvisor queries of
+	// the node pod usage range path, and the pressure and node detail reads,
+	// which also read node_exporter's node_pressure_* series. Separate from
+	// KSM because these come from their own scrape jobs, which a deployment
+	// may route elsewhere.
 	FamilyKubelet Family = "kubelet"
 	// FamilyHarvest is every NetApp Harvest series. This is the split the
 	// routing capability exists for: ONTAP metrics commonly land in their own
@@ -125,6 +126,7 @@ var queryFamily = map[Query]Family{
 	QReplicaSetAnnotations:  FamilyKSM,
 	QJobAnnotations:         FamilyKSM,
 	QCronJobAnnotations:     FamilyKSM,
+	QNodeDetailCapacity:     FamilyKSM,
 
 	// kubelet.
 	QKubeletVolumeUsedBytes:     FamilyKubelet,
@@ -137,6 +139,23 @@ var queryFamily = map[Query]Family{
 	QNodeRootMemoryWorkingSet:   FamilyKubelet,
 	QNodeRootNetworkReceive:     FamilyKubelet,
 	QNodeRootNetworkTransmit:    FamilyKubelet,
+
+	// Node pressure and node detail reads. They join node_exporter and
+	// cAdvisor series in one expression, so both must live in this store.
+	QNodeUsageCPUPressure:             FamilyKubelet,
+	QNodeUsageMemoryPressure:          FamilyKubelet,
+	QNodeUsageIOPressure:              FamilyKubelet,
+	QNodeUsageCPUThrottling:           FamilyKubelet,
+	QNodeDetailPodCPU:                 FamilyKubelet,
+	QNodeDetailPodMemory:              FamilyKubelet,
+	QNodeDetailNodeUsage:              FamilyKubelet,
+	QNodeDetailNodePressure:           FamilyKubelet,
+	QNodeDetailPodPressure:            FamilyKubelet,
+	QNodeDetailContainerPressure:      FamilyKubelet,
+	QNodeDetailContainerUnderPressure: FamilyKubelet,
+	QNodeDetailCPUUnderPressure:       FamilyKubelet,
+	QNodeDetailMemoryUnderPressure:    FamilyKubelet,
+	QNodeDetailIOUnderPressure:        FamilyKubelet,
 
 	// NetApp Harvest.
 	QVolumeLabels:           FamilyHarvest,

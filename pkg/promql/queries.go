@@ -257,6 +257,29 @@ const (
 	QNodeRootNetworkReceive   Query = "node_root_network_receive"
 	QNodeRootNetworkTransmit  Query = "node_root_network_transmit"
 
+	// Pressure reads of the node pod usage range path, asked for only on
+	// request. Logical names: each merges several metrics by a `signal` label,
+	// and RenderNodeUsage renders them.
+	QNodeUsageCPUPressure    Query = "node_usage_cpu_pressure"
+	QNodeUsageMemoryPressure Query = "node_usage_memory_pressure"
+	QNodeUsageIOPressure     Query = "node_usage_io_pressure"
+	QNodeUsageCPUThrottling  Query = "node_usage_cpu_throttling"
+
+	// The node detail summary reads, issued only by Router.QueryNodeDetail.
+	// Logical names too: each is a window evaluation over one or more metrics,
+	// so Render returns "" for them.
+	QNodeDetailPodCPU                 Query = "node_detail_pod_cpu"
+	QNodeDetailPodMemory              Query = "node_detail_pod_memory"
+	QNodeDetailNodeUsage              Query = "node_detail_node_usage"
+	QNodeDetailNodePressure           Query = "node_detail_node_pressure"
+	QNodeDetailPodPressure            Query = "node_detail_pod_pressure"
+	QNodeDetailContainerPressure      Query = "node_detail_container_pressure"
+	QNodeDetailContainerUnderPressure Query = "node_detail_container_under_pressure"
+	QNodeDetailCPUUnderPressure       Query = "node_detail_cpu_under_pressure"
+	QNodeDetailMemoryUnderPressure    Query = "node_detail_memory_under_pressure"
+	QNodeDetailIOUnderPressure        Query = "node_detail_io_under_pressure"
+	QNodeDetailCapacity               Query = "node_detail_capacity"
+
 	// QAlerts is the Prometheus / vmalert ALERTS series — the alert overlay's
 	// single leg (the alert-overlay capability). It is the sole member of the
 	// FamilyAlerts family. FamilyAlerts is the one OPTIONAL family a valid
@@ -375,6 +398,24 @@ var queryDims = map[Query]dims{
 	QServiceGraphFailedTotal:         dimsNone,
 	QServiceGraphServerSecondsBucket: dimsNone,
 	QUpProbe:                         dimsNone,
+
+	// Node pressure range reads and node detail reads: cluster-scoped like the
+	// node-root reads, because no namespace is ever requested for one node.
+	QNodeUsageCPUPressure:             dimsClusterScoped,
+	QNodeUsageMemoryPressure:          dimsClusterScoped,
+	QNodeUsageIOPressure:              dimsClusterScoped,
+	QNodeUsageCPUThrottling:           dimsClusterScoped,
+	QNodeDetailPodCPU:                 dimsClusterScoped,
+	QNodeDetailPodMemory:              dimsClusterScoped,
+	QNodeDetailNodeUsage:              dimsClusterScoped,
+	QNodeDetailNodePressure:           dimsClusterScoped,
+	QNodeDetailPodPressure:            dimsClusterScoped,
+	QNodeDetailContainerPressure:      dimsClusterScoped,
+	QNodeDetailContainerUnderPressure: dimsClusterScoped,
+	QNodeDetailCPUUnderPressure:       dimsClusterScoped,
+	QNodeDetailMemoryUnderPressure:    dimsClusterScoped,
+	QNodeDetailIOUnderPressure:        dimsClusterScoped,
+	QNodeDetailCapacity:               dimsClusterScoped,
 }
 
 // HarvestVolumeLabel is the STOCK Harvest label naming the ONTAP FlexVol, on
@@ -699,9 +740,17 @@ func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string 
 		// unaffected. RenderAlertsPortable is the fallback form.
 		return fmt.Sprintf(`tlast_over_time(ALERTS%s[%s])`, fx, w)
 	case QContainerCPUUsage, QContainerMemoryWorkingSet, QContainerNetworkReceive, QContainerNetworkTransmit,
-		QNodeRootCPUUsage, QNodeRootMemoryWorkingSet, QNodeRootNetworkReceive, QNodeRootNetworkTransmit:
+		QNodeRootCPUUsage, QNodeRootMemoryWorkingSet, QNodeRootNetworkReceive, QNodeRootNetworkTransmit,
+		QNodeUsageCPUPressure, QNodeUsageMemoryPressure, QNodeUsageIOPressure, QNodeUsageCPUThrottling:
 		// Range-only: each needs a node and a per-pod or per-node aggregation,
 		// so it goes through RenderNodeUsage, never through Render.
+		return ""
+	case QNodeDetailPodCPU, QNodeDetailPodMemory, QNodeDetailNodeUsage, QNodeDetailNodePressure,
+		QNodeDetailPodPressure, QNodeDetailContainerPressure, QNodeDetailContainerUnderPressure,
+		QNodeDetailCPUUnderPressure, QNodeDetailMemoryUnderPressure, QNodeDetailIOUnderPressure,
+		QNodeDetailCapacity:
+		// Each needs a node, a step and a lookback that Render has no
+		// arguments for, so Router.QueryNodeDetail renders them.
 		return ""
 	case QUpProbe:
 		// count(up), not the bare up: every consumer tests only success and

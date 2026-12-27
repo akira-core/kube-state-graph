@@ -3,6 +3,7 @@ package promql
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -15,6 +16,11 @@ import (
 
 	"github.com/prometheus/common/model"
 )
+
+// ErrLabelQueryLimit is wrapped by the error QueryLabels returns when more
+// label sets matched than the request's limit, so a caller can tell an
+// over-large answer from a failed read.
+var ErrLabelQueryLimit = errors.New("exceeds limit")
 
 // DefaultLabelQueryLimit is the number of label sets QueryLabels returns when
 // the request does not set Limit. Exceeding it is an error, never a truncation.
@@ -110,7 +116,7 @@ func (r *Router) QueryLabels(ctx context.Context, req LabelQuery) ([]map[string]
 		limit = DefaultLabelQueryLimit
 	}
 	if len(entries) > limit {
-		return nil, fmt.Errorf("prom label query: result count %d exceeds limit %d", len(entries), limit)
+		return nil, fmt.Errorf("prom label query: result count %d %w %d", len(entries), ErrLabelQueryLimit, limit)
 	}
 	sortLabelSets(entries)
 

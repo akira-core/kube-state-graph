@@ -1,0 +1,157 @@
+{
+  "apiVersion": "v1",
+  "node": {
+    "cluster": "zone-a-prod-c1",
+    "name": "worker-1",
+    "psi_status": "available",
+    "cpu": {
+      "psi": {
+        "waiting": 0.74,
+        "waiting_peak": 0.74
+      },
+      "usage": 0.6,
+      "usage_under_pressure": 0.6,
+      "capacity": 8,
+      "utilization_under_pressure": 0.075,
+      "unattributed_share": 0.15
+    },
+    "memory": {
+      "psi": {
+        "waiting": 0,
+        "waiting_peak": 0,
+        "stalled": 0
+      },
+      "usage": 3221230000,
+      "capacity": 34359700000
+    },
+    "io": {
+      "psi": {
+        "waiting": 0,
+        "waiting_peak": 0,
+        "stalled": 0
+      }
+    }
+  },
+  "pod_psi_status": "available",
+  "container_psi_status": "available",
+  "waiting_threshold": 0.1,
+  "pods": [
+    {
+      "namespace": "shop",
+      "name": "limited",
+      "uids": [
+        "uid-limited"
+      ],
+      "host_network": false,
+      "cpu": {
+        "psi": {
+          "waiting": 0.74,
+          "waiting_under_pressure": 0.74,
+          "stalled": 0.1,
+          "stalled_under_pressure": 0.1
+        },
+        "usage": 0.5,
+        "usage_under_pressure": 0.5,
+        "share": 0.833333,
+        "throttled_under_pressure": 0.95,
+        "other_waiting_pods": 0
+      },
+      "memory": {
+        "psi": {
+          "waiting": 0,
+          "stalled": 0
+        },
+        "usage": 1073740000
+      },
+      "io": {
+        "psi": {
+          "waiting": 0,
+          "stalled": 0
+        }
+      },
+      "containers": [
+        {
+          "name": "app",
+          "cpu": {
+            "psi": {
+              "waiting": 0.74,
+              "waiting_under_pressure": 0.74,
+              "stalled": 0.1,
+              "stalled_under_pressure": 0.1
+            }
+          },
+          "memory": {
+            "psi": {
+              "waiting": 0,
+              "stalled": 0
+            }
+          },
+          "io": {
+            "psi": {
+              "waiting": 0,
+              "stalled": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "namespace": "shop",
+      "name": "quiet",
+      "uids": [
+        "uid-quiet"
+      ],
+      "host_network": false,
+      "cpu": {
+        "psi": {
+          "waiting": 0.01,
+          "waiting_under_pressure": 0.01,
+          "stalled": 0,
+          "stalled_under_pressure": 0
+        },
+        "usage": 0.01,
+        "usage_under_pressure": 0.01,
+        "share": 0.0166667,
+        "other_waiting_pods": 1
+      },
+      "memory": {
+        "psi": {
+          "waiting": 0,
+          "stalled": 0
+        },
+        "usage": 268435000
+      },
+      "io": {
+        "psi": {
+          "waiting": 0,
+          "stalled": 0
+        }
+      },
+      "containers": [
+        {
+          "name": "app",
+          "cpu": {
+            "psi": {
+              "waiting": 0.01,
+              "waiting_under_pressure": 0.01,
+              "stalled": 0,
+              "stalled_under_pressure": 0
+            }
+          },
+          "memory": {
+            "psi": {
+              "waiting": 0,
+              "stalled": 0
+            }
+          },
+          "io": {
+            "psi": {
+              "waiting": 0,
+              "stalled": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

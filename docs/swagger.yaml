@@ -266,6 +266,138 @@ components:
         name:
           type: string
       type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.Body:
+      properties:
+        apiVersion:
+          type: string
+        container_psi_status:
+          type: string
+        failed_inputs:
+          description: FailedInputs names the optional reads that failed.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        node:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.Node'
+        pod_psi_status:
+          type: string
+        pods:
+          description: Pods is ordered by namespace, then name, and is never null.
+          items:
+            $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.Pod'
+          type: array
+          uniqueItems: false
+        waiting_threshold:
+          description: WaitingThreshold is the cutoff behind every other_waiting_pods.
+          type: number
+      type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.Container:
+      properties:
+        cpu:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.ContainerResource'
+        io:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.ContainerResource'
+        memory:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.ContainerResource'
+        name:
+          type: string
+      type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.ContainerResource:
+      properties:
+        psi:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.PSI'
+      type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.Node:
+      properties:
+        cluster:
+          type: string
+        cpu:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.NodeResource'
+        io:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.NodeResource'
+        memory:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.NodeResource'
+        name:
+          type: string
+        psi_status:
+          type: string
+      type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.NodePSI:
+      properties:
+        stalled:
+          type: number
+        waiting:
+          type: number
+        waiting_peak:
+          type: number
+      type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.NodeResource:
+      properties:
+        capacity:
+          type: number
+        psi:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.NodePSI'
+        unattributed_share:
+          type: number
+        usage:
+          type: number
+        usage_under_pressure:
+          type: number
+        utilization_under_pressure:
+          type: number
+      type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.PSI:
+      properties:
+        stalled:
+          type: number
+        stalled_under_pressure:
+          type: number
+        waiting:
+          type: number
+        waiting_under_pressure:
+          type: number
+      type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.Pod:
+      properties:
+        containers:
+          items:
+            $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.Container'
+          type: array
+          uniqueItems: false
+        cpu:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.PodResource'
+        host_network:
+          type: boolean
+        io:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.PodResource'
+        memory:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.PodResource'
+        name:
+          type: string
+        namespace:
+          type: string
+        uids:
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+      type: object
+    github_com_akira-core_kube-state-graph_pkg_nodedetail.PodResource:
+      properties:
+        other_waiting_pods:
+          type: integer
+        psi:
+          $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.PSI'
+        share:
+          type: number
+        throttled_under_pressure:
+          type: number
+        usage:
+          type: number
+        usage_under_pressure:
+          type: number
+      type: object
     internal_api.errorBody:
       properties:
         apiVersion:
@@ -682,6 +814,136 @@ paths:
       summary: Get Kubernetes graph around a pod or node (Cytoscape.js)
       tags:
       - graph
+  /v1/node-detail:
+    get:
+      description: |-
+        For one Kubernetes node and the `[start, end]` window: how much of the time work was waiting (kernel pressure stall information, PSI) for CPU, memory and I/O, the node's usage and capacity, and for each pod that ran on it its usage, its share of the node's use, its own and its containers' waiting, its CPU throttling and how many other pods were waiting. It is evidence, never a verdict: no field names a cause, and a waiting pod is one that was held up, not one that held up others.
+
+        **Required**: `start`, `end`, `cluster`, `az`, `env`, `node`, each of the last four with one distinct value. `cluster` is the RAW cluster name, as on `/v1/graph`; `unknown` is rejected. Every other parameter is ignored.
+
+        **Window**: `start` / `end` accept RFC 3339 or Unix seconds, at least 2 minutes apart, and, when the server runs with `--max-window`, at most that far apart. `end` is floored to the server's `--end-align` grid (default 30s) and `start` shifted equally. Figures are computed over evaluation steps whose spacing grows with the window (1 minute up to 5 hours, 5 minutes for 24 hours); the newest part of a long window, up to one step, is in no figure.
+
+        **Unknown is absent**: a figure that is not known is left out, never `null` or 0. Every ratio read from PSI sits in an object named `psi`. `psi_status`, `pod_psi_status` and `container_psi_status` say whether pressure data was `available`, `absent`, `all_zero` (pods and containers only) or `failed`. A failed read of pressure or capacity data does not fail the request: it is named in `failed_inputs`.
+
+        **Fails closed** on the pod list, pod CPU, pod memory and node usage reads (502 `upstream query failed: <query>`). A node no series names is 404 `node_not_observed`; pods with no cAdvisor usage series at all are 404 `no_usage_series`. More than 1000 pods or 5000 containers is 400 `too_many_series`, never a truncated list.
+      parameters:
+      - description: Window start. RFC 3339 or Unix seconds.
+        example: "2026-05-01T12:00:00Z"
+        in: query
+        name: start
+        required: true
+        schema:
+          type: string
+      - description: Window end. At least 2 minutes after start. Floored to the server's
+          --end-align grid, start shifted equally.
+        example: "2026-05-01T13:00:00Z"
+        in: query
+        name: end
+        required: true
+        schema:
+          type: string
+      - description: RAW Kubernetes cluster name, not a `clusters[]` identity. `unknown`
+          is rejected.
+        example: c1
+        in: query
+        name: cluster
+        required: true
+        schema:
+          type: string
+      - description: Availability zone. Narrows every query and selects the backends
+          each is sent to.
+        example: zone-a
+        in: query
+        name: az
+        required: true
+        schema:
+          type: string
+      - description: Environment. Narrows every query.
+        example: prod
+        in: query
+        name: env
+        required: true
+        schema:
+          type: string
+      - description: Kubernetes node name.
+        example: worker-1
+        in: query
+        name: node
+        required: true
+        schema:
+          type: string
+      - description: API key. Required when the server is started with API keys configured.
+        in: header
+        name: X-API-Key
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/github_com_akira-core_kube-state-graph_pkg_nodedetail.Body'
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/internal_api.errorBody'
+          description: 'Invalid parameters or too large an answer: missing_start,
+            missing_end, invalid_start, invalid_end, invalid_range, missing_cluster,
+            missing_az, missing_env, missing_node, invalid_scope, too_many_series'
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/internal_api.errorBody'
+          description: 'unauthorized: missing or invalid `X-API-Key` (only when API
+            key auth is configured)'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/internal_api.errorBody'
+          description: 'node_not_observed: no series names the node; no_usage_series:
+            pods are listed on it but no cAdvisor usage series matched them'
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/internal_api.errorBody'
+          description: 'internal: a server fault, such as a configured az / env label
+            name that collides with a label the queries use'
+        "502":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/internal_api.errorBody'
+          description: 'upstream: a required read failed; the message names the query
+            and no upstream address'
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/internal_api.errorBody'
+          description: 'overloaded: the server already runs --max-inflight-builds
+            /v1 requests. Answered at once, before any upstream query, with `Retry-After:
+            1`'
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying (always 1)
+              schema:
+                type: string
+        "504":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/internal_api.errorBody'
+          description: 'timeout: the request exceeded --build-timeout'
+      security:
+      - ApiKeyAuth: []
+      summary: Get the evidence summary of one node
+      tags:
+      - node
   /v1/storage-graph:
     get:
       description: |-

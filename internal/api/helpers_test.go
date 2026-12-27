@@ -145,7 +145,19 @@ func newServerWithMocksAndKeys(t *testing.T, q *promqlmocks.MockQuerier, ks *aut
 		APITimeout: cfg.APITimeout,
 		LabelKeys:  promql.LabelKeys{AZ: cfg.AZLabel, Env: cfg.EnvLabel},
 	}, metrics, clock.System{})
-	return New(cfg, builder, q, metrics, logger, ks, clock.System{})
+	return New(cfg, builder, q, newRouterOver(t, q), metrics, logger, ks, clock.System{})
+}
+
+// newRouterOver routes every family to q, with no result cache, so each request
+// reaches q. It is the node detail seam of a server under test.
+func newRouterOver(t testing.TB, q promql.Querier) *promql.Router {
+	t.Helper()
+	table, err := promql.SingleBackendTable("http://unused", "", "")
+	require.NoError(t, err)
+	router, err := promql.NewRouter(table, nil,
+		func(promql.Backend) (promql.Querier, error) { return q, nil }, promql.WithQueryCache(0, 0))
+	require.NoError(t, err)
+	return router
 }
 
 // vec is a small helper that builds a model.Vector from per-series label

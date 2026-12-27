@@ -245,7 +245,7 @@ func (s *MultiBackendSuite) startRoutedAPIWith(backends []promql.Backend, wrap f
 		APITimeout: cfg.APITimeout,
 		LabelKeys:  promql.LabelKeys{AZ: cfg.AZLabel, Env: cfg.EnvLabel},
 	}, metrics, clock.System{})
-	srv := api.New(cfg, builder, router, metrics, logger, auth.NewKeySet(), clock.System{})
+	srv := api.New(cfg, builder, router, router, metrics, logger, auth.NewKeySet(), clock.System{})
 
 	httpSrv := httptest.NewServer(srv.Handler())
 	s.T().Cleanup(httpSrv.Close)
@@ -466,7 +466,7 @@ ALERTS{alertname="KubePodCrashLooping",alertstate="firing",severity="warning",cl
 		APITimeout: cfg.APITimeout,
 		LabelKeys:  promql.LabelKeys{AZ: cfg.AZLabel, Env: cfg.EnvLabel},
 	}, metrics, clock.System{})
-	httpSrv := httptest.NewServer(api.New(cfg, builder, router, metrics, logger, auth.NewKeySet(), clock.System{}).Handler())
+	httpSrv := httptest.NewServer(api.New(cfg, builder, router, router, metrics, logger, auth.NewKeySet(), clock.System{}).Handler())
 	s.T().Cleanup(httpSrv.Close)
 
 	body := s.fetchGraph(httpSrv, func(q url.Values) {

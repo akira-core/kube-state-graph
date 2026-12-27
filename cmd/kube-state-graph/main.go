@@ -172,7 +172,7 @@ func run() error {
 		VolumeKey:           volumeKey,
 		QoSScopeBatchBytes:  cfg.NetAppQoSScopeBatchBytes,
 	}, metrics, nil)
-	server := api.New(cfg, builder, promRouter, metrics, logger, keys, nil)
+	server := api.New(cfg, builder, promRouter, promRouter, metrics, logger, keys, nil)
 
 	httpSrv := api.NewHTTPServer(cfg, server.Handler())
 

@@ -22,8 +22,9 @@ cluster N: kube-state-metrics ──┤
 - 依呼叫端指定的 `[start, end]`，從**單一**集中式 VictoriaMetrics 讀取 `kube_*` 拓樸、Harvest／kubelet 儲存系列，以及 `traces_service_graph_*` 執行期指標。建圖會查的每一條系列列在 [`docs/upstream-metrics.md`](docs/upstream-metrics.md)。
 - Join 成多叢集圖，節點鍵為帶叢集範圍的 pod UID 與 node 名稱。
 - 回傳 Cytoscape.js JSON（`/v1/graph`）、其儲存流向檢視（`/v1/storage-graph`），以及某個 pod 或 node 周邊僅含 Kubernetes 的鄰域（`/v1/k8s-graph`）。
+- 彙整單一 Kubernetes node 在指定時間範圍內的狀況（`/v1/node-detail`），供判斷該 node 上的工作是否在等待資源，以及哪些 pod 在使用它。見 [Node detail](#node-detail)。
 - 有資料的叢集清單由任一 `/v1/graph` 回應的 `clusters` 欄位提供。
-- 每次請求都重新建圖——v1 **不附帶 built-graph 或 response cache**，也**不發 HTTP cache validator**（無 `ETag` / `If-None-Match` / `304`）。上游 query 結果會依 backend store 在 process 內快取一小段 TTL，且相同的並行 query 會被合併（預設開啟，見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md)）。後續分散式部署的水平擴展 cache 機制留待另案。`start` / `end` 接受 RFC 3339 或 Unix 秒，server 強制 `end > start`，且僅在設定 `--max-window` 時才限制視窗長度上限（`400 invalid_range`；預設關閉）。沒有未來時間擋板。**部署前提**：bounded query cost 交由 VictoriaMetrics 搜尋限制負責——不論 `--max-window` 設多少，都請在 vmselect 設定 `-search.maxQueryDuration` 與 `-search.maxSamplesPerQuery`（以及 `-search.maxPointsPerTimeseries`），因為視窗上限只約束請求的視窗本身（`io_delta=true` 的 storage 請求會讀兩倍視窗）。`cluster`、`namespace`、`az`、`env` 各自最多接受 100 個相異值（`400 invalid_scope`），且每個 replica 同時最多執行 `--max-inflight-builds` 個 `/v1/*` 請求（預設 32；超過時回 `503 overloaded` 並帶 `Retry-After: 1`）。序列化輸出為確定性 body，僅含 `apiVersion`、`clusters`、`elements`，不回顯時間欄位；pod／node／service 的 IP 在頂層 `ipaddress`，不在 `labels`。Pod 另帶具型別的 `data` 屬性——`owner`（`{kind, name}`）、`application`（ArgoCD 應用）、`containers`（`[{name, image}]`）——皆 `omitempty` 且絕不在 `labels`。
+- 每次請求都重新建圖——v1 **不附帶 built-graph 或 response cache**，也**不發 HTTP cache validator**（無 `ETag` / `If-None-Match` / `304`）。上游 query 結果會依 backend store 在 process 內快取一小段 TTL，且相同的並行 query 會被合併（預設開啟，見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md)）。後續分散式部署的水平擴展 cache 機制留待另案。`start` / `end` 接受 RFC 3339 或 Unix 秒，server 強制 `end > start`，且僅在設定 `--max-window` 時才限制視窗長度上限（`400 invalid_range`；預設關閉）。沒有未來時間擋板。**部署前提**：bounded query cost 交由 VictoriaMetrics 搜尋限制負責——不論 `--max-window` 設多少，都請在 vmselect 設定 `-search.maxQueryDuration` 與 `-search.maxSamplesPerQuery`（以及 `-search.maxPointsPerTimeseries`），因為視窗上限只約束請求的視窗本身（`io_delta=true` 的 storage 請求會讀兩倍視窗）。`cluster`、`namespace`、`az`、`env` 各自最多接受 100 個相異值（`400 invalid_scope`），且每個 replica 同時最多執行 `--max-inflight-builds` 個 `/v1/*` 請求（預設 32；超過時回 `503 overloaded` 並帶 `Retry-After: 1`）。圖路由的序列化輸出為確定性 body，僅含 `apiVersion`、`clusters`、`elements`，不回顯時間欄位；pod／node／service 的 IP 在頂層 `ipaddress`，不在 `labels`。Pod 另帶具型別的 `data` 屬性——`owner`（`{kind, name}`）、`application`（ArgoCD 應用）、`containers`（`[{name, image}]`）——皆 `omitempty` 且絕不在 `labels`。
 - **在來源端收斂**：`cluster`、`namespace`、`az`、`env` 會被渲染成上游 PromQL 的 label matcher，由 VictoriaMetrics 先過濾，樣本才上線。service-graph 系列刻意完整讀取，詳見[請求過濾參數](#請求過濾參數)。
 
 ## 快速開始
@@ -105,6 +106,24 @@ service-graph 系列**每次請求都完整讀取**：其 `cluster` label 常缺
 只畫 root 觸及的部分：pod 在它本身是 root 或跑在 root node 上時才畫；claim 在被已畫出的 pod 掛載時才畫（沒被掛載的 claim 永遠不畫）；node 在已畫出的 pod 跑在其上或它本身是 root 時才畫。共用 claim 的其他掛載者會被讀取——因此 claim 帶有與 `/v1/graph` 相同的 `data.application`——但不會被畫出。沒有任何系列指名的 root 不會出現，沒有匹配的請求回空 `200`。
 
 body 帶 `pod`、`node`、`pvc` 節點、`pod-to-node` 與 `pod-mounts-pvc` 邊，以及 `cluster`／`namespace`／`application`／`controller` 群組，屬性與 `/v1/storage-graph` 所給相同（`data.owner`、`data.application`、`data.ready_status`、`data.usage`、`data.storageclass`、`data.alerts`、`data.status`）；沒有 `data.containers`、`data.qos`，也沒有 PVC 的 `labels.aggr`／`labels.svm`。建圖與 `/v1/storage-graph` 一樣 fail closed（除 `ALERTS` 外任何 family 失敗皆為 `502 upstream query failed: <family>`），root 集合超過 query 上限則在發出任何 query 之前回 `400 invalid_scope`。在 process 內請用 `kubegraph.Engine.BuildK8sFromValues`。
+
+## Node detail
+
+`GET /v1/node-detail` 針對一個 node 與一段時間範圍回答：有多少時間工作在等待 CPU、記憶體與 I/O（核心的 pressure stall information，PSI）、node 的用量與容量，以及每個 pod 的用量、它佔 node 用量的比例、它自己與其 container 的等待、CPU throttling，以及有多少其他 pod 也在等待。它只提供佐證，不下判定：PSI 顯示誰在等待，而不是誰造成的。
+
+```bash
+curl "http://localhost:8080/v1/node-detail?cluster=c1&az=zone-a&env=prod&node=worker-1&start=${start}&end=${end}"
+```
+
+| 參數 | 必填 | 說明 |
+|---|---|---|
+| `start`、`end` | 是 | 兩者至少相距 2 分鐘。對齊方式與 `/v1/graph` 相同；`--max-window` 適用。 |
+| `cluster` | 是 | **原始**叢集名稱。`unknown` 回 `400 invalid_scope`。 |
+| `az`、`env`、`node` | 是 | 各一個值。 |
+
+其他所有參數皆被忽略。沒有任何系列指名的 node 回 `404 node_not_observed`，有 pod 但完全沒有 cAdvisor 用量系列回 `404 no_usage_series`，超過 1000 個 pod 或 5000 個 container 回 `400 too_many_series`。pressure 或容量資料讀取失敗時，名稱列在 `failed_inputs`，其餘照常回答。
+
+它需要 cAdvisor 的 pressure 系列（Kubernetes 1.34 以上），以及與之位於同一 store、帶 `node` label 的 node_exporter `node_pressure_*` 系列；多種 chart 的預設值會丟掉它們或缺少 label。見[系列、前提與 chart 設定](docs/upstream-metrics.md#node-detail)與[如何判讀回應](docs/upstream-metrics.md#reading-a-node-detail)。在 process 內請用 `kubegraph.Engine.NodeDetailFromValues`。
 
 ## 上游指標
 
@@ -232,10 +251,10 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 |---|---|---|---|
 | `--prom-url` | `KSG_PROM_URL` | `http://localhost:8428` | VictoriaMetrics Prometheus 相容 endpoint。 |
 | `--listen-addr` | `KSG_LISTEN_ADDR` | `:8080` | HTTP 監聽位址。 |
-| `--build-timeout` | `KSG_BUILD_TIMEOUT` | `15s` | 單次 graph 請求（`/v1/graph`、`/v1/storage-graph`、`/v1/k8s-graph`）的期限：包含建圖、projection、序列化與編碼。超過即 `504 timeout`。 |
+| `--build-timeout` | `KSG_BUILD_TIMEOUT` | `15s` | 單次 `/v1/*` 請求（`/v1/graph`、`/v1/storage-graph`、`/v1/k8s-graph`、`/v1/node-detail`）的期限：包含建圖或查詢、projection、序列化與編碼。超過即 `504 timeout`。 |
 | `--max-inflight-builds` | `KSG_MAX_INFLIGHT_BUILDS` | `32` | 每個 replica 在 API-key 驗證之後同時接納的 `/v1/*` 請求數。超過時立即回 `503`（`reason: "overloaded"`、`Retry-After: 1`），且不發出任何 upstream query。`/livez`、`/readyz`、`/metrics`、`/docs`、`/openapi.*` 永不受限。`0` 關閉此上限。Self-metrics：`kube_state_graph_inflight_builds`、`kube_state_graph_admission_rejected_total`。 |
-| `--max-window` | `KSG_MAX_WINDOW` | `0`（關閉） | graph 請求可要求的最長 `end - start`（取呼叫端的值，在 end 對齊之前）；更長則回 `400 invalid_range`，且在其他所有參數檢查之後才判斷。是 VictoriaMetrics `-search.maxQueryDuration`／`-search.maxSamplesPerQuery` 的補充，而非取代。 |
-| `--api-timeout` | `KSG_API_TIMEOUT` | `5s` | 建圖以外的 upstream 呼叫逾時（`/readyz` 探針、outside-retention 探針）。 |
+| `--max-window` | `KSG_MAX_WINDOW` | `0`（關閉） | `/v1/*` 請求可要求的最長 `end - start`（取呼叫端的值，在 end 對齊之前）；更長則回 `400 invalid_range`，且在其他所有參數檢查之後才判斷。是 VictoriaMetrics `-search.maxQueryDuration`／`-search.maxSamplesPerQuery` 的補充，而非取代。 |
+| `--api-timeout` | `KSG_API_TIMEOUT` | `5s` | `/readyz` 探針與 outside-retention 探針的逾時。其他 upstream 呼叫都受 `--build-timeout` 限制。 |
 | `--api-keys-file` | `KSG_API_KEYS_FILE` | （空） | 接受的 API key 檔案路徑（每行一個，`#` 為註解）。為 K8s `Secret` 掛載而設計，會週期性重新讀取。 |
 | `--api-keys` | `KSG_API_KEYS` | （空） | 逗號分隔字面 key；僅 dev 用途，設了 `--api-keys-file` 即忽略。以命令列旗標傳入時會在啟動記一則 Warn（key 會出現在 process 列表中）；環境變數則不會。key 來源解析出零個 key 時，會記一則 Warn 說明驗證已停用。 |
 | `--api-keys-reload-interval` | `KSG_API_KEYS_RELOAD_INTERVAL` | `30s` | `--api-keys-file` 重新讀取頻率；`0` 關閉熱重載。 |
@@ -271,7 +290,7 @@ env:
 
 import 本 module 會把你自己的依賴下限抬高到它的 `go.mod`（`go 1.27.1`、`prometheus/client_golang` v1.25、`go.opentelemetry.io/otel` v1.48、`k8s.io/*` v0.37、`istio.io/istio` v1.32.2），`pkg/` 在 Go 1.27.1 上建置與測試。v0.6.0 到 v0.10.0 連結 `pkg/route` 時必須手動降低 `istio.io/api` 版本，現在已不需要；請不要再執行那個指令，它會讓本 module 退回 v0.10.0 或更舊的版本。如果你的程式自己呼叫 Prometheus 的 `v1.API`，請注意 `client_golang` v1.25 讓 `Query`、`QueryRange`、`LabelNames`、`LabelValues`、`Series` 多回傳一個 `Infos`——詳見 [`docs/BREAKING.md`](docs/BREAKING.md)。
 
-有三個查詢不需跑 graph build。`build.ResolvePodApplication` 解析單一 pod 的 ArgoCD Application；`build.ResolvePodApplications` 以一到三 round 的 query 解析同一 cluster 最多 1600 個 pod 的 Application。`build.ResolveNodePodUsage` 回傳某個 node 在指定時間範圍內跑過的每個 pod 及其 CPU、記憶體與網路趨勢，外加 node 本身 root cgroup 的 CPU、記憶體與逐一 interface 的網路流量；資料經由 `promql.Router` 的 range query 從 cAdvisor 讀取；設定 `ResolveApplications` 時另外附上每個 pod 的 ArgoCD Application，上游出錯時降級為空值。三者都沒有 HTTP route。Application 查詢見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)，node usage 的請求欄位與錯誤見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)，所需的 cAdvisor 標籤見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-node-pod-usage-lookup-only)。
+有四個查詢不需跑 graph build。`build.ResolvePodApplication` 解析單一 pod 的 ArgoCD Application；`build.ResolvePodApplications` 以一到三 round 的 query 解析同一 cluster 最多 1600 個 pod 的 Application。`build.ResolveNodePodUsage` 回傳某個 node 在指定時間範圍內跑過的每個 pod 及其 CPU、記憶體與網路趨勢，外加 node 本身 root cgroup 的 CPU、記憶體與逐一 interface 的網路流量；資料經由 `promql.Router` 的 range query 從 cAdvisor 讀取；設定 `ResolveApplications` 時另外附上每個 pod 的 ArgoCD Application，上游出錯時降級為空值；設定 `ResolvePressure` 時再加上 node 與每個 pod 的 pressure 與 CPU throttling 時間序列。`build.ResolveNodeDetail` 是 `/v1/node-detail` 背後的摘要；`Engine.NodeDetailFromValues` 接受該路由的 query 參數並回傳其 body，engine 必須建立在 `*promql.Router` 之上。前三者沒有 HTTP route。Application 查詢見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)，node usage 的請求欄位與錯誤見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)，摘要見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#node-detail-query)，node usage 查詢所需的 cAdvisor 標籤見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-and-node_exporter)。
 
 ## 文件
 

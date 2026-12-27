@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -41,4 +42,25 @@ func TestBuildResult_MatchesTheHTTPBody(t *testing.T) {
 			assert.Equal(t, rec.Body.String(), string(body))
 		})
 	}
+}
+
+// The node detail route and the engine method, both at their default alignment,
+// ask the same queries at the same instant and give byte-identical bodies.
+func TestNodeDetail_MatchesTheHTTPBody(t *testing.T) {
+	// Off the grid, so both must align the window the same way.
+	params := nodeDetailQuery(url.Values{"start": {"1700000012"}, "end": {"1700003612"}})
+
+	route := contendedNodeUpstream()
+	rec := serveNodeDetail(t, nodeDetailServer(t, route, nil), params)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	engine := contendedNodeUpstream()
+	res, err := kubegraph.NewRouted(newRouterOver(t, engine.querier(t)), kubegraph.Options{}).NodeDetailFromValues(t.Context(), params)
+	require.NoError(t, err)
+	require.NotEmpty(t, res.Pods, "a vacuous body would prove nothing")
+	body, err := json.Marshal(res)
+	require.NoError(t, err)
+	assert.Equal(t, rec.Body.String(), string(body))
+	assert.Len(t, route.queries(), 12)
+	assert.ElementsMatch(t, engine.queries(), route.queries())
 }

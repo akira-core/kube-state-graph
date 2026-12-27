@@ -16,10 +16,13 @@ configurable metric-name prefix**: every series is queried at its **bare**
 name. A scrape path that publishes `kube_*` (or Harvest) under an organisational
 prefix silently yields an empty graph — see [`BREAKING.md`](BREAKING.md).
 
-The node pod usage lookup (`build.ResolveNodePodUsage`, a Go API with no HTTP
-route) reads four cAdvisor series. They are not graph inputs; see
-[cAdvisor (node pod usage lookup only)](#cadvisor-node-pod-usage-lookup-only).
-With `ResolveApplications` set it also reads the controller-annotation chain
+Two reads are not graph inputs and are listed apart. The node pod usage lookup
+(`build.ResolveNodePodUsage`, a Go API whose time series have no HTTP route)
+reads cAdvisor, and node_exporter when pressure data is asked for; see
+[cAdvisor and node_exporter](#cadvisor-and-node_exporter). The window summary
+`GET /v1/node-detail` reads both, plus one kube-state-metrics capacity series;
+see [Node detail](#node-detail).
+With `ResolveApplications` set the usage lookup also reads the controller-annotation chain
 below (`kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner` and the six
 `kube_*_annotations` families) for the pods it discovered.
 
@@ -42,8 +45,8 @@ Install-side companions:
 | probe | 1 | Prometheus `up` |
 
 `up` is a diagnostic, not graph data. The other 46 series are the graph inputs.
-The four cAdvisor series the node pod usage lookup reads are not in this
-inventory: no graph build queries them.
+The cAdvisor, node_exporter and capacity series of the node pod usage lookup and
+the node detail are not in this inventory: no graph build queries them.
 
 ## Fan-out per `/v1/graph` request
 
@@ -581,7 +584,7 @@ degrade as in the last column.
 
 | Metric | Graph role | Labels read | Empty vector |
 |---|---|---|---|
-| `kube_pod_info` | `type="pod"` nodes; `pod-to-node` via `node`; `data.ipaddress` from `pod_ip` (`host_ip` is not exported) | `cluster`, `namespace`, `pod`, `uid`, `node`, `pod_ip`; `host_network` only by the [node pod usage lookup](#cadvisor-node-pod-usage-lookup-only) | No pods |
+| `kube_pod_info` | `type="pod"` nodes; `pod-to-node` via `node`; `data.ipaddress` from `pod_ip` (`host_ip` is not exported) | `cluster`, `namespace`, `pod`, `uid`, `node`, `pod_ip`; `host_network` only by the [node pod usage lookup](#cadvisor-and-node_exporter) and the [node detail](#node-detail) | No pods |
 | `kube_node_info` | `type="node"` nodes | `cluster`, `node` | No K8s nodes |
 | `kube_node_status_addresses{type=~"ExternalIP\|InternalIP"}` | Node `data.ipaddress` — ExternalIP preferred, InternalIP fallback; other address types ignored; duplicate `(cluster, node)` within a type keeps the lexically-smallest address | `cluster`, `node`, `type`, `address` | Node has no `ipaddress` |
 | `kube_node_labels` | Node `labels` (KSM `label_*` keys) | `cluster`, `node`, `label_*` | Node `labels` empty of those keys |
@@ -721,12 +724,12 @@ OPTIONAL (log-and-continue). Namespaced — `?cluster=` / `?namespace=` /
 Per-field independent: a used-only or capacity-only result still populates
 what it can.
 
-## cAdvisor (node pod usage lookup only)
+## cAdvisor and node_exporter
 
 `build.ResolveNodePodUsage` reads one node's pods and their CPU, memory and
 network over a time range, plus the node's own whole-machine use. It is a Go
-API for embedders and has no HTTP route. **No graph build issues any of these
-queries**: they sit outside the inventory above, every fan-out count and the
+API for embedders, and its time series have no HTTP route. **No graph build
+issues any of these queries**: they sit outside the inventory above, every fan-out count and the
 store check under [Verifying the store](#verifying-the-store).
 
 The eight usage queries belong to the `kubelet` family, so they are routed by
@@ -793,9 +796,11 @@ example `__meta_kubernetes_node_name` to `node`), and `cluster` / `az` / `env`
 from the same external labels the other kubelet series carry. A series missing
 one matches no query. Three further prerequisites:
 
-- `kube_pod_info` must carry its stock `host_network` label. Without it a
-  host-network pod is not recognised, and the node's interfaces are reported
-  as that pod's network.
+- `kube_pod_info` must carry its stock `uid` and `host_network` labels. A row
+  without a `uid` is ignored: its pod is listed only if a usage series names it,
+  and then without UIDs, network series or a host-network mark. Without
+  `host_network` a host-network pod is not recognised, and the node's interfaces
+  are reported as that pod's network.
 - The series names assume the kubelet's built-in cAdvisor collector. With the
   `PodAndContainerStatsFromCRI` feature gate on, `/metrics/cadvisor` is served
   from the container runtime, whose series and labels are unverified: this is
@@ -838,6 +843,305 @@ To check a store, every name should appear with a `node` label:
 count by (__name__) ({__name__=~"container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_network_receive_bytes_total|container_network_transmit_bytes_total", node!=""})
 count(container_cpu_usage_seconds_total{id="/", node!=""})
 ```
+
+### Pressure series (opt-in)
+
+With `ResolvePressure` set, four more range queries run on the same grid, with
+the same matchers. They read cAdvisor's pressure and CFS period counters and
+node_exporter's pressure counters, so the
+[requirements](#requirements) of the node detail apply. With the opt-in off none
+of these series is read.
+
+| Logical query | Signals, merged by a `signal` label |
+|---|---|
+| `node_usage_cpu_pressure` | pod `waiting` and `stalled`; node waiting; the highest raw pod CPU waiting counter |
+| `node_usage_memory_pressure` | pod and node `waiting` and `stalled` |
+| `node_usage_io_pressure` | pod and node `waiting` and `stalled` |
+| `node_usage_cpu_throttling` | per pod, the throttled share of CPU periods of the most throttled of its containers and its own cgroup |
+
+- A pod ratio is `max by (namespace,pod) (rate(container_pressure_<r>_<k>_seconds_total{container="",image="",namespace!="",pod!="",M}[W]))`:
+  the pod's own cgroup, never a sum over its containers. A node ratio is
+  `max by (node) (rate(node_pressure_<r>_<k>_seconds_total{M}[W]))`. There is no
+  node CPU `stalled`, which the kernel does not define for a whole machine.
+- Points are returned as the store gives them, so scrape timing can put a ratio
+  slightly above 1. The node detail caps its ratios at 1; these series do not.
+- `NodePodUsage.NodePressure.Status` and `PodPressureStatus` read `available`,
+  `absent` or `failed`, and the pod status also `all_zero`
+  (every pod's raw CPU waiting counter read 0).
+- A failed pressure query does not fail the lookup: what the other queries read
+  is kept and the status is `failed`. A failed throttling query marks the pod
+  status only. A context that ended still fails the call.
+- The series bound applies to each signal of a pressure query on its own, after
+  the eight usage queries are checked. Pressure series add no pod and do not
+  make a node observed.
+
+To check a store for the pressure and CFS period series, run the node detail's
+[check queries](#check-queries).
+
+## Node detail
+
+`GET /v1/node-detail` (in Go, `build.ResolveNodeDetail`) summarises one node over
+one window from instant queries. It is not a graph build: it reads no `ALERTS`,
+Harvest or service-graph series. The pod list comes from one
+[label query](upstream-backend-routing.md#label-query) on `kube_pod_info`; the
+other eleven queries are listed under
+[Node detail query](upstream-backend-routing.md#node-detail-query).
+
+`M` stands for the request's `az`, `env`, `cluster` and `node` matchers.
+`<r>` is `cpu`, `memory` or `io`, and `<k>` is `waiting` or `stalled`.
+
+| Series | Selector | Read for |
+|---|---|---|
+| `kube_pod_info` | `M` | the pod list, UIDs, `host_network` |
+| `kube_node_status_capacity` | `resource=~"cpu\|memory",M` | node capacity (kube-state-metrics, `ksm` family) |
+| `container_cpu_usage_seconds_total` | pod containers: `container!="",container!="POD",namespace!="",pod!="",M` | pod CPU |
+| | `id="/",M` | node CPU |
+| | `M` | which steps cAdvisor covered |
+| `container_memory_working_set_bytes` | pod containers, as above | pod memory |
+| | `id="/",M` | node memory |
+| | `M` | the number of samples a step should hold |
+| `container_pressure_<r>_<k>_seconds_total` | pod cgroup: `container="",image="",namespace!="",pod!="",M` | pod PSI |
+| | pod containers, as above | container PSI |
+| `container_cpu_cfs_periods_total`, `container_cpu_cfs_throttled_periods_total` | pod containers and the pod cgroup: `container!="POD",namespace!="",pod!="",M` | CPU limit throttling |
+| `node_pressure_{cpu,memory,io}_waiting_seconds_total`, `node_pressure_{memory,io}_stalled_seconds_total` | `M` | node PSI, and the weight of every figure under pressure |
+
+All but the capacity read belong to the `kubelet` family, except the pod list
+(`ksm`). **node_exporter must be ingested into the same store as cAdvisor**: the
+figures under pressure multiply the two inside one query. `image=""` keeps out
+containerd's pause container, which also has `container=""`.
+
+### Requirements
+
+- **Pod and container PSI** come from the kubelet's `/metrics/cadvisor`. The
+  `KubeletPSI` feature gate is on by default from Kubernetes 1.34 (beta) and
+  locked on from 1.36 (GA). The node needs Linux 4.20 or later, cgroup v2 and a
+  kernel built with `CONFIG_PSI=y`. Some distributions build PSI in but leave it
+  off until the kernel is booted with `psi=1`
+  ([Kubernetes PSI reference](https://kubernetes.io/docs/reference/instrumentation/understand-psi-metrics/)).
+  On 1.34 and 1.35 a kubelet whose kernel collects nothing exports zeros, which
+  the answer reports as `all_zero`.
+- **Node PSI** comes from node_exporter's `pressure` collector, which is enabled
+  by default.
+- **Labels.** cAdvisor and node_exporter series need `cluster`, the configured
+  `az` / `env` labels and `node`. node_exporter does not add `node` by itself,
+  and several charts do not add it either (see below). cAdvisor series also need
+  `namespace`, `pod`, `container`, `image` and `id` as the kubelet emits them.
+- **kube-state-metrics** provides `kube_pod_info` (with `host_network`) and
+  `kube_node_status_capacity`.
+
+Without the pressure series the route still answers, and its status fields say
+what is missing.
+
+### Chart defaults
+
+Read from each chart's default values and templates; a later version may differ.
+Apply a change, then run the [check queries](#check-queries).
+
+| Chart and version read | What its defaults do | What to change |
+|---|---|---|
+| kube-prometheus-stack 96.11.0 | `kubelet.serviceMonitor.cAdvisorMetricRelabelings` ends with a rule that drops every cgroup series without a `pod` (`sourceLabels: [id, pod]`, `regex: '.+;'`). The root cgroup goes with them, so node CPU and memory usage, `share`, `unattributed_share` and `utilization_under_pressure` are absent | Copy the list into your values and change that regex to `'/.+;'`, which keeps `id="/"`. A list in your values replaces the whole default |
+| | The node-exporter ServiceMonitor has no relabeling, so its series carry no `node` and node PSI is `absent` | Add to `prometheus-node-exporter.prometheus.monitor.relabelings`: `sourceLabels: [__meta_kubernetes_pod_node_name]`, `targetLabel: node` |
+| victoria-metrics-k8s-stack 0.102.0 | `kubelet.vmScrape.spec.metricRelabelConfigs` has `labeldrop` with `regex: (id\|name)`, applied to the cAdvisor scrape. No series carries `id="/"`, so the node figures listed above are absent; cgroups that differed only by `id` also merge into one series, which can distort pod memory usage | Set `kubelet.vmScrapes.cadvisor.spec.metricRelabelConfigs` to the default list without `id` |
+| | The node-exporter scrape adds no `node` label (the VictoriaMetrics operator sets it for node targets, not for pod targets) | Add a `relabelConfigs` entry from `__meta_kubernetes_pod_node_name` to `node` under `prometheus-node-exporter.vmScrape.spec.endpoints` |
+| | The kube-state-metrics scrape has `labeldrop` with `regex: (uid\|container_id\|image_id)`, so `uids` is empty. The graph routes identify pods by `uid` | Remove `uid` from that rule |
+| OpenShift monitoring (cluster-monitoring-operator, commit `6471cbc`) | The kubelet ServiceMonitor drops nothing this route reads | Nothing |
+| | node_exporter runs with the `pressure` collector, but the ServiceMonitor puts the node name in `instance` and adds no `node`. The operator manages that object, so it cannot be edited | Where the series leave the platform, copy `instance` to `node` for `job="node-exporter"`, for example with `writeRelabelConfigs` on remote write (not verified here) |
+| | The nodes may boot with PSI off. Red Hat documents enabling it with a `MachineConfig` that adds `psi=1` (OpenShift 4.21) | Check `/proc/cmdline` on a node |
+| Grafana k8s-monitoring 4.6.4 | The cAdvisor allow list has no `container_pressure_*`, so both pod and container PSI are `absent` | `clusterMetrics.cadvisor.metricsTuning.includeMetrics: ["container_pressure_.*"]` |
+| | `dropEmptyContainerLabels` and `dropEmptyImageLabels` drop the CPU, memory and pressure series whose `container` or `image` is empty: the pod cgroup's pressure and the root cgroup | Set both to `false` under `clusterMetrics.cadvisor.metricsTuning` |
+| | The Linux host allow list has no `node_pressure_*`, and node_exporter series name the node in `instance` only | `hostMetrics.linuxHosts.metricsTuning.includeMetrics: ["node_pressure_.*"]`, and copy `instance` to `node` in `hostMetrics.linuxHosts.extraMetricProcessingRules` |
+
+None of these charts adds `az` or `env`; set them as external labels.
+
+### Check queries
+
+Replace the four matcher values (and the `az` / `env` label names, if
+configured otherwise). Each should return a number; an empty result means the
+series is not in the store under those labels. The last two CPU period counts
+are also empty on a node where nothing has a CPU limit.
+
+```promql
+count(kube_pod_info{az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(kube_node_status_capacity{resource=~"cpu|memory",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+
+count(container_cpu_usage_seconds_total{container!="",container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_cpu_usage_seconds_total{id="/",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_memory_working_set_bytes{container!="",container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_memory_working_set_bytes{id="/",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+
+# Pod PSI: the pod's own cgroup.
+count(container_pressure_cpu_waiting_seconds_total{container="",image="",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_cpu_stalled_seconds_total{container="",image="",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_memory_waiting_seconds_total{container="",image="",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_memory_stalled_seconds_total{container="",image="",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_io_waiting_seconds_total{container="",image="",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_io_stalled_seconds_total{container="",image="",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+
+# Container PSI.
+count(container_pressure_cpu_waiting_seconds_total{container!="",container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_cpu_stalled_seconds_total{container!="",container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_memory_waiting_seconds_total{container!="",container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_memory_stalled_seconds_total{container!="",container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_io_waiting_seconds_total{container!="",container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_pressure_io_stalled_seconds_total{container!="",container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+
+# Node PSI (node_exporter).
+count(node_pressure_cpu_waiting_seconds_total{az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(node_pressure_memory_waiting_seconds_total{az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(node_pressure_memory_stalled_seconds_total{az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(node_pressure_io_waiting_seconds_total{az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(node_pressure_io_stalled_seconds_total{az="zone-a",env="prod",cluster="c1",node="worker-1"})
+
+# CPU limit throttling.
+count(container_cpu_cfs_periods_total{container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+count(container_cpu_cfs_throttled_periods_total{container!="POD",namespace!="",pod!="",az="zone-a",env="prod",cluster="c1",node="worker-1"})
+```
+
+## Reading a node detail
+
+A node detail is evidence, not a verdict. PSI (pressure stall information) says
+**who waited, not who caused it**. `waiting` is the share of time in which at
+least one task waited for the resource, `stalled` the share in which every
+non-idle task did. A waiting ratio of 0.2 means held up a fifth of the time.
+The node's ratio is neither the sum nor the maximum of its pods': in a
+measurement on an 8-core machine, one container limited to 0.5 CPU raised the
+machine's CPU waiting to 0.74, and adding four unlimited busy loops lowered it to
+0.25.
+
+### Where each PSI series ends up
+
+| PSI series | Read from | Fields it feeds |
+|---|---|---|
+| `node_pressure_<r>_waiting_seconds_total` | node_exporter | node `psi.waiting`, `psi.waiting_peak`; the weight of every `..._under_pressure` figure, and through it `share`, `unattributed_share` and `utilization_under_pressure` |
+| `node_pressure_{memory,io}_stalled_seconds_total` | node_exporter | node `psi.stalled` |
+| `container_pressure_<r>_waiting_seconds_total` | cAdvisor, pod and container rows | pod and container `psi.waiting` and `psi.waiting_under_pressure`; `other_waiting_pods` from the pod rows; the raw CPU counter gives `all_zero` |
+| `container_pressure_<r>_stalled_seconds_total` | cAdvisor, pod and container rows | pod and container `psi.stalled` and `psi.stalled_under_pressure` |
+
+### Four cases
+
+"Under pressure" means weighted by the node's waiting at each step, so it
+describes the moments in which work waited.
+
+| Case | Figures that identify it |
+|---|---|
+| One pod takes most of the node and hurts others | the node's `psi.waiting` or `psi.waiting_peak` high and `utilization_under_pressure` near 1; that pod's `share` high; its `other_waiting_pods` above 0; other pods' `psi.waiting_under_pressure` high |
+| Too many pods on the node | `utilization_under_pressure` near 1, no pod with a large `share`, many pods waiting, so `other_waiting_pods` is high on all of them |
+| A pod held back by its own CPU limit | the node's CPU `psi.waiting` high while `utilization_under_pressure` is low; that pod's `throttled_under_pressure` high; its `other_waiting_pods` 0 when it is the only such pod; other pods throttled at the same time are counted too |
+| A daemon outside any pod | `utilization_under_pressure` near 1 and `unattributed_share` high while every pod's `share` is small. A pod whose usage series are missing also counts as unattributed |
+
+`usage_under_pressure` above `usage` means that the pod used more while the node
+waited; pods that were held up can show that too. A pod that is large all the
+time shows no difference or a slightly lower value, so judge it by its `share`. A
+lower value together with a small `share` and a high `psi.waiting_under_pressure`
+is a pod that was pushed aside.
+
+### Fields
+
+`node` carries `cluster` (the `<az>-<env>-<cluster>` identity), `name`,
+`psi_status` and `cpu`, `memory`, `io`. Each of `pods[]` carries `namespace`,
+`name`, `uids`, `host_network`, `cpu`, `memory`, `io` and `containers[]`
+(`name`, `cpu`, `memory`, `io`, each holding only `psi`). Beside them the body
+carries `apiVersion`, `pod_psi_status`, `container_psi_status`,
+`waiting_threshold` and, when a read failed, `failed_inputs`. Pods are ordered
+by namespace and name, which is not a ranking. A figure that is not known is
+absent, never `null` or 0.
+
+| Field | On | Meaning |
+|---|---|---|
+| `psi.waiting`, `psi.stalled` | node, pod, container | mean over the window. The node has no CPU `stalled` |
+| `psi.waiting_peak` | node | the highest step |
+| `psi.waiting_under_pressure`, `psi.stalled_under_pressure` | pod, container | the same, weighted by the node's waiting |
+| `usage`, `usage_under_pressure` | node and pod `cpu` (cores), `memory` (working-set bytes) | mean, and weighted mean. Time in which a pod has no sample counts as 0; steps with no cAdvisor data for the node at all are left out |
+| `share` | pod `cpu`, `memory` | the pod's `usage_under_pressure` over the node's |
+| `unattributed_share` | node `cpu`, `memory` | 1 minus the pods' shares, at least 0 |
+| `capacity`, `utilization_under_pressure` | node `cpu`, `memory` | the node's capacity, and `usage_under_pressure` over it |
+| `throttled_under_pressure` | pod `cpu` | share of CFS periods in which the limit stopped the pod's most throttled container, or the pod itself when the limit is set on the pod. Absent for a pod without a limit |
+| `other_waiting_pods` | pod | how many other listed pods had a `psi.waiting_under_pressure` of at least `waiting_threshold` (0.1) for that resource |
+
+`psi_status` (node), `pod_psi_status` and `container_psi_status` read
+`available`, `absent` (no series matched) or `failed`; the last two also
+`all_zero`. Under any status but `available` the figures it covers are absent.
+When the node's waiting for a resource is 0 throughout, there is nothing to
+weigh by, so that resource's figures under pressure, shares and
+`other_waiting_pods` are absent.
+
+### I/O
+
+For I/O there is pressure only: `psi` on the node, pods and containers, and
+`other_waiting_pods`. The figures say that work waited for storage and whose
+work it was, not which pod used the storage.
+
+For the load of NetApp volumes, ask
+`GET /v1/storage-graph?node=<name>&az=<az>&env=<env>&start=…&end=…`. Its limits:
+
+- the figures are the last value in the window, unless `io_rollup=avg` or `max`
+  is asked for;
+- a volume that several pods mount is split evenly over them
+  (`labels.attribution` = `split`), and only this node's pods are listed, so it
+  does not say which pod used it;
+- a FlexGroup volume has no aggregate and enters the chain at the SVM, and a
+  volume that does not join a claim has no figure at all;
+- `node=` is matched by name in every cluster of the selected zones;
+- a pod that has since moved to another node is not listed; ask for it with
+  `pod=<namespace>/<name>` instead of `node=`.
+
+Use of a local disk is in neither route.
+
+Not every wait for storage counts as I/O pressure. The kernel counts a task only
+while it marks it as waiting for I/O (as of Linux 6.12): buffered reads and
+writeback, on NFS too, and synchronous direct I/O on block devices are marked;
+direct I/O on NFS, the wait for an NFS commit, and `io_getevents` (libaio) on any
+storage are not. A pod working that way, as some databases do, can be held up
+with an I/O `waiting` near 0. A high value is evidence; a low one is not proof.
+
+### Limits
+
+- **Coincidence, not cause.** The figures show what happened in the same
+  minutes. There is no culprit or severity field.
+- **Requests are not compared.** A pod that takes most of a node within its
+  reservation reads like one far beyond it.
+- **A pod reclaiming memory inside its own limit** may raise the node's memory
+  pressure. A high memory `waiting` with `other_waiting_pods` of 0 on that pod is
+  the available hint.
+- **Steps.** Figures are computed over at most about 300 evaluation steps: 1
+  minute up to a 5-hour window, 5 minutes for 24 hours, 1 hour for 7 days, 6
+  hours for 30 days. A burst shorter than a step is averaged out, in
+  `waiting_peak` too, which is the highest step's mean. A shorter window gives
+  shorter steps, so ask for one to look for a short burst.
+- **The newest part of a long window is missing.** Steps fall on multiples of
+  their spacing, so a window can end up to one step early. Ask for a shorter
+  window to see a fresh incident.
+- **cAdvisor gaps.** Steps without any cAdvisor data are left out of every usage,
+  pod and under-pressure figure, but not out of the node's `psi`. If cAdvisor was
+  not scraped during the incident, the node shows the waiting while the pods and
+  `utilization_under_pressure` look harmless. To check, compare
+  `count_over_time(container_cpu_usage_seconds_total{id="/",...}[<window>])` with
+  the window divided by the scrape interval. A gap also shifts figures at the
+  steps next to it, in either direction: in a synthetic one-hour check by up to
+  17 %, mostly by at most 11 %; over 24 hours all figures were exact on
+  VictoriaMetrics. A node whose cAdvisor series began less than one step's
+  lookback before the last step is answered as having no usage series.
+- **Containers that restart every few minutes** are less exact on a Prometheus
+  engine: over 24 hours it read one that restarted every 5 minutes 25 to 44 % off.
+- **Capacity** comes from kube-state-metrics. A store without
+  `kube_node_status_capacity` omits `capacity` and
+  `utilization_under_pressure` only.
+- **Stores.** When a zone's node_exporter and cAdvisor series sit in different
+  `kubelet` stores, every figure under pressure is absent and the server logs a
+  Warn. When several `kubelet` stores hold the node, each query takes the answer
+  of the first one by name that has any: what only another store saw is missing,
+  and two figures may cover different parts of the window.
+- **Size.** A pod's container entry is about 400 bytes, so 900 containers add
+  about 0.4 MB. One answer for a node with 300 pods is about 16 000 series in the
+  query cache (`--query-cache-max-series`, default 100000); polling every 30 s
+  keeps about two answers resident. At the bound of 1000 pods and 5000
+  containers one answer is about 78 000 and pushes other results out; raise the
+  budget if you poll nodes that large. More than 1000 pods or 5000 containers is
+  refused (`too_many_series`), never truncated.
+- **Cost.** A request that misses the cache starts 12 queries at once, more than
+  a third of one store's 32 concurrency slots, and they are heavier than a graph
+  build's. Their cost on a production store is unmeasured; `--max-window` bounds
+  it.
 
 ## traces service-graph (3)
 
@@ -975,6 +1279,9 @@ These are sometimes confused with the catalog above:
 | `storage-flow` | Harvest hop A (claim → SVM / aggregate / controller) + `kube_pod_spec_volumes_persistentvolumeclaims_info` + `kube_pod_info`. Emitted only by `GET /v1/storage-graph` |
 
 ## Verifying the store
+
+This checks the graph inputs. The series of the node detail and of the pressure
+opt-in have their own [check queries](#check-queries).
 
 Against centralised VictoriaMetrics:
 

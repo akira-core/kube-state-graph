@@ -21,7 +21,7 @@ service-graph) plus the `up` diagnostic probe.
 | KSM collector (`--resources`) | API group / resource | Series the graph reads |
 |---|---|---|
 | `pods` | `""` / `pods` | `kube_pod_info`, `kube_pod_owner`, `kube_pod_container_info`, `kube_pod_spec_volumes_persistentvolumeclaims_info` |
-| `nodes` | `""` / `nodes` | `kube_node_info`, `kube_node_labels`, `kube_node_status_addresses`, `kube_node_status_condition` |
+| `nodes` | `""` / `nodes` | `kube_node_info`, `kube_node_labels`, `kube_node_status_addresses`, `kube_node_status_condition`. `GET /v1/node-detail` also reads `kube_node_status_capacity` |
 | `services` | `""` / `services` | `kube_service_info`, `kube_service_annotations` |
 | `persistentvolumeclaims` | `""` / `persistentvolumeclaims` | `kube_persistentvolumeclaim_info`, `kube_persistentvolumeclaim_annotations` |
 | `replicasets` | `apps` / `replicasets` | `kube_replicaset_owner`, `kube_replicaset_annotations` |
@@ -71,7 +71,7 @@ collectors:
   - jobs
   - statefulsets
 
-# Optional cardinality guard: expose only the series the graph reads. Drop this
+# Optional cardinality guard: expose only the series this server reads. Drop this
 # block if other consumers scrape the same KSM.
 metricAllowlist:
   - kube_pod_info
@@ -97,6 +97,8 @@ metricAllowlist:
   - kube_replicaset_annotations
   - kube_job_annotations
   - kube_cronjob_annotations
+  # GET /v1/node-detail only; no graph build reads it.
+  - kube_node_status_capacity
 
 # Labels and annotations that are NOT KSM defaults.
 metricLabelsAllowlist:
