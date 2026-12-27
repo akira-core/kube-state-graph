@@ -28,7 +28,7 @@ The query layer SHALL offer Go consumers an instant query that accepts only the 
 
 ### Requirement: One store answers a node detail query whole
 
-When several selected backends return rows for a `kubelet` query of the `node-detail` capability, the result SHALL be the whole answer of the first of them by name, never a merge of rows, because its sums are only meaningful beside the divisor the same store returned. A store that holds none of the series a query sums, or that observed no step, SHALL return no row. The node-capacity query SHALL merge as any instant query does.
+As an exception to the fan-out merge and de-duplication requirements, when several selected backends return rows for a `kubelet` query of the `node-detail` capability, the result SHALL be the whole answer of the first of them by name, never a merge of rows, because its sums are only meaningful beside the divisor the same store returned. The node-capacity query SHALL merge as any instant query does.
 
 #### Scenario: Two stores with unequal history
 
@@ -44,7 +44,17 @@ When several selected backends return rows for a `kubelet` query of the `node-de
 #### Scenario: First store was just added
 
 - **WHEN** store `a` holds less than one lookback of the node's series and store `b` the whole window
-- **THEN** every usage and pressure figure is the one store `b` alone gives
+- **THEN** every usage figure, every pod and container pressure figure and every under-pressure figure is the one store `b` alone gives
+- **AND** the node's own `waiting`, `waiting_peak` and `stalled` may be those of store `a`
+
+### Requirement: Stores that do not answer a node detail query
+
+A store that observed no step SHALL return no row, except for the node's own pressure, which any store holding the node's pressure series answers. A store that holds none of the series a query sums SHALL return no row for pod usage and for pod or container pressure. For node usage and for figures under pressure it MAY still answer, and the figures it lacks are then unknown.
+
+#### Scenario: Store without pod usage
+
+- **WHEN** store `a` holds only the node's root-cgroup series and store `b` holds the node's and its pods' series
+- **THEN** every pod's `usage` is the one store `b` gives
 
 ## MODIFIED Requirements
 

@@ -941,7 +941,7 @@ The server SHALL expose `GET /metrics` in Prometheus exposition format including
 
 ### Requirement: Per-build timeout (graph endpoints)
 
-For `GET /v1/graph`, the server SHALL apply a configurable per-build `context.WithTimeout` derived from `--build-timeout` (default 15 seconds), and on `context.DeadlineExceeded` SHALL abort the build and respond `504 Gateway Timeout` with `reason: "timeout"`.
+For `GET /v1/graph` and `GET /v1/node-detail`, the server SHALL apply a configurable per-build `context.WithTimeout` derived from `--build-timeout` (default 15 seconds), and on `context.DeadlineExceeded` SHALL abort the build or node detail and respond `504 Gateway Timeout` with `reason: "timeout"`.
 
 #### Scenario: Timeout is counted
 
@@ -954,9 +954,15 @@ For `GET /v1/graph`, the server SHALL apply a configurable per-build `context.Wi
 - **WHEN** centralised VictoriaMetrics fails to respond to a `/v1/graph` build within `--build-timeout`
 - **THEN** the request returns 504 with `reason: "timeout"`
 
+#### Scenario: Node detail uses the same budget
+
+- **WHEN** a `/v1/node-detail` request is still reading upstream when `--build-timeout` passes, with `--api-timeout` set lower
+- **THEN** the request returns 504 with `reason: "timeout"` at `--build-timeout`, not at `--api-timeout`
+- **AND** `kube_state_graph_build_rejected_total{reason="timeout"}` is incremented once
+
 ### Requirement: Per-request timeout (non-graph endpoints)
 
-For non-graph endpoints that perform upstream calls (`GET /readyz` `up{}` probe), the server SHALL apply a `context.WithTimeout` derived from `--api-timeout` (default 5 seconds) to the upstream call, and on `context.DeadlineExceeded` SHALL respond `504 Gateway Timeout` with `reason: "timeout"`.
+For non-graph endpoints other than `GET /v1/node-detail` that perform upstream calls (`GET /readyz` `up{}` probe), the server SHALL apply a `context.WithTimeout` derived from `--api-timeout` (default 5 seconds) to the upstream call, and on `context.DeadlineExceeded` SHALL respond `503 Service Unavailable` with `reason: "upstream_unreachable"`, as for any failed readiness probe.
 
 #### Scenario: Same timeout bounds the retention probe
 
@@ -971,7 +977,7 @@ For non-graph endpoints that perform upstream calls (`GET /readyz` `up{}` probe)
 #### Scenario: Readiness probe stalls beyond api timeout
 
 - **WHEN** centralised VictoriaMetrics fails to respond to the `/readyz` `up{}` probe within `--api-timeout`
-- **THEN** the request returns 504 with `reason: "timeout"`
+- **THEN** the request returns 503 with `reason: "upstream_unreachable"`
 
 #### Scenario: Cluster discovery stalls beyond api timeout
 
@@ -2153,7 +2159,7 @@ The server SHALL bound the number of `/v1/*` requests in flight with `--max-infl
 
 ### Requirement: Optional window cap
 
-The server SHALL accept `--max-window` / `KSG_MAX_WINDOW` (a duration, default `0` = no cap; a negative value is a startup error). When it is non-zero, a request to `/v1/graph`, `/v1/storage-graph` or `/v1/k8s-graph` whose caller-supplied `end - start` exceeds it SHALL be rejected `400 Bad Request` with `reason: "invalid_range"`, after every other parameter check and before any upstream query. A window equal to the cap SHALL be accepted.
+The server SHALL accept `--max-window` / `KSG_MAX_WINDOW` (a duration, default `0` = no cap; a negative value is a startup error). When it is non-zero, a request to `/v1/graph`, `/v1/storage-graph`, `/v1/k8s-graph` or `/v1/node-detail` whose caller-supplied `end - start` exceeds it SHALL be rejected `400 Bad Request` with `reason: "invalid_range"`, after every other parameter check and before any upstream query. A window equal to the cap SHALL be accepted.
 
 #### Scenario: A window past the cap
 
@@ -2162,7 +2168,7 @@ The server SHALL accept `--max-window` / `KSG_MAX_WINDOW` (a duration, default `
 
 #### Scenario: Every graph endpoint applies it
 
-- **WHEN** the same over-cap window is sent to `/v1/storage-graph` or `/v1/k8s-graph` with an otherwise valid request
+- **WHEN** the same over-cap window is sent to `/v1/storage-graph`, `/v1/k8s-graph` or `/v1/node-detail` with an otherwise valid request
 - **THEN** each returns 400 with `reason: "invalid_range"`
 
 #### Scenario: Other parameter errors win

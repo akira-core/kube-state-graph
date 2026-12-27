@@ -63,6 +63,35 @@ func TestBuild_UpProbeError_WarnsAndProceeds(t *testing.T) {
 	assert.Contains(t, out, "probe exploded")
 }
 
+// TestBuild_UpProbeStall_BoundedByAPITimeout: a probe the upstream never
+// answers ends at Options.APITimeout, not at the caller's deadline, and the
+// build proceeds as after any other probe failure.
+func TestBuild_UpProbeStall_BoundedByAPITimeout(t *testing.T) {
+	buf := captureLogs(t)
+	q := promqlmocks.NewMockQuerier(t)
+	q.EXPECT().
+		Instant(mock.Anything, string(promql.QUpProbe), mock.Anything, mock.Anything).
+		RunAndReturn(func(ctx context.Context, _, _ string, _ time.Time) (model.Vector, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(10 * time.Second):
+				return nil, errors.New("the probe was not bounded")
+			}
+		})
+	q.EXPECT().
+		Instant(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(model.Vector{}, nil)
+
+	g, err := New(q, Options{APITimeout: 20 * time.Millisecond}, nil, nil).
+		Build(t.Context(), 5*time.Minute, probeTestEnd, promql.Selector{})
+
+	require.NoError(t, err)
+	require.NotNil(t, g)
+	assert.Empty(t, g.NodesByID)
+	assert.Contains(t, buf.String(), errProbeTimeout.Error())
+}
+
 // TestBuild_UpProbeEmpty_NoWarnProceeds: an empty up{} vector with no error is
 // not a probe failure — the build proceeds to an empty graph exactly as
 // before, with no probe-failure warn line.

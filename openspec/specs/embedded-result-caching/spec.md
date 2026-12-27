@@ -80,7 +80,7 @@ An input that the deployment does not provide SHALL NOT be reported as degraded.
 
 ### Requirement: Degradation stays out of the response body
 
-The degraded inputs SHALL be available to in-process callers only. No response body, response header or element attribute SHALL carry them, and a body SHALL be byte-identical to the one produced before they were reported.
+The degraded inputs of a graph build SHALL be available to in-process callers only. No graph response body, response header or element attribute SHALL carry them, and a graph body SHALL be byte-identical to the one produced before they were reported. A node detail is not a graph build and names its failed inputs in its own body (the `node-detail` capability).
 
 #### Scenario: Body of a degraded build
 
@@ -166,7 +166,7 @@ The key SHALL describe the request only, and the documentation SHALL state that 
 
 ### Requirement: Body version
 
-The engine SHALL publish a version number for its bodies, and every key SHALL include it. The version SHALL be raised in each change that can alter a body for the same request and the same upstream data.
+The engine SHALL publish a version number for its graph bodies, and every key SHALL include it. The version SHALL be raised in each change that can alter a graph body for the same request and the same upstream data. The node detail body has no key and SHALL NOT be covered by this version.
 
 #### Scenario: Version separates keys
 
@@ -175,8 +175,13 @@ The engine SHALL publish a version number for its bodies, and every key SHALL in
 
 #### Scenario: Changed golden body without a new version
 
-- **WHEN** a change alters a golden response body and leaves the version as it was
+- **WHEN** a change alters a golden graph body and leaves the version as it was
 - **THEN** the test suite fails and names the version to raise, also when the same change adds other golden bodies
+
+#### Scenario: Changed node detail body
+
+- **WHEN** a change alters only a golden node detail body
+- **THEN** the version stays as it was and stored graph bodies stay valid
 
 ### Requirement: An ended context is never a finished graph
 

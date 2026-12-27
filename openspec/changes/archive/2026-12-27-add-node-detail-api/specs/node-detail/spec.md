@@ -27,7 +27,7 @@ The server SHALL serve `GET /v1/node-detail`, which answers for exactly one node
 
 ### Requirement: Node identity parameters
 
-`cluster` (the RAW name), `az`, `env` and `node` SHALL each be required and carry one distinct non-empty value. Errors SHALL be reported in this order: the window errors shared with the graph routes and the 2-minute minimum, then `missing_cluster`, `missing_az`, `missing_env`, `missing_node`, then `invalid_scope` for two different values of one parameter, a value longer than 253 bytes, or a control character. Each is a 400 and issues no upstream query. Any other parameter SHALL be ignored.
+`cluster` (the RAW name), `az`, `env` and `node` SHALL each be required and carry one distinct non-empty value. Errors SHALL be reported in this order: window errors and the 2-minute minimum, `missing_cluster`, `missing_az`, `missing_env`, `missing_node`, `invalid_scope` (two different values, or a value over 253 bytes, not valid UTF-8 or holding a control character), then the `--max-window` cap. Each is a 400 without any upstream query. Any other parameter SHALL be ignored.
 
 #### Scenario: Missing node
 
@@ -89,7 +89,7 @@ A window shorter than 2 minutes SHALL be rejected with 400 `invalid_range`, beca
 
 ### Requirement: Window is evaluated in steps
 
-Every figure SHALL be computed over evaluation steps whose spacing depends only on the window length: the shortest of 1, 2, 5, 10, 15 and 30 minutes and 1, 2, 6, 12 and 24 hours that gives at most 300 steps, or for a longer window the fewest whole days that do. The value at a step SHALL be read over the larger of the spacing and 2 minutes. Steps SHALL fall on whole multiples of the spacing since the Unix epoch.
+Every figure except the node's `capacity`, its last value in the window, SHALL be computed over evaluation steps whose spacing depends only on the window length: the shortest of 1, 2, 5, 10, 15 and 30 minutes and 1, 2, 6, 12 and 24 hours that gives at most 300 steps, or for a longer window the fewest whole days that do. The value at a step SHALL be read over the larger of the spacing and 2 minutes. Steps SHALL fall on whole multiples of the spacing since the Unix epoch.
 
 #### Scenario: One-hour window
 
@@ -104,11 +104,11 @@ Every figure SHALL be computed over evaluation steps whose spacing depends only 
 #### Scenario: End between two steps
 
 - **WHEN** a 24-hour window ends at 12:04:30
-- **THEN** the last step is 12:00:00, and what happened after it is in no figure
+- **THEN** the last step is 12:00:00, and what happened after it is in no figure but `capacity` and the `utilization_under_pressure` divided by it
 
 ### Requirement: Steps without node data are left out
 
-A step SHALL count toward the figures read from cAdvisor only when some cAdvisor CPU series of the node had a sample at both ends of the step's lookback. Any other step SHALL be left out for the node and every pod alike, together with its pressure weight, because it is missing data and not zero usage. The node's own waiting figures SHALL NOT be affected.
+A step SHALL count toward the figures read from cAdvisor only when the node's cAdvisor CPU series had a sample both in the 2 minutes before the step and in the 2 minutes before the start of its lookback. Any other step SHALL be left out for the node and every pod alike, together with its pressure weight, because it is missing data and not zero usage. The node's own waiting figures SHALL NOT be affected.
 
 #### Scenario: Scrapes fail while the node is starved
 
@@ -117,7 +117,7 @@ A step SHALL count toward the figures read from cAdvisor only when some cAdvisor
 
 ### Requirement: Pods listed in a node detail
 
-The summary SHALL list every pod kube-state-metrics placed on the node during the window and every pod a CPU or memory usage series names, ordered by namespace and then name. The order SHALL NOT express a ranking. A pod known only from usage series, or listed without a `uid` label, SHALL carry no UIDs.
+The summary SHALL list every pod kube-state-metrics placed on the node during the window or the one lookback before its start, and every pod a CPU or memory usage series names, ordered by namespace and then name. The order SHALL NOT express a ranking. A pod known only from usage series, or listed without a `uid` label, SHALL carry no UIDs.
 
 #### Scenario: Pod that left the node
 
@@ -155,7 +155,7 @@ Every ratio read from pressure stall information SHALL sit in an object named `p
 
 ### Requirement: Node waiting ratio
 
-For CPU, memory and I/O the summary SHALL report the fraction of time in which at least one task on the node was waiting for that resource: the mean over all steps (`waiting`) and the highest step (`waiting_peak`). For memory and I/O it SHALL also report the mean fraction in which every non-idle task was waiting (`stalled`). It SHALL NOT report `stalled` for CPU, which the kernel does not define for a whole machine. A ratio above 1, which scrape timing can produce, SHALL be reported as 1.
+For CPU, memory and I/O the summary SHALL report the fraction of time in which at least one task on the node was waiting for that resource: the mean over every step that has node pressure data (`waiting`) and the highest such step (`waiting_peak`). For memory and I/O, but not for CPU, where the kernel does not define it for a whole machine, it SHALL also report the mean fraction in which every non-idle task was waiting (`stalled`). A ratio above 1 SHALL be reported as 1.
 
 #### Scenario: Short burst in a long window
 
@@ -212,7 +212,7 @@ For each resource, a figure named `..._under_pressure` SHALL be the mean of the 
 
 ### Requirement: Weighting needs pressure and usage in one store
 
-Under-pressure figures SHALL be computed only where one upstream store holds both the node's pressure series and the cAdvisor series. When the node's waiting ratio is above 0 but no store holds both, every under-pressure figure and what derives from it SHALL be omitted, never 0, a Warn SHALL be logged, and all other figures SHALL still be reported.
+Under-pressure figures SHALL be computed only where one upstream store holds both the node's pressure series and the cAdvisor series. When no store holds both, every under-pressure figure and what derives from it SHALL be omitted, never 0, and all other figures SHALL still be reported. A Warn SHALL be logged when, in that case, the node's CPU waiting ratio is above 0.
 
 #### Scenario: Two kubelet stores in one zone
 
@@ -449,7 +449,7 @@ A failed read of the pod list, pod CPU, pod memory or node usage SHALL fail the 
 
 ### Requirement: Unobserved node
 
-When kube-state-metrics lists no pod on the node and no CPU or memory usage series names it, the server SHALL return 404 with `reason: "node_not_observed"` and a message naming the cluster, `az`, `env` and node it looked for. It SHALL NOT return an empty summary, because a mistyped name and an absent node look the same.
+When kube-state-metrics lists no pod on the node and none of its CPU or memory usage series has a value at a counted step, the server SHALL return 404 with `reason: "node_not_observed"` and a message naming the cluster, `az`, `env` and node it looked for. It SHALL NOT return an empty summary, because a mistyped name and an absent node look the same.
 
 #### Scenario: Mistyped node name
 
@@ -463,7 +463,7 @@ When kube-state-metrics lists no pod on the node and no CPU or memory usage seri
 
 ### Requirement: Pods without any usage series
 
-When kube-state-metrics lists pods on the node but no pod CPU or memory series matched, the server SHALL return 404 with `reason: "no_usage_series"`, because the cAdvisor series are missing or lack the identity labels and a retry cannot help.
+When kube-state-metrics lists pods on the node but no pod CPU or memory series has a value at a counted step, the server SHALL return 404 with `reason: "no_usage_series"`. The cAdvisor series are missing, lack the identity labels, or began less than one lookback before the last step; only in the last case can a later request help.
 
 #### Scenario: Wrong labels on cAdvisor series
 
@@ -552,7 +552,7 @@ One node detail SHALL issue at most 12 logical upstream queries, whatever the nu
 
 ### Requirement: A node detail is not a graph build
 
-A node detail SHALL NOT count as a graph build: it SHALL read no `ALERTS` and no service-graph series, SHALL NOT change a last-build gauge, and has no request key or body version. A reload of the routing table MAY fall between two of its queries.
+A node detail is not a graph build: it SHALL read no `ALERTS` and no service-graph series, SHALL NOT change a last-build gauge or a build or serialise duration histogram, and has no request key or body version. Its timeout is still counted in `kube_state_graph_build_rejected_total`. A reload of the routing table MAY fall between two of its queries.
 
 #### Scenario: Alert store down
 
@@ -561,7 +561,7 @@ A node detail SHALL NOT count as a graph build: it SHALL read no `ALERTS` and no
 
 ### Requirement: Node detail errors do not leak upstream details
 
-An error body of this route SHALL carry only a fixed message or one built from the request's own bounded values. It SHALL NOT carry an upstream address, query text or error text.
+An error body of this route SHALL carry only fixed text, the request's own bounded values, a server limit, the name of the logical query that failed, and the number of pods listed on the node. It SHALL NOT carry an upstream address, query text or error text.
 
 #### Scenario: Store unreachable
 

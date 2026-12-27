@@ -4,7 +4,7 @@
 
 ### Requirement: Pressure data is opt-in
 
-A request SHALL be able to ask for pressure data. With the opt-in on, it SHALL issue exactly four more range queries, one each for CPU, memory and I/O pressure and one for CPU throttling, on the same start, end, step and lookback. With it off, the queries, the result and the failure behaviour SHALL be exactly those of a request without this feature, and the pressure status SHALL read as not requested. This opt-in needs no instant querier and adds no label-key rule.
+A request SHALL be able to ask for pressure data. With the pressure opt-in on, it SHALL issue exactly four more range queries, one each for CPU, memory and I/O pressure and one for CPU throttling, on the same start, end, step and lookback. With it off, the queries, the result and the failure behaviour SHALL be exactly those of a request without this feature, and the pressure status SHALL read as not requested. This opt-in needs no instant querier and adds no label-key rule.
 
 #### Scenario: Opt-in off
 
@@ -18,7 +18,7 @@ A request SHALL be able to ask for pressure data. With the opt-in on, it SHALL i
 
 ### Requirement: Pressure series returned
 
-With the opt-in on, the node SHALL carry waiting ratios for CPU, memory and I/O and stalled ratios for memory and I/O, read from node_exporter. Each pod SHALL carry waiting and stalled ratios for all three, read from the pod's own cgroup and never summed over containers. The node SHALL carry no stalled ratio for CPU, which the kernel does not define for a whole machine.
+With the pressure opt-in on, the node SHALL carry waiting ratios for CPU, memory and I/O and stalled ratios for memory and I/O, read from node_exporter. Each pod SHALL carry waiting and stalled ratios for all three, read from the pod's own cgroup and never summed over containers. The node SHALL carry no stalled ratio for CPU, which the kernel does not define for a whole machine.
 
 #### Scenario: Pod waiting series
 
@@ -32,7 +32,7 @@ With the opt-in on, the node SHALL carry waiting ratios for CPU, memory and I/O 
 
 ### Requirement: Throttled series returned
 
-With the opt-in on, each pod SHALL also carry the ratio of CPU periods in which a limit stopped its most throttled container, or the pod itself when the limit is set on the pod.
+With the pressure opt-in on, each pod SHALL also carry the ratio of CPU periods in which a limit stopped its most throttled container, or the pod itself when the limit is set on the pod.
 
 #### Scenario: Pod without a CPU limit
 
@@ -55,7 +55,7 @@ The points of a pressure series SHALL follow the same rule as every other series
 
 ### Requirement: Pressure data status is explicit
 
-With the opt-in on, the result SHALL state a status for the node's and for the pods' pressure data separately: available, absent when no series matched, or failed when a read failed. For the pods it SHALL also be able to state all-zero, when every pod's cumulative CPU waiting counter read 0 throughout, which means the kernel collected nothing. When only some reads failed, the series that were read SHALL be kept and the status SHALL be failed.
+With the pressure opt-in on, the result SHALL state a status for the node's and for the pods' pressure data separately: available, absent when no series matched, or failed when a read failed. For the pods it SHALL also be able to state all-zero, when every pod's cumulative CPU waiting counter read 0 throughout, which means the kernel collected nothing. When only some reads failed, the series that were read SHALL be kept.
 
 #### Scenario: Store without node pressure
 
@@ -71,6 +71,15 @@ With the opt-in on, the result SHALL state a status for the node's and for the p
 
 - **WHEN** the I/O pressure query fails and the CPU and memory ones succeed
 - **THEN** the CPU and memory pressure series are returned and both statuses are failed
+
+### Requirement: Throttling counts toward the pod status only
+
+A failed CPU throttling read SHALL mark the pods' pressure status failed and leave the node's as it is. Throttled series alone SHALL NOT make the pods' status available.
+
+#### Scenario: Only the throttling read fails
+
+- **WHEN** the three pressure reads return series and the throttling read fails upstream
+- **THEN** the node status is available and the pod status is failed
 
 ### Requirement: Pressure series do not decide the outcome
 
@@ -145,7 +154,7 @@ The request SHALL fail if any of its upstream queries fails, including a backend
 
 ### Requirement: The series bound is checked in a fixed order
 
-The bound SHALL be checked after every query returned, in the order pod CPU, pod memory, pod receive, pod transmit, node CPU, node memory, node receive, node transmit, then with the pressure opt-in on CPU pressure, memory pressure, I/O pressure, CPU throttling, and the error SHALL name the first query over it, whichever query returned first. The node network queries count one stream per interface, and a CNI that gives each pod its own host-side interface (Calico `cali*`) adds one per pod name.
+The bound SHALL be checked after every query returned, in the order pod CPU, pod memory, pod receive, pod transmit, node CPU, node memory, node receive, node transmit, then, with the pressure opt-in on, CPU pressure, memory pressure, I/O pressure, CPU throttling, and the error SHALL name the first query over it, whichever query returned first. The node network queries count one stream per interface, and a CNI that gives each pod its own host-side interface (Calico `cali*`) adds one per pod name.
 
 #### Scenario: Two queries over the bound
 
