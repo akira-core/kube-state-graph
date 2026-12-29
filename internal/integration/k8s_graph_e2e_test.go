@@ -44,7 +44,7 @@ kube_node_status_condition{cluster="c1",node="kg-worker-1",condition="Ready",sta
 kube_pod_owner{cluster="c1",namespace="kgshop",pod="kg-orders-0",owner_kind="ReplicaSet",owner_name="kg-orders-7d9",owner_is_controller="true",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_pod_owner{cluster="c1",namespace="kgshop",pod="kg-orders-1",owner_kind="ReplicaSet",owner_name="kg-orders-7d9",owner_is_controller="true",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_replicaset_owner{cluster="c1",namespace="kgshop",replicaset="kg-orders-7d9",owner_kind="Deployment",owner_name="kg-orders",owner_is_controller="true",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
-kube_deployment_annotations{cluster="c1",namespace="kgshop",deployment="kg-orders",annotation_argocd_argoproj_io_tracking_id="kg-checkout:apps/Deployment:kgshop/kg-orders",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
+kube_deployment_labels{cluster="c1",namespace="kgshop",deployment="kg-orders",label_app_kubernetes_io_instance="kg-checkout",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_persistentvolumeclaim_info{cluster="c1",namespace="kgshop",persistentvolumeclaim="kg-shared",storageclass="netapp-nas",volumename="pvc-kg-shared",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_persistentvolumeclaim_info{cluster="c1",namespace="kgshop",persistentvolumeclaim="kg-unmounted",storageclass="netapp-nas",volumename="pvc-kg-unmounted",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_pod_spec_volumes_persistentvolumeclaims_info{cluster="c1",namespace="kgshop",pod="kg-orders-0",persistentvolumeclaim="kg-shared",volume="data",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
@@ -61,7 +61,7 @@ ALERTS{alertname="KgPodWarning",alertstate="firing",severity="warning",cluster="
 	for _, series := range []string{
 		`volume_labels{volume="trident_pvc_kg_shared",test=` + strconv.Quote(disc) + `}`,
 		`kube_pod_info{pod="kg-web-0",test=` + strconv.Quote(disc) + `}`,
-		`kube_deployment_annotations{deployment="kg-orders",test=` + strconv.Quote(disc) + `}`,
+		`kube_deployment_labels{deployment="kg-orders",test=` + strconv.Quote(disc) + `}`,
 		`kubelet_volume_stats_used_bytes{persistentvolumeclaim="kg-shared",test=` + strconv.Quote(disc) + `}`,
 	} {
 		s.Require().True(s.WaitForSeries(series, fixedNow, 30*time.Second), "VM did not observe %s", series)

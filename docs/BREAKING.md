@@ -1,3 +1,48 @@
+# BREAKING — the Application source is a choice of one: label or annotation
+
+*Change: `exclusive-application-source`.*
+
+**What changed.** `--application-source` / `KSG_APPLICATION_SOURCE`, and `ApplicationSource` in the Go packages, now select the only source an ArgoCD Application is read from. The values and the default (`label`) are the same; the meaning of `label` is not:
+
+| | `label` before | `label` now | `annotation` |
+|---|---|---|---|
+| Deployment, StatefulSet, CronJob | label, then annotation | label | annotation |
+| DaemonSet, bare ReplicaSet, Job | annotation | label | annotation |
+| Service, PersistentVolumeClaim | annotation | label | annotation |
+
+Label is `app.kubernetes.io/instance`, taken verbatim. Annotation is `argocd.argoproj.io/tracking-id` up to its first `:`. The source that is not selected is neither queried nor used, and nothing falls back to it. This holds for `/v1/graph`, `/v1/storage-graph` (the `application=` root included), `/v1/k8s-graph`, `/v1/node-detail` and the Go lookups. The queries and graph bodies of `annotation` do not change.
+
+**Who is affected.** Every deployment on the default source:
+
+- An object with a tracking-id and no instance label loses its Application, as do the pods it controls. That is every DaemonSet, ReplicaSet, Job, Service and claim until kube-state-metrics exports their labels.
+- A Job or a claim with an instance label of its own shows that value. Helm charts commonly set it to the release name, on Jobs and volume claim templates too. It decides before the CronJob's label, or before the Application a claim inherits from its pods.
+- A failed label query fails a `/v1/graph` build for Deployments, StatefulSets, DaemonSets, CronJobs, Services and claims, as the annotation queries of those kinds always did. For ReplicaSets and Jobs it is logged and named in the build's degraded inputs.
+- On `/v1/node-detail`, `application_labels` in `failed_inputs` means the pods that depend on the failed kind have no `application`.
+
+Under either source, a node detail whose Job read failed no longer attributes that Job's pods to its CronJob.
+
+**Upstream.** The default needs eight entries on kube-state-metrics:
+
+```text
+--metric-labels-allowlist=deployments=[app.kubernetes.io/instance],statefulsets=[app.kubernetes.io/instance],daemonsets=[app.kubernetes.io/instance],replicasets=[app.kubernetes.io/instance],jobs=[app.kubernetes.io/instance],cronjobs=[app.kubernetes.io/instance],services=[app.kubernetes.io/instance],persistentvolumeclaims=[app.kubernetes.io/instance]
+```
+
+Merge them into the flag you already pass: it may carry `nodes=[…]` and `endpointslices=[kubernetes.io/service-name]`. A `--metric-allowlist` or a scrape relabelling that names metrics must let the `kube_*_labels` series through as well. A `/v1/graph` build issues 37 topology queries without a matched volume and 43 with one, under either source; the default issued 40 and 46.
+
+**For embedders.** No signature changes. The zero value of `build.ApplicationSource` still means label. New: `promql.QDaemonSetLabels`, `QReplicaSetLabels`, `QJobLabels`, `QServiceLabels`, `QPVCLabels`. A `promql.Querier` that serves a fixed set of queries must serve these. `kubegraph.BodyVersion` is raised, so bodies stored under the previous one are not read. The source is still not part of `Engine.CacheKey`: change your cache namespace when you change it.
+
+**Migration.** Add the allowlist entries first, wait for a scrape, then list the objects that would lose their Application. Run this for `deployment`, `statefulset`, `daemonset`, `replicaset`, `cronjob`, `service` and `persistentvolumeclaim`, replacing the name in both metrics and in `on (…)`; for Jobs the metrics are `kube_job_*` and the label is `job_name`:
+
+```promql
+kube_deployment_annotations{annotation_argocd_argoproj_io_tracking_id!=""}
+unless on (az, env, cluster, namespace, deployment)
+  kube_deployment_labels{label_app_kubernetes_io_instance!=""}
+```
+
+Then list the DaemonSets, ReplicaSets, Jobs, Services and claims whose two names differ, with the first query of [the entry on the instance label](#breaking--a-pods-application-comes-from-its-controllers-instance-label-first) and the same replacements. If either lists objects whose annotation is the right one, set `KSG_APPLICATION_SOURCE=annotation` (in Go, `build.ApplicationSourceAnnotation`). No setting restores label with a fallback to the annotation. Rollback is pinning the previous version.
+
+---
+
 # NOT breaking — queries rejected with `429` are sent again
 
 *Change: `retry-rejected-queries`.*

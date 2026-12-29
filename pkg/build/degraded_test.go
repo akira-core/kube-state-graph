@@ -53,9 +53,13 @@ func TestBuild_DegradedInputs_EveryOptionalLeg(t *testing.T) {
 	require.NotEmpty(t, optional)
 	for _, query := range optional {
 		t.Run(string(query), func(t *testing.T) {
+			opts := Options{}
+			if annotationFamilies.reads(query) {
+				opts.ApplicationSource = ApplicationSourceAnnotation
+			}
 			q := promqlfake.New(planEstate())
 			q.Fail = failing(query)
-			assert.Equal(t, []string{string(query)}, buildOver(t, q, Options{}).DegradedInputs)
+			assert.Equal(t, []string{string(query)}, buildOver(t, q, opts).DegradedInputs)
 		})
 	}
 }

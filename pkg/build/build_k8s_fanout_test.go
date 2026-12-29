@@ -95,7 +95,7 @@ func assertOnlyKubernetesFamilies(t *testing.T, q *promqlfake.Querier) {
 	}
 	for _, forbidden := range []promql.Query{
 		promql.QServiceInfo, promql.QEndpointSliceEndpoints, promql.QEndpointSliceLabels,
-		promql.QServiceAnnotations, promql.QPodContainerInfo,
+		promql.QServiceAnnotations, promql.QServiceLabels, promql.QPodContainerInfo,
 		promql.QServiceGraphTotal, promql.QServiceGraphFailedTotal, promql.QServiceGraphServerSecondsBucket,
 		promql.QUpProbe,
 	} {
@@ -177,14 +177,18 @@ func TestBuildK8s_SeveralNamespacesInOneQuery(t *testing.T) {
 // is dropped before anything is scoped from it: its node and its controller are
 // never read, and the body is the one an unrestricted read produces.
 func TestBuildK8s_ACrossPairIsDiscarded(t *testing.T) {
+	forEachSource(t, testBuildK8s_ACrossPairIsDiscarded)
+}
+
+func testBuildK8s_ACrossPairIsDiscarded(t *testing.T, source ApplicationSource) {
 	fx := severalNamespacesEstate()
 	scope := vlrScope(t, graph.StorageRootNode, []string{"worker-1"})
-	g := requireK8sOutputPreserved(t, fx, Options{}, vlrSel, scope)
+	g := requireK8sOutputPreserved(t, fx, Options{ApplicationSource: source}, vlrSel, scope)
 	assert.Nil(t, g.NodesByID[graph.PodID(k8sCluster, "uid-platform-web-0")], "the cross pair is not loaded")
 	assert.NotNil(t, g.NodesByID[graph.PodID(k8sCluster, "uid-shop-web-0")])
 
-	_, q := buildK8sOver(t, fx, Options{}, scope.Roots)
-	assert.NotContains(t, flatten(q.ScopeValues(promql.QStatefulSetAnnotations, "statefulset")), "platform-only-web")
+	_, q := buildK8sOver(t, fx, Options{ApplicationSource: source}, scope.Roots)
+	assert.NotContains(t, flatten(q.ScopeValues(appQuery(source, "StatefulSet"), "statefulset")), "platform-only-web")
 	assert.Equal(t, [][]string{{"worker-1"}}, q.ScopeValues(promql.QNodeInfo, "node"),
 		"worker-2 runs only the cross pair, so no node read names it")
 }
@@ -193,6 +197,10 @@ func TestBuildK8s_ACrossPairIsDiscarded(t *testing.T) {
 // tracked; shop/queue and platform/data are the cross pairs the independent
 // alternations also match, each mounted by a pod that must never be loaded.
 func TestBuildK8s_ClaimsAreGroupedTheSameWay(t *testing.T) {
+	forEachSource(t, testBuildK8s_ClaimsAreGroupedTheSameWay)
+}
+
+func testBuildK8s_ClaimsAreGroupedTheSameWay(t *testing.T, source ApplicationSource) {
 	fx := miniEstate(
 		miniPod{ns: "shop", name: "db-0", node: "worker-1", owner: "db", claim: "data"},
 		miniPod{ns: "platform", name: "mq-0", node: "worker-1", owner: "mq", claim: "queue"},
@@ -200,11 +208,11 @@ func TestBuildK8s_ClaimsAreGroupedTheSameWay(t *testing.T) {
 		miniPod{ns: "platform", name: "other-1", node: "worker-2", owner: "other-sts", claim: "data"},
 	)
 	scope := vlrScope(t, graph.StorageRootNode, []string{"worker-1"})
-	g := requireK8sOutputPreserved(t, fx, Options{}, vlrSel, scope)
+	g := requireK8sOutputPreserved(t, fx, Options{ApplicationSource: source}, vlrSel, scope)
 
-	_, q := buildK8sOver(t, fx, Options{}, scope.Roots)
+	_, q := buildK8sOver(t, fx, Options{ApplicationSource: source}, scope.Roots)
 	for _, fam := range []promql.Query{
-		promql.QPVCInfo, promql.QPVCAnnotations,
+		promql.QPVCInfo, appQuery(source, "PersistentVolumeClaim"),
 		promql.QKubeletVolumeUsedBytes, promql.QKubeletVolumeCapacityBytes,
 	} {
 		assert.Equal(t, [][]string{{"platform", "shop"}}, q.ScopeValues(fam, "namespace"), "%s: one query", fam)

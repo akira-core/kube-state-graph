@@ -279,8 +279,8 @@ func (s *GraphSuite) assertStorageRejected(base string, configure func(url.Value
 // TestStorageGraph_ByReferenceControllersAndNodes proves the by-reference
 // controller and node waves against a real VictoriaMetrics: a
 // `node=` root naming a Kubernetes node no pod is scheduled on is still
-// drawn, and a Job-owned pod with no annotation of its own resolves its
-// ArgoCD Application through kube_job_owner -> kube_cronjob_annotations.
+// drawn, and a Job-owned pod whose Job has no label resolves its
+// ArgoCD Application through kube_job_owner -> kube_cronjob_labels.
 func (s *GraphSuite) TestStorageGraph_ByReferenceControllersAndNodes() {
 	disc := s.T().Name()
 	t1 := fixedNow.Unix() * 1000
@@ -288,13 +288,13 @@ func (s *GraphSuite) TestStorageGraph_ByReferenceControllersAndNodes() {
 kube_pod_info{cluster="c1",namespace="batch",pod="nightly-28901-x",uid="uid-nightly",node="worker-1",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_pod_owner{cluster="c1",namespace="batch",pod="nightly-28901-x",owner_kind="Job",owner_name="nightly-28901",owner_is_controller="true",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_job_owner{cluster="c1",namespace="batch",job_name="nightly-28901",owner_kind="CronJob",owner_name="nightly",owner_is_controller="true",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
-kube_cronjob_annotations{cluster="c1",namespace="batch",cronjob="nightly",annotation_argocd_argoproj_io_tracking_id="reports:batch/CronJob:batch/nightly",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
+kube_cronjob_labels{cluster="c1",namespace="batch",cronjob="nightly",label_app_kubernetes_io_instance="reports",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_node_info{cluster="c1",node="worker-1",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_node_info{cluster="c1",node="worker-empty",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 `, disc, t1))
 	s.Require().True(
-		s.WaitForSeries(`kube_cronjob_annotations{cronjob="nightly",test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
-		"VM did not observe the CronJob annotation series")
+		s.WaitForSeries(`kube_cronjob_labels{cronjob="nightly",test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
+		"VM did not observe the CronJob label series")
 	s.Require().True(
 		s.WaitForSeries(`kube_node_info{node="worker-empty",test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
 		"VM did not observe the pod-less node")
@@ -312,29 +312,29 @@ kube_node_info{cluster="c1",node="worker-empty",az="zone-a",env="prod",test=%[1]
 	// A Job-owned pod root resolves its Application through the two-stage
 	// controller wave: kube_pod_owner names the Job, kube_job_owner (required,
 	// scoped to that Job's name) resolves its CronJob, and
-	// kube_cronjob_annotations (stage B, scoped to that CronJob's name)
-	// supplies the tracking-id.
+	// kube_cronjob_labels (stage B, scoped to that CronJob's name)
+	// supplies the instance label.
 	podBody := s.fetchStorageGraph(srv.URL, func(q url.Values) { q.Set("pod", "batch/nightly-28901-x") })
 	podByID := nodesByID(podBody)
 	s.Require().Contains(podByID, ident+"/uid-nightly")
 	pod := podByID[ident+"/uid-nightly"]
 	s.Equal("reports", pod.Application,
-		"resolved through the CronJob, since the Job itself carries no annotation")
+		"resolved through the CronJob, since the Job itself carries no label")
 }
 
 // TestStorageGraphApplicationRoot recovers a Deployment-managed claimless pod
-// and a mounting pod from one tracking-id, draws both, leaves the claimless
+// and a mounting pod from one instance label, draws both, leaves the claimless
 // pod edgeless, and returns an empty body for an Application no controller names.
 func (s *GraphSuite) TestStorageGraphApplicationRoot() {
 	disc := s.T().Name()
 	t1 := fixedNow.Unix() * 1000
 	const app = "ksg-app-root"
 	s.IngestExpFmt(fmt.Sprintf(`
-kube_deployment_annotations{cluster="c1",namespace="shop",deployment="approot-web",annotation_argocd_argoproj_io_tracking_id="%[3]s:apps/Deployment:shop/approot-web",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
+kube_deployment_labels{cluster="c1",namespace="shop",deployment="approot-web",label_app_kubernetes_io_instance="%[3]s",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_replicaset_owner{cluster="c1",namespace="shop",replicaset="approot-web-7d9f",owner_kind="Deployment",owner_name="approot-web",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_pod_owner{cluster="c1",namespace="shop",pod="approot-web-abc",owner_kind="ReplicaSet",owner_name="approot-web-7d9f",owner_is_controller="true",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_pod_info{cluster="c1",namespace="shop",pod="approot-web-abc",uid="uid-approot-web",node="worker-approot",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
-kube_statefulset_annotations{cluster="c1",namespace="shop",statefulset="approot-orders",annotation_argocd_argoproj_io_tracking_id="%[3]s:apps/StatefulSet:shop/approot-orders",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
+kube_statefulset_labels{cluster="c1",namespace="shop",statefulset="approot-orders",label_app_kubernetes_io_instance="%[3]s",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_pod_owner{cluster="c1",namespace="shop",pod="approot-orders-0",owner_kind="StatefulSet",owner_name="approot-orders",owner_is_controller="true",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_pod_info{cluster="c1",namespace="shop",pod="approot-orders-0",uid="uid-approot-orders",node="worker-approot",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 kube_pod_spec_volumes_persistentvolumeclaims_info{cluster="c1",namespace="shop",pod="approot-orders-0",persistentvolumeclaim="approot-data",volume="data",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
@@ -343,8 +343,8 @@ volume_labels{az="zone-a",env="prod",cluster="ontap-prod",node="ontap-prod-appro
 kube_node_info{cluster="c1",node="worker-approot",az="zone-a",env="prod",test=%[1]q} 1 %[2]d
 `, disc, t1, app))
 	s.Require().True(
-		s.WaitForSeries(`kube_deployment_annotations{deployment="approot-web",test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
-		"VM did not observe the application-root deployment annotation")
+		s.WaitForSeries(`kube_deployment_labels{deployment="approot-web",test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
+		"VM did not observe the application-root deployment label")
 
 	srv := s.StartAPIServer(func(cfg *config.Config) {})
 	const ident = "zone-a-prod-c1"

@@ -31,7 +31,7 @@ func k8sRootsOf(t *testing.T, kind graph.StorageRootKind, values ...string) grap
 // the fake, so a test can assert on both the body and the queries behind it.
 func buildK8sOver(t *testing.T, fx map[promql.Query]model.Vector, opts Options, roots graph.StorageRoots) (*graph.Graph, *promqlfake.Querier) {
 	t.Helper()
-	q := promqlfake.New(fx)
+	q := promqlfake.New(bothApps(fx))
 	g, err := New(q, opts, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
 	require.NoError(t, err)
 	return g, q
@@ -74,10 +74,12 @@ func TestBuildK8s_HoldsOnlyKubernetesElements(t *testing.T) {
 }
 
 // Spec: "Kubernetes attributes and grouping match the storage graph".
-func TestBuildK8s_Attributes(t *testing.T) {
+func TestBuildK8s_Attributes(t *testing.T) { forEachSource(t, testBuildK8s_Attributes) }
+
+func testBuildK8s_Attributes(t *testing.T, source ApplicationSource) {
 	// Both nodes are roots, so every pod on worker-1 and worker-2 is drawn,
 	// claim-mounting or not.
-	g, _ := buildK8sOver(t, planEstate(), Options{}, k8sRootsOf(t, graph.StorageRootNode, "worker-1", "worker-2"))
+	g, _ := buildK8sOver(t, planEstate(), Options{ApplicationSource: source}, k8sRootsOf(t, graph.StorageRootNode, "worker-1", "worker-2"))
 	byID := func(id string) graph.GraphNode {
 		n := g.NodesByID[id]
 		require.NotNil(t, n, id)
@@ -116,7 +118,11 @@ func TestBuildK8s_Attributes(t *testing.T) {
 // loads shared-beta's other mounter (alpha-share-0, on worker-2) by mounter
 // completion, so the claim inherits the lexically-smallest of the two.
 func TestBuildK8s_ClaimInheritsFromUndrawnMounter(t *testing.T) {
-	g, _ := buildK8sOver(t, planEstate(), Options{}, k8sRootsOf(t, graph.StorageRootPod, "shop/beta-rwx-0"))
+	forEachSource(t, testBuildK8s_ClaimInheritsFromUndrawnMounter)
+}
+
+func testBuildK8s_ClaimInheritsFromUndrawnMounter(t *testing.T, source ApplicationSource) {
+	g, _ := buildK8sOver(t, planEstate(), Options{ApplicationSource: source}, k8sRootsOf(t, graph.StorageRootPod, "shop/beta-rwx-0"))
 	claim := g.NodesByID[graph.PVCID(k8sCluster, "shop", "shared-beta")]
 	require.NotNil(t, claim)
 	assert.Equal(t, "alpha", claim.Application(), "alpha-share-0 is not a root, yet decides the claim's Application")
@@ -124,25 +130,27 @@ func TestBuildK8s_ClaimInheritsFromUndrawnMounter(t *testing.T) {
 
 // Spec: "Fails closed on any upstream error except ALERTS", and "No NetApp
 // coverage warning".
-func TestBuildK8s_FailsClosed(t *testing.T) {
+func TestBuildK8s_FailsClosed(t *testing.T) { forEachSource(t, testBuildK8s_FailsClosed) }
+
+func testBuildK8s_FailsClosed(t *testing.T, source ApplicationSource) {
 	roots := k8sRootsOf(t, graph.StorageRootPod, "shop/orders-0", "shop/web-0")
 	fx := planEstate()
 
 	for _, failing := range []promql.Query{
 		promql.QKubeletVolumeUsedBytes,
-		promql.QReplicaSetAnnotations,
+		appQuery(source, "ReplicaSet"),
 		promql.QPodInfo,
 		promql.QNodeInfo,
 	} {
 		t.Run(string(failing), func(t *testing.T) {
-			q := promqlfake.New(fx)
+			q := promqlfake.New(bothApps(fx))
 			q.Fail = func(name, _ string) error {
 				if name == string(failing) {
 					return errors.New(`Post "http://vm-internal:8428/api/v1/query": 503`)
 				}
 				return nil
 			}
-			_, err := New(q, Options{}, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
+			_, err := New(q, Options{ApplicationSource: source}, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
 			require.Error(t, err)
 			be, ok := errors.AsType[*Error](err)
 			require.True(t, ok)
@@ -152,14 +160,14 @@ func TestBuildK8s_FailsClosed(t *testing.T) {
 	}
 
 	t.Run("ALERTS degrades", func(t *testing.T) {
-		q := promqlfake.New(fx)
+		q := promqlfake.New(bothApps(fx))
 		q.Fail = func(name, _ string) error {
 			if name == string(promql.QAlerts) {
 				return errors.New("alert store down")
 			}
 			return nil
 		}
-		g, err := New(q, Options{}, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
+		g, err := New(q, Options{ApplicationSource: source}, nil, nil).BuildK8s(t.Context(), time.Minute, vlrEnd, vlrSel, roots)
 		require.NoError(t, err)
 		require.NotEmpty(t, g.NodesByID)
 		for id, n := range g.NodesByID {
@@ -168,13 +176,13 @@ func TestBuildK8s_FailsClosed(t *testing.T) {
 	})
 
 	t.Run("empty families do not fail", func(t *testing.T) {
-		g, _ := buildK8sOver(t, nil, Options{}, roots)
+		g, _ := buildK8sOver(t, nil, Options{ApplicationSource: source}, roots)
 		assert.Empty(t, g.NodesByID)
 	})
 
 	t.Run("no NetApp coverage warning", func(t *testing.T) {
 		buf := testlog.CaptureLevel(t, slog.LevelDebug)
-		g, _ := buildK8sOver(t, fx, Options{}, roots)
+		g, _ := buildK8sOver(t, fx, Options{ApplicationSource: source}, roots)
 		require.NotEmpty(t, g.NodesByID)
 		assert.NotContains(t, buf.String(), "netapp_volume_join_miss")
 		assert.NotContains(t, buf.String(), "netapp_qos_join_miss")
@@ -383,12 +391,12 @@ func TestBuildK8s_PlanIsOutputPreserving(t *testing.T) {
 // graph.
 func requireK8sOutputPreserved(t *testing.T, fx map[promql.Query]model.Vector, opts Options, sel promql.Selector, scope graph.StorageScope) *graph.Graph {
 	t.Helper()
-	b := New(promqlfake.New(fx), opts, nil, nil)
+	b := New(promqlfake.New(bothApps(fx)), opts, nil, nil)
 	scoped, err := b.BuildK8s(t.Context(), time.Minute, vlrEnd, sel, scope.Roots)
 	require.NoError(t, err)
 
 	plan := topologyPlan{skip: k8sSkippedLegs, failClosed: true}
-	refTopology, err := readTopology(t.Context(), promqlfake.New(fx), time.Minute, vlrEnd, opts, sel, plan)
+	refTopology, err := readTopology(t.Context(), promqlfake.New(bothApps(fx)), time.Minute, vlrEnd, opts, sel, plan)
 	require.NoError(t, err)
 	nodes, edges := assemble(refTopology, ServiceGraphResult{})
 	reference, err := b.freeze(t.Context(), refTopology, nodes, edges)

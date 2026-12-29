@@ -44,8 +44,8 @@ func bindingPodRefs(bindings model.Vector) []graph.PodRef {
 // (A Kubernetes-only build reads its pods in readK8sWorkload instead.)
 //
 // It waits on the claim-binding family, and — when the request carries an
-// application root — on the application recovery and on
-// kube_persistentvolumeclaim_annotations. The scope is the (namespace, pod) of
+// application root — on the application recovery and on the
+// source's claim family. The scope is the (namespace, pod) of
 // every pod the kept bindings bind (bindingPodRefs), the pod roots and the
 // recovered pods, read as grouped (namespace, pod) pairs
 // (issuePodFamiliesByPair).
@@ -78,13 +78,13 @@ func readScopedPods(
 	scopeMu *sync.Mutex,
 	bindingsDone <-chan struct{},
 	appDone <-chan struct{},
-	pvcAnnotationsDone <-chan struct{},
+	pvcAppsDone <-chan struct{},
 	recovered *[]podSeriesKey,
 ) error {
 	if !waitSignal(ctx, bindingsDone) || !waitSignal(ctx, appDone) {
 		return nil
 	}
-	if len(applicationRoots) > 0 && !waitSignal(ctx, pvcAnnotationsDone) {
+	if len(applicationRoots) > 0 && !waitSignal(ctx, pvcAppsDone) {
 		return nil
 	}
 

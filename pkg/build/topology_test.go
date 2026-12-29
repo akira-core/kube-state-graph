@@ -328,7 +328,7 @@ func TestParseTopology_ReplicaSetDeploymentOwnerDeterministic(t *testing.T) {
 		return model.Sample{Metric: model.Metric{"cluster": "c", "namespace": "n", "replicaset": "rs", "owner_kind": "Deployment", "owner_name": dep}}
 	}
 	annotation := func(dep, trackingID model.LabelValue) model.Sample {
-		return model.Sample{Metric: model.Metric{"cluster": "c", "namespace": "n", "deployment": dep, argoTrackingIDLabel: trackingID}}
+		return model.Sample{Metric: model.Metric{"cluster": "c", "namespace": "n", "deployment": dep, promql.TrackingIDLabel: trackingID}}
 	}
 	annotations := sampleVec(annotation("web-a", "a-app:apps/Deployment:n/web-a"), annotation("web-b", "b-app:apps/Deployment:n/web-b"))
 
@@ -338,7 +338,8 @@ func TestParseTopology_ReplicaSetDeploymentOwnerDeterministic(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			tp := parseTopology(topologyVectors{
-				Pod: sampleVec(pod), PodOwner: sampleVec(owner), ReplicaSetOwner: rsOwners,
+				ApplicationSource: ApplicationSourceAnnotation,
+				Pod:               sampleVec(pod), PodOwner: sampleVec(owner), ReplicaSetOwner: rsOwners,
 				DeploymentAnnotations: annotations,
 			}, promql.LabelKeys{})
 			require.Len(t, tp.Pods, 1)
@@ -540,7 +541,7 @@ func TestParseTopology_PodApplicationAttribute(t *testing.T) {
 		ctrlAnn("deployment", "shop", "colon", ":apps/Deployment:shop/x"),
 	)
 
-	tp := parseTopology(topologyVectors{Pod: podVec, PodOwner: ownerVec, DeploymentAnnotations: deployVec}, promql.LabelKeys{})
+	tp := parseTopology(topologyVectors{ApplicationSource: ApplicationSourceAnnotation, Pod: podVec, PodOwner: ownerVec, DeploymentAnnotations: deployVec}, promql.LabelKeys{})
 	byName := map[string]*graph.PodNode{}
 	for _, p := range tp.Pods {
 		byName[p.Name()] = p
@@ -573,6 +574,7 @@ func TestParseTopology_PodApplicationAttribute(t *testing.T) {
 // keys on the ALREADY-RESOLVED owner and needs no extra hop of its own.
 func TestParseTopology_PodApplicationPerOwnerKind(t *testing.T) {
 	v := topologyVectors{
+		ApplicationSource: ApplicationSourceAnnotation,
 		Pod: sampleVec(
 			appPod("shop", "via-rs", "u1"),
 			appPod("db", "mongo-0", "u2"),
@@ -617,8 +619,9 @@ func TestParseTopology_PodApplicationPerOwnerKind(t *testing.T) {
 // MUST still name the Job.
 func TestParseTopology_PodApplicationCronJobHop(t *testing.T) {
 	tp := parseTopology(topologyVectors{
-		Pod:      sampleVec(appPod("batch", "nightly-28901-abc", "u1")),
-		PodOwner: sampleVec(appOwner("batch", "nightly-28901-abc", "Job", "nightly-28901")),
+		ApplicationSource: ApplicationSourceAnnotation,
+		Pod:               sampleVec(appPod("batch", "nightly-28901-abc", "u1")),
+		PodOwner:          sampleVec(appOwner("batch", "nightly-28901-abc", "Job", "nightly-28901")),
 		JobOwner: sampleVec(model.Sample{Metric: model.Metric{
 			"cluster": "c", "namespace": "batch", "job_name": "nightly-28901",
 			"owner_kind": "CronJob", "owner_name": "nightly", "owner_is_controller": "true",
@@ -638,8 +641,9 @@ func TestParseTopology_PodApplicationCronJobHop(t *testing.T) {
 // ("nearest managed ancestor wins", as the ReplicaSet collapse implies).
 func TestParseTopology_PodApplicationJobOwnAnnotationWins(t *testing.T) {
 	tp := parseTopology(topologyVectors{
-		Pod:      sampleVec(appPod("shop", "migrate-1-xyz", "u1")),
-		PodOwner: sampleVec(appOwner("shop", "migrate-1-xyz", "Job", "migrate-1")),
+		ApplicationSource: ApplicationSourceAnnotation,
+		Pod:               sampleVec(appPod("shop", "migrate-1-xyz", "u1")),
+		PodOwner:          sampleVec(appOwner("shop", "migrate-1-xyz", "Job", "migrate-1")),
 		JobOwner: sampleVec(model.Sample{Metric: model.Metric{
 			"cluster": "c", "namespace": "shop", "job_name": "migrate-1",
 			"owner_kind": "CronJob", "owner_name": "nightly", "owner_is_controller": "true",
@@ -663,6 +667,7 @@ func TestParseTopology_PodApplicationJobOwnerNonController(t *testing.T) {
 		}}
 	}
 	base := topologyVectors{
+		ApplicationSource:  ApplicationSourceAnnotation,
 		Pod:                sampleVec(appPod("batch", "j1-pod", "u1")),
 		PodOwner:           sampleVec(appOwner("batch", "j1-pod", "Job", "j1")),
 		CronJobAnnotations: sampleVec(ctrlAnn("cronjob", "batch", "nightly", "reports:batch/CronJob:batch/nightly")),
@@ -706,10 +711,12 @@ func TestParseTopology_PodApplicationDeterministic(t *testing.T) {
 	b := ctrlAnn("deployment", "n", "d", "beta:apps/Deployment:n/beta")
 
 	forward := parseTopology(topologyVectors{
-		Pod: sampleVec(pod), PodOwner: sampleVec(owner), DeploymentAnnotations: sampleVec(a, b),
+		ApplicationSource: ApplicationSourceAnnotation,
+		Pod:               sampleVec(pod), PodOwner: sampleVec(owner), DeploymentAnnotations: sampleVec(a, b),
 	}, promql.LabelKeys{})
 	reverse := parseTopology(topologyVectors{
-		Pod: sampleVec(pod), PodOwner: sampleVec(owner), DeploymentAnnotations: sampleVec(b, a),
+		ApplicationSource: ApplicationSourceAnnotation,
+		Pod:               sampleVec(pod), PodOwner: sampleVec(owner), DeploymentAnnotations: sampleVec(b, a),
 	}, promql.LabelKeys{})
 
 	require.Len(t, forward.Pods, 1)
@@ -723,7 +730,8 @@ func TestParseTopology_PodApplicationDeterministic(t *testing.T) {
 // label there is no source that can bypass the controller pick.
 func TestParseTopology_PodApplicationNoControllerOwner(t *testing.T) {
 	tp := parseTopology(topologyVectors{
-		Pod: sampleVec(appPod("shop", "checkout", "u1")),
+		ApplicationSource: ApplicationSourceAnnotation,
+		Pod:               sampleVec(appPod("shop", "checkout", "u1")),
 		// Only a non-controller owner row exists.
 		PodOwner: sampleVec(model.Sample{Metric: model.Metric{
 			"cluster": "c", "namespace": "shop", "pod": "checkout",
@@ -742,7 +750,8 @@ func TestParseTopology_PodApplicationNoControllerOwner(t *testing.T) {
 // keeps its owner, resolves no Application, and never fails the parse.
 func TestParseTopology_PodApplicationUnsupportedOwnerKind(t *testing.T) {
 	tp := parseTopology(topologyVectors{
-		Pod: sampleVec(appPod("shop", "canary-1", "u1"), appPod("shop", "legacy-1", "u2")),
+		ApplicationSource: ApplicationSourceAnnotation,
+		Pod:               sampleVec(appPod("shop", "canary-1", "u1"), appPod("shop", "legacy-1", "u2")),
 		PodOwner: sampleVec(
 			appOwner("shop", "canary-1", "Rollout", "canary"),
 			appOwner("shop", "legacy-1", "ReplicationController", "legacy"),
@@ -761,17 +770,22 @@ func TestParseTopology_PodApplicationUnsupportedOwnerKind(t *testing.T) {
 // on kube_pod_owner is NOT a source. The label has no stock producer, so a
 // deployment still synthesising it must not resolve an Application from it.
 func TestParseTopology_PodLevelTrackingIDIgnored(t *testing.T) {
+	forEachSource(t, testParseTopology_PodLevelTrackingIDIgnored)
+}
+
+func testParseTopology_PodLevelTrackingIDIgnored(t *testing.T, source ApplicationSource) {
 	owner := appOwner("shop", "checkout-1", "Deployment", "checkout")
 	owner.Metric["argocd_tracking_id"] = "legacy:apps/Deployment:shop/checkout"
 
 	tp := parseTopology(topologyVectors{
-		Pod:      sampleVec(appPod("shop", "checkout-1", "u1")),
-		PodOwner: sampleVec(owner),
+		ApplicationSource: source,
+		Pod:               sampleVec(appPod("shop", "checkout-1", "u1")),
+		PodOwner:          sampleVec(owner),
 	}, promql.LabelKeys{})
 
 	require.Len(t, tp.Pods, 1)
 	assert.Empty(t, tp.Pods[0].Application(),
-		"the pod-level label is not read; only the controller's annotation is")
+		"the pod-level label is not read; only the controller's own metadata is")
 	_, hasTrack := tp.Pods[0].Labels()["argocd_tracking_id"]
 	assert.False(t, hasTrack, "the label must not leak into labels either")
 }
@@ -884,7 +898,7 @@ func TestParseTopology_PVCApplicationAttribute(t *testing.T) {
 		ann("db", "data-colon", ":apps/Deployment:db/x"),
 	)
 
-	tp := parseTopology(topologyVectors{PVC: pvcVec, PVCAnnotations: annVec}, promql.LabelKeys{})
+	tp := parseTopology(topologyVectors{ApplicationSource: ApplicationSourceAnnotation, PVC: pvcVec, PVCAnnotations: annVec}, promql.LabelKeys{})
 	byID := map[string]*graph.PVCNode{}
 	for _, p := range tp.PVCs {
 		byID[p.ID()] = p
@@ -988,7 +1002,8 @@ func TestParseTopology_PVCInheritsApplicationFromMountingPod(t *testing.T) {
 	)
 
 	tp := parseTopology(topologyVectors{
-		Pod: podVec, PodOwner: ownerVec, DeploymentAnnotations: deployVec,
+		ApplicationSource: ApplicationSourceAnnotation,
+		Pod:               podVec, PodOwner: ownerVec, DeploymentAnnotations: deployVec,
 		PVC: pvcVec, PVCAnnotations: annVec,
 	}, promql.LabelKeys{})
 	byID := map[string]*graph.PVCNode{}
@@ -1024,13 +1039,13 @@ func TestResolveServiceApplications(t *testing.T) {
 		return model.Sample{Metric: m}
 	}
 
-	got := resolveServiceApplications(sampleVec(
+	got := resolveServiceApplications(ApplicationSourceAnnotation, topologyVectors{ApplicationSource: ApplicationSourceAnnotation, ServiceAnnotations: sampleVec(
 		ann("c", "shop", "checkout", "checkout:apps/Deployment:shop/checkout"),
 		ann("c", "shop", "web", "web"),             // no colon → verbatim
 		ann("c", "shop", "noapp", ""),              // no annotation → absent
 		ann("c", "shop", "colon", ":apps/x"),       // empty leading segment → dropped
 		ann("", "shop", "orphan", "orphan:apps/x"), // missing cluster → "unknown"
-	), newClusterResolver(promql.LabelKeys{}))
+	)}, newClusterResolver(promql.LabelKeys{}))
 
 	assert.Equal(t, "checkout", got[serviceKey{"c", "shop", "checkout"}])
 	assert.Equal(t, "web", got[serviceKey{"c", "shop", "web"}])
@@ -1041,17 +1056,17 @@ func TestResolveServiceApplications(t *testing.T) {
 	assert.False(t, hasColon, "empty leading segment → no entry")
 
 	// Collision: lexically-smallest raw tracking-id wins, order-independent.
-	fwd := resolveServiceApplications(sampleVec(
+	fwd := resolveServiceApplications(ApplicationSourceAnnotation, topologyVectors{ApplicationSource: ApplicationSourceAnnotation, ServiceAnnotations: sampleVec(
 		ann("c", "n", "s", "beta:apps/x"), ann("c", "n", "s", "alpha:apps/x"),
-	), newClusterResolver(promql.LabelKeys{}))
-	rev := resolveServiceApplications(sampleVec(
+	)}, newClusterResolver(promql.LabelKeys{}))
+	rev := resolveServiceApplications(ApplicationSourceAnnotation, topologyVectors{ApplicationSource: ApplicationSourceAnnotation, ServiceAnnotations: sampleVec(
 		ann("c", "n", "s", "alpha:apps/x"), ann("c", "n", "s", "beta:apps/x"),
-	), newClusterResolver(promql.LabelKeys{}))
+	)}, newClusterResolver(promql.LabelKeys{}))
 	assert.Equal(t, "alpha", fwd[serviceKey{"c", "n", "s"}], "lexically-smallest tracking-id wins")
 	assert.Equal(t, fwd[serviceKey{"c", "n", "s"}], rev[serviceKey{"c", "n", "s"}], "order-independent")
 
 	// parseTopology surfaces the index on Topology.ServiceApplications.
-	tp := parseTopology(topologyVectors{ServiceAnnotations: sampleVec(
+	tp := parseTopology(topologyVectors{ApplicationSource: ApplicationSourceAnnotation, ServiceAnnotations: sampleVec(
 		ann("c", "shop", "checkout", "checkout:apps/Deployment:shop/checkout"),
 	)}, promql.LabelKeys{})
 	assert.Equal(t, "checkout", tp.ServiceApplications[serviceKey{"c", "shop", "checkout"}])
@@ -1069,14 +1084,14 @@ func TestResolveApplications_MalformedSiblingDoesNotSuppressValid(t *testing.T) 
 			"annotation_argocd_argoproj_io_tracking_id": model.LabelValue(tracking),
 		}}
 	}
-	fwd := resolveServiceApplications(sampleVec(
+	fwd := resolveServiceApplications(ApplicationSourceAnnotation, topologyVectors{ApplicationSource: ApplicationSourceAnnotation, ServiceAnnotations: sampleVec(
 		ann("checkout", ":apps/Deployment:shop/x"),                // malformed: empty leading segment
 		ann("checkout", "checkout:apps/Deployment:shop/checkout"), // valid
-	), newClusterResolver(promql.LabelKeys{}))
-	rev := resolveServiceApplications(sampleVec(
+	)}, newClusterResolver(promql.LabelKeys{}))
+	rev := resolveServiceApplications(ApplicationSourceAnnotation, topologyVectors{ApplicationSource: ApplicationSourceAnnotation, ServiceAnnotations: sampleVec(
 		ann("checkout", "checkout:apps/Deployment:shop/checkout"),
 		ann("checkout", ":apps/Deployment:shop/x"),
-	), newClusterResolver(promql.LabelKeys{}))
+	)}, newClusterResolver(promql.LabelKeys{}))
 	assert.Equal(t, "checkout", fwd[serviceKey{"c", "shop", "checkout"}], "valid Application survives a malformed sibling")
 	assert.Equal(t, fwd[serviceKey{"c", "shop", "checkout"}], rev[serviceKey{"c", "shop", "checkout"}], "order-independent")
 }
@@ -1143,23 +1158,10 @@ func TestResolveApplications_TrackingIDPresenceIsOutputPreserving(t *testing.T) 
 		return model.Sample{Metric: m}
 	}
 
-	// Only the setter is test-local — the family list and its identity labels
-	// are read from production's controllerAnnotationFamilies, so a seventh
-	// family (or a renamed identity label, `job_name` being the perennial
-	// hazard) is covered automatically instead of silently skipped.
-	setters := map[promql.Query]func(*topologyVectors, model.Vector){
-		promql.QDeploymentAnnotations:  func(v *topologyVectors, vec model.Vector) { v.DeploymentAnnotations = vec },
-		promql.QStatefulSetAnnotations: func(v *topologyVectors, vec model.Vector) { v.StatefulSetAnnotations = vec },
-		promql.QDaemonSetAnnotations:   func(v *topologyVectors, vec model.Vector) { v.DaemonSetAnnotations = vec },
-		promql.QReplicaSetAnnotations:  func(v *topologyVectors, vec model.Vector) { v.ReplicaSetAnnotations = vec },
-		promql.QJobAnnotations:         func(v *topologyVectors, vec model.Vector) { v.JobAnnotations = vec },
-		promql.QCronJobAnnotations:     func(v *topologyVectors, vec model.Vector) { v.CronJobAnnotations = vec },
-	}
-
-	for _, f := range controllerAnnotationFamilies {
+	const src = ApplicationSourceAnnotation
+	for _, f := range src.families().controllers {
 		t.Run(string(f.query), func(t *testing.T) {
-			set, ok := setters[f.query]
-			require.True(t, ok, "controllerAnnotationFamilies gained %s with no setter here", f.query)
+			set := func(v *topologyVectors, vec model.Vector) { *f.slot(v) = vec }
 			nameLabel := string(f.nameLabel)
 
 			admitted := []model.Sample{
@@ -1178,8 +1180,8 @@ func TestResolveApplications_TrackingIDPresenceIsOutputPreserving(t *testing.T) 
 			set(&kept, sampleVec(admitted...))
 
 			mcFull, mcKept := newClusterResolver(promql.LabelKeys{}), newClusterResolver(promql.LabelKeys{})
-			gotFull := resolveControllerApplications(full, mcFull)
-			gotKept := resolveControllerApplications(kept, mcKept)
+			gotFull := resolveControllerApplications(src, full, mcFull)
+			gotKept := resolveControllerApplications(src, kept, mcKept)
 
 			require.NotEmpty(t, gotKept, "sanity: annotated series must resolve")
 			assert.Equal(t, gotKept, gotFull, "un-annotated series must not change the index")

@@ -27,10 +27,11 @@ type topologyLeg struct {
 // topologyLegs is the first wave of the topology fan-out under fullPlan. The
 // QoS workload six are always a second wave (readScopedQoS); under a
 // by-reference plan (storagePlan) the two pod families, the four kube_node_*
-// families and the eleven controller-owner / controller-annotation /
-// controller-label families are ALSO withdrawn from this first-wave list and become three more second
-// waves (readScopedPods, readScopedNodes, readScopedControllers) — none of
-// the seventeen are listed here in that case. issuesFirstWave is what decides,
+// families and the controller-owner and controller Application families are ALSO
+// withdrawn from this first-wave list and become three more second waves
+// (readScopedPods, readScopedNodes, readScopedControllers). The table holds the
+// families of both Application sources; every plan skips the eight of the source
+// that is not selected (withoutSource). issuesFirstWave is what decides,
 // per plan, which of the legs below actually launch; a family a plan does not
 // launch here has no topologyVectors slot written until its own second wave
 // runs (or stays nil if its scope came out empty).
@@ -59,10 +60,13 @@ func topologyLegs(v *topologyVectors) []topologyLeg {
 		{query: promql.QNodeStatusCondition, dst: &v.NodeStatus},
 		{query: promql.QServiceAnnotations, dst: &v.ServiceAnnotations},
 		{query: promql.QPVCAnnotations, dst: &v.PVCAnnotations},
-		// The four live-object-count controller-annotation families and
-		// kube_job_owner fail the build on a query error: an upstream fault is
-		// rare and fail-fast is the right response. kube_replicaset_annotations
-		// and kube_job_annotations degrade — their cardinality accumulates with
+		{query: promql.QServiceLabels, dst: &v.ServiceLabels},
+		{query: promql.QPVCLabels, dst: &v.PVCLabels},
+		// Of either source, the four live-object-count controller families, like
+		// the Service and claim ones above and kube_job_owner, fail the build on
+		// a query error: an upstream fault is rare and fail-fast is the right
+		// response. The ReplicaSet and Job families degrade — their cardinality
+		// accumulates with
 		// history (revisionHistoryLimit / Job history limits) and can exceed an
 		// upstream series limit in an otherwise ordinary estate; losing an
 		// `application` string is never worth failing the whole graph.
@@ -73,11 +77,12 @@ func topologyLegs(v *topologyVectors) []topologyLeg {
 		{query: promql.QReplicaSetAnnotations, dst: &v.ReplicaSetAnnotations, optional: true},
 		{query: promql.QJobAnnotations, dst: &v.JobAnnotations, optional: true},
 		{query: promql.QCronJobAnnotations, dst: &v.CronJobAnnotations},
-		// The controller-label families degrade: a failed one leaves its kind
-		// to the annotation above.
-		{query: promql.QDeploymentLabels, dst: &v.DeploymentLabels, optional: true},
-		{query: promql.QStatefulSetLabels, dst: &v.StatefulSetLabels, optional: true},
-		{query: promql.QCronJobLabels, dst: &v.CronJobLabels, optional: true},
+		{query: promql.QDeploymentLabels, dst: &v.DeploymentLabels},
+		{query: promql.QStatefulSetLabels, dst: &v.StatefulSetLabels},
+		{query: promql.QDaemonSetLabels, dst: &v.DaemonSetLabels},
+		{query: promql.QReplicaSetLabels, dst: &v.ReplicaSetLabels, optional: true},
+		{query: promql.QJobLabels, dst: &v.JobLabels, optional: true},
+		{query: promql.QCronJobLabels, dst: &v.CronJobLabels},
 		// NetApp Harvest: OPTIONAL, so a non-NetApp deployment builds cleanly.
 		{query: promql.QQoSPolicyFixedMaxIOPS, dst: &v.QoSPolicyMaxIOPS, optional: true},
 		{query: promql.QQoSPolicyFixedMaxMBps, dst: &v.QoSPolicyMaxMBps, optional: true},
@@ -118,8 +123,8 @@ type topologyPlan struct {
 	// REFERENCE instead of in the first wave: kube_pod_info / kube_pod_owner
 	// restricted to the pods a claim-binding series names plus the pod roots
 	// (readScopedPods); the four kube_node_* families restricted to those
-	// pods' nodes plus nodeRoots (readScopedNodes); and the eleven
-	// controller-owner / -annotation / -label families restricted to those
+	// pods' nodes plus nodeRoots (readScopedNodes); and the controller-owner
+	// families and the selected source's controller families restricted to those
 	// pods' resolved owners (readScopedControllers). One bit governs all
 	// three waves together — pods, nodes and controllers are by-reference or
 	// not as a unit, since a plan that scoped controllers over an
@@ -231,7 +236,7 @@ func (p topologyPlan) failsClosed(q promql.Query) bool {
 var fullPlan = topologyPlan{}
 
 // storageSkippedLegs are the families a storage-flow body cannot carry. The
-// four service-side families feed only the service-graph resolver, which the
+// service-side families feed only the service-graph resolver, which the
 // storage build never runs; the container family feeds only data.containers,
 // which the storage body does not carry. Skipping them is output-preserving for
 // everything the body DOES carry — pinned by
@@ -242,6 +247,7 @@ var storageSkippedLegs = map[promql.Query]bool{
 	promql.QEndpointSliceEndpoints: true,
 	promql.QEndpointSliceLabels:    true,
 	promql.QServiceAnnotations:     true,
+	promql.QServiceLabels:          true,
 }
 
 // k8sSkippedLegs are the families a Kubernetes-only body cannot carry: every
@@ -694,8 +700,8 @@ func (p topologyPlan) bindingsFromSeed() bool {
 	}
 }
 
-// prepareApplicationSeed rejects an application root whose stage-1 tracking-id
-// read would exceed the chunk cap. The claim-annotation read uses the same
+// prepareApplicationSeed rejects an application root whose stage-1 read
+// would exceed the chunk cap. The claim family's read uses the same
 // split, so one check covers both. Idempotent. The rejection happens before
 // any query when the build calls it ahead of the fan-out.
 func (p topologyPlan) prepareApplicationSeed(budget int) (topologyPlan, error) {
@@ -712,13 +718,14 @@ func (p topologyPlan) prepareApplicationSeed(budget int) (topologyPlan, error) {
 	return p, nil
 }
 
-// withoutLabelLegs returns p with the controller-label families skipped, for
-// the annotation source. The skip map is a new one: p.skip is nil or a package
-// map every request shares.
-func (p topologyPlan) withoutLabelLegs() topologyPlan {
-	skip := make(map[promql.Query]bool, len(p.skip)+len(controllerLabelFamilies))
+// withoutSource returns p with every family of one Application source skipped —
+// the one the build did not select. The skip map is a new one: p.skip is nil or
+// a package map every request shares.
+func (p topologyPlan) withoutSource(src ApplicationSource) topologyPlan {
+	families := src.families().all()
+	skip := make(map[promql.Query]bool, len(p.skip)+len(families))
 	maps.Copy(skip, p.skip)
-	for _, f := range controllerLabelFamilies {
+	for _, f := range families {
 		skip[f.query] = true
 	}
 	p.skip = skip

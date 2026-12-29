@@ -23,9 +23,9 @@ reads cAdvisor, and node_exporter when pressure data is asked for; see
 `GET /v1/node-detail` reads both, plus one kube-state-metrics capacity series;
 see [Node detail](#node-detail).
 With `ResolveApplications` set the usage lookup also reads the controller chain
-below (`kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner`, the three
-`kube_*_labels` families and the six `kube_*_annotations` families) for the pods
-it discovered.
+below (`kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner` and the six
+controller families of the selected Application source) for the pods it
+discovered.
 
 Install-side companions:
 
@@ -34,18 +34,21 @@ Install-side companions:
 - NetApp Harvest relabel, hops, templates →
   [`netapp-harvest-preconditions.md`](netapp-harvest-preconditions.md)
 
-## Inventory (50 series)
+## Inventory (55 series)
 
 | Family | Count | Producer |
 |---|---|---|
-| kube-state-metrics | 25 | KSM |
+| kube-state-metrics | 30 | KSM |
 | NetApp Harvest | 18 | Harvest |
 | kubelet | 2 | kubelet `/metrics` |
 | traces service-graph | 3 | Tempo / Alloy `servicegraph` connector (or compatible) |
 | alerts | 1 | Prometheus / vmalert `ALERTS` |
 | probe | 1 | Prometheus `up` |
 
-`up` is a diagnostic, not graph data. The other 49 series are the graph inputs.
+`up` is a diagnostic, not graph data. The other 54 series are the graph inputs.
+One deployment reads 46 of them: the ArgoCD Application comes from eight
+`kube_*_labels` or eight `kube_*_annotations` families, as
+`--application-source` selects, and the other eight are never queried.
 The cAdvisor, node_exporter and capacity series of the node pod usage lookup and
 the node detail are not in this inventory: no graph build queries them.
 
@@ -54,16 +57,15 @@ the node detail are not in this inventory: no graph build queries them.
 ```
 GET /v1/graph?start=&end=&…
         │
-        ├─ ReadTopology — 40 queries in parallel, then up to 6 more
+        ├─ ReadTopology — 37 queries in parallel, then up to 6 more
         │     19 kube-state-metrics   abort the build on query error
-        │      6 kube-state-metrics legs log-and-continue (empty vector):
-        │         kube_replicaset_annotations, kube_job_annotations
-        │         (cardinality accumulates with history),
+        │      3 kube-state-metrics legs log-and-continue (empty vector):
+        │         the ReplicaSet and Job families of the Application source
+        │         (kube_{replicaset,job}_labels, or _annotations under
+        │         --application-source=annotation; cardinality accumulates
+        │         with history), and
         │         kube_pod_container_info (cardinality multiplies with
-        │         containers, image variants and pod churn), and
-        │         kube_{deployment,statefulset,cronjob}_labels (the annotation
-        │         answers instead; not issued under
-        │         --application-source=annotation, which leaves 37 queries)
+        │         containers, image variants and pod churn)
         │     12 Harvest + 2 kubelet + ALERTS  log-and-continue (empty vector)
         │     ── second wave, gated on kube_persistentvolumeclaim_info
         │        and volume_labels ────────────────────────────────────
@@ -115,29 +117,28 @@ GET /v1/storage-graph?start=&end=&az=&env=&…
            candidate / owner completion, Harvest by the reached components)
               never issued: kube_pod_container_info, kube_service_info,
                 kube_endpointslice_endpoints, kube_endpointslice_labels,
-                kube_service_annotations (the body carries no containers
-                and no service node)
+                kube_service_labels, kube_service_annotations (the body
+                carries no containers and no service node)
               read UNRESTRICTED, exactly as for /v1/graph (18 legs): the
                 claim-binding family (the scope root every wave below is
-                computed from), kube_persistentvolumeclaim_info,
-                kube_persistentvolumeclaim_annotations, the two kubelet
-                families, every NetApp Harvest inventory leg (a storage root
-                must be drawable with no claim), and ALERTS — except in HUB
-                MODE (a request rooted at ontap_cluster=, aggr= or svm=; see
+                computed from), kube_persistentvolumeclaim_info, the claim
+                family of the Application source
+                (kube_persistentvolumeclaim_labels, or _annotations), the
+                two kubelet families, every NetApp Harvest inventory leg
+                (a storage root must be drawable with no claim), and
+                ALERTS — except in HUB MODE (a request rooted at ontap_cluster=, aggr= or svm=; see
                 "Storage-side roots read the claim chain through the volume
                 hub" below), where volume_labels is read RESTRICTED and the
                 five claim families leave the first wave: 13 legs
               ── recovery, only when the request carries application=;
                  starts with the first wave (request-derived) ─────────────
                three stages, each waiting on the previous. Stage 1: the six
-               controller-annotation families restricted on
-               annotation_argocd_argoproj_io_tracking_id to the root
-               Applications (`(?:app)(?::.*)?`), and, under the `label`
-               Application source, the three controller-label families
-               restricted on label_app_kubernetes_io_instance to exactly those
-               names; the names of both are united per kind. Each is composed
-               with its fixed `!=""` and the same request matchers as the
-               by-reference reads.
+               controller families of the Application source, restricted to the
+               root Applications: under `label` on
+               label_app_kubernetes_io_instance to exactly those names, under
+               `annotation` on annotation_argocd_argoproj_io_tracking_id
+               (`(?:app)(?::.*)?`). Each is composed with its fixed `!=""` and
+               the same request matchers as the by-reference reads.
                Every family fails the build on a chunk error (the storage
                build fails closed).
                Capped at 16 chunks per family; past that the family is read
@@ -153,11 +154,11 @@ GET /v1/storage-graph?start=&end=&az=&env=&…
                The wave yields pod names only.
               ── wave 1, gated on kube_pod_spec_volumes_persistentvolumeclaims_info
                  and, under application=, also on the recovery and on
-                 kube_persistentvolumeclaim_annotations ───────────────────
+                 the claim family of the Application source ───────────────
                2 pod legs (kube_pod_info, kube_pod_owner), scoped to the pods
                  a claim binding names plus the request's pod=<ns>/<name>
                  roots plus the recovered names. Under application= the binding
-                 half narrows to claims own-annotated with a root Application
+                 half narrows to claims whose own Application is a root
                  or mounted by a recovered / pod= pod, every mounter of such a
                  claim included, so an unrelated binding pod is not read.
                  NOT issued when the scope is empty. Chunked by
@@ -168,22 +169,18 @@ GET /v1/storage-graph?start=&end=&az=&env=&…
                  NOT issued when that scope is empty. Chunked the same way; a
                  chunk error FAILS the build
               ── wave 3 (controllers), gated on wave 1, itself two stages ──
-               stage A: kube_replicaset_owner, kube_replicaset_annotations,
-                 kube_job_owner, kube_job_annotations, kube_statefulset_labels,
-                 kube_statefulset_annotations, kube_daemonset_annotations — each scoped to the loaded pods'
+               stage A: kube_replicaset_owner, kube_job_owner and the
+                 ReplicaSet, Job, StatefulSet and DaemonSet families of the
+                 Application source — each scoped to the loaded pods'
                  owner names of its OWN kind; a kind no pod is owned by issues
                  nothing for it
-               stage B, gated on stage A: kube_deployment_labels and
-                 kube_deployment_annotations (scoped
+               stage B, gated on stage A: the source's Deployment family (scoped
                  to direct Deployment owners plus every Deployment a landed
                  kube_replicaset_owner row resolved a ReplicaSet up to),
-                 kube_cronjob_labels and kube_cronjob_annotations (direct
-                 CronJob owners plus every owner_name a landed kube_job_owner
-                 row carries)
-               the label families are not issued under
-                 --application-source=annotation
+                 and its CronJob family (direct CronJob owners plus every
+                 owner_name a landed kube_job_owner row carries)
                every family FAILS the build on a chunk error, including
-                 kube_replicaset_annotations and kube_job_annotations (which
+                 the source's ReplicaSet and Job families (which
                  degrade on /v1/graph); the Job → CronJob hop suppression is
                  therefore unreachable on this endpoint
               ── wave 4 (QoS), gated on kube_persistentvolumeclaim_info
@@ -210,7 +207,7 @@ two alternations admit is dropped in the reader and tallied:
 ```
  L1  volume_labels phase 1 (aggr / svm groups)   aggr_* node_* qos_policy_* ALERTS   app recovery st.1
  L2  kube_persistentvolumeclaim_info{volumename}  owner completion (svm= only)        app recovery st.2
- L3  bindings / pvc_annotations / kubelet ×2 {namespace=~,persistentvolumeclaim=~}   phase 2 {volume=~tok}   st.3
+ L3  bindings / pvc application / kubelet ×2 {namespace=~,persistentvolumeclaim=~}   phase 2 {volume=~tok}   st.3
  L4  pods                                          QoS ×6
  L5  kube_node_* ×4      controllers stage A
  L6                      controllers stage B
@@ -236,26 +233,26 @@ consulted by no loaded pod and the body is unchanged.
 
 **Fan-out per build**. A storage request's first wave is `ALERTS` alone; everything else is the seed and the expansion. The historical unscoped inventory — 18 legs, plus 2 when the
 pod scope is non-empty, plus 4 when any loaded pod is scheduled or a `node=`
-root exists, plus 2 (owner + annotations) for each of ReplicaSet / Job that
-owns a loaded pod, plus 2 (labels + annotations) for StatefulSet and 1 for
-DaemonSet that owns one, plus 2 for Deployment when any ReplicaSet resolved to
-one (or a pod is directly Deployment-owned), plus 2 for CronJob when any Job
+root exists, plus 2 (owner + Application family) for each of ReplicaSet / Job that
+owns a loaded pod, plus 1 for each of StatefulSet / DaemonSet that owns one,
+plus 1 for Deployment when any ReplicaSet resolved to
+one (or a pod is directly Deployment-owned), plus 1 for CronJob when any Job
 resolved one (or a pod is directly CronJob-owned), plus 6 when a claim matched a
 FlexVol. An empty scope with no roots reads 18; every controller kind present
-with a matched volume reads 41. Under `--application-source=annotation` there is
-no label query, and that maximum is 38. An `application=` root adds the recovery on top of whatever the
+with a matched volume reads 38. The counts are the same under either Application
+source. An `application=` root adds the recovery on top of whatever the
 bindings still require:
 
 | Request | Recovery queries | Then |
 |---|---|---|
-| `application=x`, nothing matches | 9 (stage 1 only) | no pod query when the only bindings are unrelated |
-| one Deployment-managed claimless pod | 9 + 1 (`kube_replicaset_owner`) + 2 (`kube_pod_owner` for ReplicaSet and the direct Deployment arm) | pods 2, nodes 4, controllers 4 |
-| one CronJob-managed claimless pod | 9 + 1 (`kube_job_owner`) + 2 (`kube_pod_owner` for Job and the direct CronJob arm) | pods 2, nodes 4, controllers 4 |
-| every kind present, matched volume | 9 + 2 + 6 | plus the 41-leg forward maximum |
+| `application=x`, nothing matches | 6 (stage 1 only) | no pod query when the only bindings are unrelated |
+| one Deployment-managed claimless pod | 6 + 1 (`kube_replicaset_owner`) + 2 (`kube_pod_owner` for ReplicaSet and the direct Deployment arm) | pods 2, nodes 4, controllers 3 |
+| one CronJob-managed claimless pod | 6 + 1 (`kube_job_owner`) + 2 (`kube_pod_owner` for Job and the direct CronJob arm) | pods 2, nodes 4, controllers 3 |
+| every kind present, matched volume | 6 + 2 + 6 | plus the 38-leg forward maximum |
 
 **Fan-out per build, storage seed**: the gauge families of a flowless root plus `volume_labels`, not the old 13 first-wave families (the 18 above minus
 the five claim families), plus 1 (`kube_persistentvolumeclaim_info`) when the
-rooted rows yield a PV candidate, plus 4 (bindings, claim annotations, kubelet
+rooted rows yield a PV candidate, plus 4 (bindings, claim Applications, kubelet
 ×2) when a candidate names a claim — each of those four once per grouped
 chunk of the loaded claims' `(namespace, claim)` pairs, so one query for up to
 100 namespaces and 100 claim names within the byte budget, plus the pod / node / controller / QoS
@@ -278,7 +275,7 @@ namespace for `pvc=` (`{namespace="shop",persistentvolumeclaim=~"cache|orders-da
 one query over the bare names for `pv=` (`{volumename=~"…"}`) — kept only when
 the row is a root, with no `volume_labels` read in front of it. Nothing but
 `ALERTS` runs beside it. The claims that read returns feed the same expansion a
-storage-side root uses: the claim-binding family, claim annotations and the two
+storage-side root uses: the claim-binding family, claim Applications and the two
 kubelet families by claim, on the loaded claims' `(namespace, claim)` pairs
 grouped across namespaces (so every mounter is loaded), then the token read that
 completes the claim's FlexVol candidates, then the pod / node / controller /
@@ -291,9 +288,9 @@ candidates from a FlexVol name. `TestBuildStorage_FanOutLegCount_Hub` pins:
 | Request | Queries | Notes |
 |---|---|---|
 | `pvc=` / `pv=` naming no claim | 2 | `ALERTS`, `kube_persistentvolumeclaim_info` |
-| one claim, mounted by nothing, joining no FlexVol | 7 | + bindings, claim annotations, kubelet ×2, one `volume_labels` token read |
+| one claim, mounted by nothing, joining no FlexVol | 7 | + bindings, claim Applications, kubelet ×2, one `volume_labels` token read |
 | the same claim on a matched volume | 25 | + owner completion (a second `volume_labels`), QoS ×6, fixed policy ×2, aggregate gauges ×3, controller families ×6 |
-| one StatefulSet-owned pod mounting it, on a matched volume | 33 | + pods ×2, nodes ×4, `kube_statefulset_labels`, `kube_statefulset_annotations` |
+| one StatefulSet-owned pod mounting it, on a matched volume | 32 | + pods ×2, nodes ×4, `kube_statefulset_labels` (or `_annotations`) |
 
 **A pod root is keyed by `<namespace>/<pod>`.** The seed reads claim bindings
 restricted on those namespaces and pod names and keeps only the root refs. The
@@ -356,8 +353,8 @@ pods, not from the filer). `/v1/graph` carries no roots and never restricts.
 **Storage-side roots read the claim chain from the seed.** Every suffix of a phase-1 `volume` value that
 starts with `pvc_` at the start of the name or right after a `_` yields a
 candidate PV name (`_` → `-`); `kube_persistentvolumeclaim_info` is read
-restricted to `volumename=~"<candidates>"`, and the claim-binding family,
-`kube_persistentvolumeclaim_annotations` and the two kubelet families
+restricted to `volumename=~"<candidates>"`, and the claim-binding family, the
+claim family of the Application source and the two kubelet families
 restricted, on the loaded claims' `(namespace, claim)` pairs grouped across
 namespaces, to `namespace=~"<namespaces>",persistentvolumeclaim=~"<claims>"`
 (a claim name alone would be read in every namespace of the estate), their
@@ -419,7 +416,8 @@ node root
   r1  kube_pod_info{node}                                         [+ ALERTS]
   r2  incarnation completion || claim bindings || kube_pod_owner  — each on the seed's pairs
   r3  mounter completion (bindings by claim)
-      || kube_persistentvolumeclaim_info, kube_persistentvolumeclaim_annotations,
+      || kube_persistentvolumeclaim_info, kube_persistentvolumeclaim_labels
+         (or _annotations),
          kubelet_volume_stats_{used,capacity}_bytes               — by (namespace, claim)
       || kube_node_*                     — the root pods' nodes and the node roots
       || controllers, first stage        — the root pods' owners, with the second stage read ahead
@@ -451,15 +449,15 @@ root-node pod and a co-mounter is read once. A root node pod is identified by it
 full `(zone, environment, cluster, namespace, pod)`; a pod root names its pod in
 every selected cluster, so it is identified by `(namespace, pod)` alone.
 
-**The second controller stage is read ahead.** The Deployment and CronJob label
-and annotation families are issued with the first stage, on the direct
+**The second controller stage is read ahead.** The Deployment and CronJob
+families of the Application source are issued with the first stage, on the direct
 Deployment / CronJob owner names plus each ReplicaSet / Job name with its final
 `-` segment removed (the Deployment controller names a ReplicaSet
 `<deployment>-<pod-template-hash>`, the CronJob controller a Job
 `<cronjob>-<scheduled-time>`). When the first stage returns, every name it
 resolves that the guess did not cover is read in the round after. A wrong guess
 costs a query and, at worst, a row no loaded pod's owner chain consults; the
-label and annotation indexes are read only through that chain, so the body is unchanged.
+Application index is read only through that chain, so the body is unchanged.
 Only a hand-made object misses, for example
 `kubectl create job --from=cronjob/x`.
 
@@ -475,16 +473,17 @@ GET /v1/k8s-graph?start=&end=&cluster=&az=&env=&(pod|node)=&…
               issued: the seed (kube_pod_info{node} for a node root; the bindings
                 of the root pods for a pod root); kube_pod_info and kube_pod_owner
                 of the root pods; claim bindings by pod and by claim (mounter
-                completion); kube_persistentvolumeclaim_info,
-                kube_persistentvolumeclaim_annotations and the two kubelet
+                completion); kube_persistentvolumeclaim_info, the claim family
+                of the Application source and the two kubelet
                 families on (namespace, persistentvolumeclaim); the four
-                kube_node_* families; and the controller-owner,
-                controller-label and controller-annotation families
+                kube_node_* families; and the controller-owner
+                families and the source's six controller families
               never issued: every NetApp Harvest family (volume_labels, the
                 aggr_* / node_* / qos_* legs and the six QoS workload legs),
                 kube_pod_container_info, kube_service_info,
                 kube_endpointslice_endpoints, kube_endpointslice_labels,
-                kube_service_annotations, traces_service_graph_*, up
+                kube_service_labels, kube_service_annotations,
+                traces_service_graph_*, up
 ```
 
 A request-derived root set that would take more than the chunk cap of queries
@@ -506,13 +505,12 @@ feature?". Query **errors** (timeout, 5xx, PromQL parse) are a separate axis:
 | Legs | Query error | Empty vector |
 |---|---|---|
 | 19 kube-state-metrics topology queries | **Fails the build** (HTTP 5xx / mapped `build.Reason`) | Feature omitted (no pods, no IPs, no `://` services, …) |
-| 3 controller-label families (`kube_{deployment,statefulset,cronjob}_labels`), `/v1/graph` | Log-and-continue; empty vector — except a failure caused by the CALLER's own context. The annotation then answers for that kind, so this is the one degrade that can show a **different** Application instead of none. The family is named in the build's degraded inputs, so an embedder does not store the body. Every other endpoint and lookup fails on it | The annotation answers |
-| 2 accumulating-cardinality annotation families (`kube_replicaset_annotations`, `kube_job_annotations`) | Log-and-continue; empty vector — **except** a failure caused by the CALLER's own context (build timeout / client disconnect), which still fails the request (`optionalQueryFatal`). Cardinality grows with history (`revisionHistoryLimit` / Job history limits), not live object count. The degrade is silent in the response — alert on the self-metric `kube_state_graph_upstream_query_failures_total{query="kube_replicaset_annotations"}` / `{query="kube_job_annotations"}`, which `pkg/promql.Client` increments for every failed query regardless of which fetch helper called it, or on the `optional topology query failed` Warn | No `data.application` for bare-ReplicaSet / Job-owned pods — which also **reshapes the Cytoscape hierarchy** (those pods reparent from `…/application/<app>/controller/…` to `…/controller/…`, an `application` group node with no other member disappears, and a PVC that inherited its Application from such a pod re-inherits from a different mounter). A degraded `kube_job_annotations` additionally **suppresses the Job → CronJob hop** for that build (`topologyVectors.Degraded`): the hop is gated on "this Job carries no annotation of its own", which an unread family cannot establish, so following it would attribute a directly-managed Job's pod to its CronJob's Application — a wrong value, not a missing one. A genuinely annotation-less Job under an annotated CronJob therefore also loses its Application while the leg is degraded. Every other degrade in this table is subtractive |
+| 2 accumulating-cardinality families of the Application source (`kube_replicaset_labels`, `kube_job_labels`; `_annotations` under the `annotation` source), `/v1/graph` | Log-and-continue; empty vector — **except** a failure caused by the CALLER's own context (build timeout / client disconnect), which still fails the request (`optionalQueryFatal`). Cardinality grows with history (`revisionHistoryLimit` / Job history limits), not live object count. The degrade is silent in the response — alert on the self-metric `kube_state_graph_upstream_query_failures_total{query="kube_replicaset_labels"}` / `{query="kube_job_labels"}` (or the `_annotations` names), which `pkg/promql.Client` increments for every failed query regardless of which fetch helper called it, or on the `optional topology query failed` Warn | No `data.application` for bare-ReplicaSet / Job-owned pods — which also **reshapes the Cytoscape hierarchy** (those pods reparent from `…/application/<app>/controller/…` to `…/controller/…`, an `application` group node with no other member disappears, and a PVC that inherited its Application from such a pod re-inherits from a different mounter). A degraded Job family additionally **suppresses the Job → CronJob hop** for that build (`topologyVectors.Degraded`): the hop is gated on "this Job has no Application of its own", which an unread family cannot establish, so following it would attribute a directly-managed Job's pod to its CronJob's Application — a wrong value, not a missing one. A Job with nothing of its own under a CronJob that has an Application therefore also loses it while the leg is degraded. With the hop suppressed, every degrade in this table is subtractive |
 | `kube_pod_container_info` | Log-and-continue; empty vector — **except** a failure caused by the CALLER's own context, which still fails the request (`optionalQueryFatal`). Cardinality **multiplies** with the live object count (containers × image variants, and every pod that existed at any instant of the window), so it is the largest kube-state-metrics family and the first to meet a memory-derived series limit (`the number of matching timeseries exceeds …`). Alert on `kube_state_graph_upstream_query_failures_total{query="kube_pod_container_info"}`, or watch it approach the cap (below) | No `data.containers` on any pod; nothing else moves |
 | Scoped `kube_pod_info` / `kube_pod_owner` chunks (`/v1/storage-graph` only) | **Fails the build** — a pod is topology, and a missing chunk would be a smaller, plausible, wrong body | n/a — an empty scope issues no query |
 | Scoped `kube_node_info` / `kube_node_status_addresses` / `kube_node_labels` / `kube_node_status_condition` chunks (`/v1/storage-graph` only) | **Fails the build** — a Kubernetes node is topology, same reasoning as a pod chunk | n/a — an empty scope (no scheduled pod, no `node=` root) issues no query |
-| Scoped `kube_replicaset_owner` / `kube_job_owner` / `kube_{deployment,statefulset,cronjob}_labels` / `kube_deployment_annotations` / `kube_statefulset_annotations` / `kube_daemonset_annotations` / `kube_cronjob_annotations` chunks (`/v1/storage-graph` only) | **Fails the build** — required exactly as their unscoped read is | n/a — an owner kind no loaded pod is owned by (or, for the two Stage-B families, no first-stage series resolved) issues no query |
-| Scoped `kube_replicaset_annotations` / `kube_job_annotations` chunks (`/v1/storage-graph` only) | **Fails the build** — the storage build fails closed on every family but `ALERTS` | No Application for the ReplicaSets / Jobs concerned |
+| Scoped `kube_replicaset_owner` / `kube_job_owner` chunks, and those of the Application source's Deployment, StatefulSet, DaemonSet and CronJob families (`/v1/storage-graph` only) | **Fails the build** — required exactly as their unscoped read is | n/a — an owner kind no loaded pod is owned by (or, for the two Stage-B families, no first-stage series resolved) issues no query |
+| Scoped chunks of the Application source's ReplicaSet and Job families (`/v1/storage-graph` only) | **Fails the build** — the storage build fails closed on every family but `ALERTS` | No Application for the ReplicaSets / Jobs concerned |
 | `traces_service_graph_request_total` | **Fails the build** | No call edges; topology still returned |
 | 18 Harvest + 2 kubelet + `ALERTS` | On `/v1/graph`: log-and-continue; empty vector — **except** a failure caused by the CALLER's own context (build timeout / client disconnect), which still fails the request (`optionalQueryFatal`). On `/v1/storage-graph`: **fails the build** (502 naming the family), `ALERTS` excepted | No NetApp chain / no PVC `usage` / no `data.alerts` |
 | `traces_service_graph_request_failed_total` | Log-and-continue | Measured edges omit `error_rate` (never reports `0`) |
@@ -586,16 +584,18 @@ They are **not** caller filters and are always rendered **before** any
 | `traces_service_graph_request_total` | `client!~"user\|unknown",server!~"user"` | Drops the connector's virtual peers (`client="user"` / `"unknown"`, `server="user"`). Exact, case-sensitive. `server="unknown"` **is** admitted so the unknown-server peer-address ladder can run |
 | two RED series | same sentinel **plus** `edge_relation!="link"` | Span-link series still produce an edge from `_total`, but they do not contribute rate / error / latency. An absent `edge_relation` label is retained (`!=` treats missing as `""`) |
 | `kube_job_owner` | `owner_kind="CronJob",owner_is_controller="true"` | The reader (`resolveJobCronJobOwners`) keeps exactly those rows — Jobs owned by a CronJob controller. Every other owner kind, a non-controller row, or a missing `owner_is_controller` is discarded before it is keyed or counted |
-| three controller-label families (`kube_{deployment,statefulset,cronjob}_labels`) | `label_app_kubernetes_io_instance!=""` | The reader discards an empty value before it keys or tallies a series, so only labelled objects come back instead of one series per object |
+| eight instance-label families (`kube_{deployment,statefulset,daemonset,replicaset,job,cronjob,service,persistentvolumeclaim}_labels`) | `label_app_kubernetes_io_instance!=""` | The reader discards an empty value before it keys or tallies a series, so only labelled objects come back instead of one series per object. The Service and claim **annotation** families carry no such selector |
 | six controller-annotation families (`kube_{deployment,statefulset,daemonset,replicaset,job,cronjob}_annotations`) | `annotation_argocd_argoproj_io_tracking_id!=""` | The reader (`resolveApplications`) skips an empty or absent tracking-id before `keyOf`. PromQL treats a missing label as `""`, so an **allowlisted** family returns only its annotated objects instead of one series per workload object. It saves nothing on the **un-allowlisted** case — KSM short-circuits an un-allowlisted resource to an empty family (see [`kube-state-metrics-preconditions.md`](kube-state-metrics-preconditions.md)) |
 | `ALERTS` | `alertstate="firing"` | Only firing alerts are active in the window. `pending` is a threshold crossed for less than its `for:` and is excluded upstream |
 
-## kube-state-metrics (25)
+## kube-state-metrics (30)
 
-19 abort-on-error; `kube_replicaset_annotations`, `kube_job_annotations` and
-`kube_pod_container_info` log-and-continue (accumulating or multiplying
-cardinality), and the three controller-label families log-and-continue (the
-annotation answers). Empty vectors
+A `/v1/graph` build reads 22 of them: the 14 that do not depend on the
+Application source, and the eight `kube_*_labels` families of the default `label`
+source or the eight `kube_*_annotations` families of `annotation`. Nothing falls
+back from one source to the other. 19 of the 22 abort on error; the source's
+ReplicaSet and Job families and `kube_pod_container_info` log-and-continue
+(accumulating or multiplying cardinality). Empty vectors
 degrade as in the last column.
 
 | Metric | Graph role | Labels read | Empty vector |
@@ -612,21 +612,26 @@ degrade as in the last column.
 | `kube_endpointslice_labels` | EndpointSlice → Service name. **Requires** `--metric-labels-allowlist=endpointslices=[kubernetes.io/service-name]` (not a KSM default) | `cluster`, `namespace`, `endpointslice`, `label_kubernetes_io_service_name` | Same as above |
 | `kube_pod_owner` | Pod `data.owner` = `{kind, name}` (ReplicaSet skipped to its Deployment). The resolved owner is also the **join key** for the pod's `data.application` — the instance label and the tracking-id live on the controller, never on the pod | `cluster`, `namespace`, `pod`, `owner_kind`, `owner_name`, `owner_is_controller` | No `owner`, and no pod Application (it is keyed on the controller) |
 | `kube_replicaset_owner` | ReplicaSet → Deployment | `cluster`, `namespace`, `replicaset`, `owner_kind`, `owner_name` | ReplicaSet kept as owner |
-| `kube_job_owner{owner_kind="CronJob",owner_is_controller="true"}` | Job → CronJob, **for pod `data.application` only** — the CronJob controller copies only `spec.jobTemplate.metadata` annotations onto the Jobs it creates, so ArgoCD's tracking-id never reaches a Job. A Job settled by its own annotation does not consult its CronJob. Never alters `data.owner` | `cluster`, `namespace`, `job_name`, `owner_kind`, `owner_name`, `owner_is_controller` | CronJob-managed pods carry no Application |
-| `kube_deployment_labels{label_app_kubernetes_io_instance!=""}` | Pod `data.application` for Deployment-owned pods: the label value verbatim, ahead of the annotation; the smallest of several values wins. **Requires** `--metric-labels-allowlist=deployments=[app.kubernetes.io/instance]`. Not queried under `--application-source=annotation` | `cluster`, `namespace`, `deployment`, `label_app_kubernetes_io_instance` | The annotation answers |
+| `kube_job_owner{owner_kind="CronJob",owner_is_controller="true"}` | Job → CronJob, **for pod `data.application` only** — the CronJob controller copies only `spec.jobTemplate.metadata` annotations onto the Jobs it creates, so ArgoCD's tracking-id never reaches a Job. An instance label in the Job template does reach it. A Job with an Application of its own in the selected source does not consult its CronJob. Never alters `data.owner` | `cluster`, `namespace`, `job_name`, `owner_kind`, `owner_name`, `owner_is_controller` | CronJob-managed pods carry no Application |
+| `kube_deployment_labels{label_app_kubernetes_io_instance!=""}` | Pod `data.application` for Deployment-owned pods under the default `label` source: the label value verbatim, the smallest of several values, joined on `(cluster, namespace, kind, name)` against the pod's resolved controller. **Requires** `--metric-labels-allowlist=deployments=[app.kubernetes.io/instance]` | `cluster`, `namespace`, `deployment`, `label_app_kubernetes_io_instance` | No Application for pods of that kind |
 | `kube_statefulset_labels{label_app_kubernetes_io_instance!=""}` | Same, for StatefulSet-owned pods. **Requires** `--metric-labels-allowlist=statefulsets=[…]` | `cluster`, `namespace`, `statefulset`, `label_app_kubernetes_io_instance` | Same |
+| `kube_daemonset_labels{label_app_kubernetes_io_instance!=""}` | Same, for DaemonSet-owned pods. **Requires** `--metric-labels-allowlist=daemonsets=[…]` | `cluster`, `namespace`, `daemonset`, `label_app_kubernetes_io_instance` | Same |
+| `kube_replicaset_labels{label_app_kubernetes_io_instance!=""}` | Same, for pods whose owner stayed a bare ReplicaSet. **Requires** `--metric-labels-allowlist=replicasets=[…]`. Query error **degrades** (log-and-continue) — cardinality accumulates with `revisionHistoryLimit` | `cluster`, `namespace`, `replicaset`, `label_app_kubernetes_io_instance` | Same |
+| `kube_job_labels{label_app_kubernetes_io_instance!=""}` | Same, for Job-owned pods. Identity label is **`job_name`**, not `job`. **Requires** `--metric-labels-allowlist=jobs=[…]`. Query error **degrades** (log-and-continue) — cardinality accumulates with Job history limits | `cluster`, `namespace`, `job_name`, `label_app_kubernetes_io_instance` | Same |
 | `kube_cronjob_labels{label_app_kubernetes_io_instance!=""}` | Same, for pods reached through `kube_job_owner`. **Requires** `--metric-labels-allowlist=cronjobs=[…]` | `cluster`, `namespace`, `cronjob`, `label_app_kubernetes_io_instance` | Same |
-| `kube_deployment_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Pod `data.application` for Deployment-owned pods where the label gives nothing (segment before the first `:` of the tracking-id), joined on `(cluster, namespace, kind, name)` against the pod's resolved controller. **Requires** `--metric-annotations-allowlist=deployments=[argocd.argoproj.io/tracking-id]` | `cluster`, `namespace`, `deployment`, `annotation_argocd_argoproj_io_tracking_id` | No Application for pods of that kind |
+| `kube_deployment_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Pod `data.application` for Deployment-owned pods under the `annotation` source (segment before the first `:` of the tracking-id), joined on `(cluster, namespace, kind, name)` against the pod's resolved controller. **Requires** `--metric-annotations-allowlist=deployments=[argocd.argoproj.io/tracking-id]` | `cluster`, `namespace`, `deployment`, `annotation_argocd_argoproj_io_tracking_id` | No Application for pods of that kind |
 | `kube_statefulset_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Same, for StatefulSet-owned pods. **Requires** `--metric-annotations-allowlist=statefulsets=[…]` | `cluster`, `namespace`, `statefulset`, `annotation_argocd_argoproj_io_tracking_id` | Same |
 | `kube_daemonset_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Same, for DaemonSet-owned pods. **Requires** `--metric-annotations-allowlist=daemonsets=[…]` | `cluster`, `namespace`, `daemonset`, `annotation_argocd_argoproj_io_tracking_id` | Same |
 | `kube_replicaset_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Same, for pods whose owner stayed a bare ReplicaSet. **Requires** `--metric-annotations-allowlist=replicasets=[…]`. Query error **degrades** (log-and-continue) — cardinality accumulates with `revisionHistoryLimit` | `cluster`, `namespace`, `replicaset`, `annotation_argocd_argoproj_io_tracking_id` | Same |
 | `kube_job_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Same, for Job-owned pods. Identity label is **`job_name`**, not `job`. **Requires** `--metric-annotations-allowlist=jobs=[…]`. Query error **degrades** (log-and-continue) — cardinality accumulates with Job history limits | `cluster`, `namespace`, `job_name`, `annotation_argocd_argoproj_io_tracking_id` | Same |
 | `kube_cronjob_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Same, for pods reached through `kube_job_owner`. **Requires** `--metric-annotations-allowlist=cronjobs=[…]` | `cluster`, `namespace`, `cronjob`, `annotation_argocd_argoproj_io_tracking_id` | Same |
 | `kube_pod_container_info` | Pod `data.containers` = `[{name, image}]`, ordered by `(name, image)`; latest-seen image wins on a mid-window change | `cluster`, `namespace`, `pod`, `container`, `image` | Attribute omitted. A query error **degrades** too. Never read by `/v1/storage-graph` |
-| `kube_service_annotations` | Service `data.application`. **Requires** `--metric-annotations-allowlist=services=[argocd.argoproj.io/tracking-id]` | `cluster`, `namespace`, `service`, `annotation_argocd_argoproj_io_tracking_id` | Attribute omitted |
-| `kube_persistentvolumeclaim_annotations` | PVC's **own** `data.application` (same parse). **Requires** `--metric-annotations-allowlist=persistentvolumeclaims=[argocd.argoproj.io/tracking-id]`. An app-less PVC additionally **inherits** the lexically-smallest Application among pods that mount it | `cluster`, `namespace`, `persistentvolumeclaim`, `annotation_argocd_argoproj_io_tracking_id` | Own annotation omitted; inheritance may still fill it |
+| `kube_service_labels{label_app_kubernetes_io_instance!=""}` | Service `data.application` under the `label` source. **Requires** `--metric-labels-allowlist=services=[app.kubernetes.io/instance]` | `cluster`, `namespace`, `service`, `label_app_kubernetes_io_instance` | Attribute omitted |
+| `kube_persistentvolumeclaim_labels{label_app_kubernetes_io_instance!=""}` | PVC's **own** `data.application` under the `label` source. **Requires** `--metric-labels-allowlist=persistentvolumeclaims=[app.kubernetes.io/instance]`. An app-less PVC additionally **inherits** the lexically-smallest Application among pods that mount it, under either source | `cluster`, `namespace`, `persistentvolumeclaim`, `label_app_kubernetes_io_instance` | Own value omitted; inheritance may still fill it |
+| `kube_service_annotations` | Service `data.application` under the `annotation` source. **Requires** `--metric-annotations-allowlist=services=[argocd.argoproj.io/tracking-id]` | `cluster`, `namespace`, `service`, `annotation_argocd_argoproj_io_tracking_id` | Attribute omitted |
+| `kube_persistentvolumeclaim_annotations` | PVC's **own** `data.application` under the `annotation` source (same parse). **Requires** `--metric-annotations-allowlist=persistentvolumeclaims=[argocd.argoproj.io/tracking-id]`. An app-less PVC additionally **inherits** the lexically-smallest Application among pods that mount it | `cluster`, `namespace`, `persistentvolumeclaim`, `annotation_argocd_argoproj_io_tracking_id` | Own annotation omitted; inheritance may still fill it |
 
-The eleven KSM collectors that produce these 25 series, the ClusterRole, and
+The eleven KSM collectors that produce these 30 series, the ClusterRole, and
 Helm values are in
 [`kube-state-metrics-preconditions.md`](kube-state-metrics-preconditions.md).
 
@@ -851,12 +856,12 @@ With `ResolveApplications` set, an upstream error on the Application queries
 does not fail the lookup: every `PodUsage.Application` is left empty,
 `NodePodUsage.ApplicationsDegraded` is set and one Warn names the query. Those
 queries are the graph's controller chain, with the same Application source
-(`NodePodUsageRequest.ApplicationSource`), so they need the same
-`--metric-labels-allowlist` entries (`deployments`, `statefulsets`, `cronjobs` =
-`[app.kubernetes.io/instance]`) and `--metric-annotations-allowlist` entries per
-controller kind
-(`deployments`, `statefulsets`, `daemonsets`, `replicasets`, `jobs`,
-`cronjobs` = `[argocd.argoproj.io/tracking-id]`); a kind not allowlisted
+(`NodePodUsageRequest.ApplicationSource`), so they need the same allowlist entry
+per controller kind (`deployments`, `statefulsets`, `daemonsets`, `replicasets`,
+`jobs`, `cronjobs`): `[app.kubernetes.io/instance]` in
+`--metric-labels-allowlist` for the default `label` source, or
+`[argocd.argoproj.io/tracking-id]` in `--metric-annotations-allowlist` for
+`annotation`; a kind not allowlisted
 resolves no Application, with no error and no degrade marker.
 
 To check a store, every name should appear with a `node` label:
@@ -945,14 +950,15 @@ pod with both empty or `<none>`, or known only from usage series, has none.
 The controller reads are by name, at most 100 names per query, in at most two
 rounds beside the figure reads, evaluated at `end` over the window plus one
 lookback (the span the pod list covers): the ReplicaSet and Job owners, the
-label and annotation families of the controllers, and the Deployments and
+controller families of the selected Application source, and the Deployments and
 CronJobs guessed from the ReplicaSet and Job names, then in a second round those
 the guess missed. None is issued when `kube_pod_info` places more than 1000 pods
 on the node.
 
-A failed read of a label family leaves the annotation to answer for that
-controller kind and is named `application_labels` in `failed_inputs`. When any
-other controller read fails, no pod carries `application` and `failed_inputs`
+A failed read of a label family is named `application_labels` in `failed_inputs`,
+and the pods whose Application depends on that family have none: a failed Job
+family also stops the Job → CronJob hop. When any other controller read fails,
+an annotation family included, no pod carries `application` and `failed_inputs`
 names `controllers`. Neither changes a figure or fails the request.
 
 ### Requirements
@@ -1332,11 +1338,12 @@ opt-in have their own [check queries](#check-queries).
 Against centralised VictoriaMetrics:
 
 ```promql
-# Every name the builder can query (50, `up` included). The alternation is
+# Every name the builder can query (55, `up` included). The eight Application
+# families of the source that is not selected may be missing. The alternation is
 # explicit on purpose: the useful answer is which name is MISSING from the
 # output, and a `kube_.+` / `qos_.+` wildcard buries that under the hundreds
 # of other series kube-state-metrics and Harvest publish.
-count by (__name__) ({__name__=~"ALERTS|aggr_new_status|aggr_space_total|aggr_space_used|kube_cronjob_annotations|kube_cronjob_labels|kube_daemonset_annotations|kube_deployment_annotations|kube_deployment_labels|kube_endpointslice_endpoints|kube_endpointslice_labels|kube_job_annotations|kube_job_owner|kube_node_info|kube_node_labels|kube_node_status_addresses|kube_node_status_condition|kube_persistentvolumeclaim_annotations|kube_persistentvolumeclaim_info|kube_pod_container_info|kube_pod_info|kube_pod_owner|kube_pod_spec_volumes_persistentvolumeclaims_info|kube_replicaset_annotations|kube_replicaset_owner|kube_service_annotations|kube_service_info|kube_statefulset_annotations|kube_statefulset_labels|kubelet_volume_stats_capacity_bytes|kubelet_volume_stats_used_bytes|node_cpu_busy|node_labels|node_new_status|node_total_data|node_total_latency|node_total_ops|qos_policy_fixed_max_throughput_iops|qos_policy_fixed_max_throughput_mbps|qos_read_data|qos_read_latency|qos_read_ops|qos_write_data|qos_write_latency|qos_write_ops|traces_service_graph_request_failed_total|traces_service_graph_request_server_seconds_bucket|traces_service_graph_request_total|up|volume_labels"})
+count by (__name__) ({__name__=~"ALERTS|aggr_new_status|aggr_space_total|aggr_space_used|kube_cronjob_annotations|kube_cronjob_labels|kube_daemonset_annotations|kube_daemonset_labels|kube_deployment_annotations|kube_deployment_labels|kube_endpointslice_endpoints|kube_endpointslice_labels|kube_job_annotations|kube_job_labels|kube_job_owner|kube_node_info|kube_node_labels|kube_node_status_addresses|kube_node_status_condition|kube_persistentvolumeclaim_annotations|kube_persistentvolumeclaim_info|kube_persistentvolumeclaim_labels|kube_pod_container_info|kube_pod_info|kube_pod_owner|kube_pod_spec_volumes_persistentvolumeclaims_info|kube_replicaset_annotations|kube_replicaset_labels|kube_replicaset_owner|kube_service_annotations|kube_service_info|kube_service_labels|kube_statefulset_annotations|kube_statefulset_labels|kubelet_volume_stats_capacity_bytes|kubelet_volume_stats_used_bytes|node_cpu_busy|node_labels|node_new_status|node_total_data|node_total_latency|node_total_ops|qos_policy_fixed_max_throughput_iops|qos_policy_fixed_max_throughput_mbps|qos_read_data|qos_read_latency|qos_read_ops|qos_write_data|qos_write_latency|qos_write_ops|traces_service_graph_request_failed_total|traces_service_graph_request_server_seconds_bucket|traces_service_graph_request_total|up|volume_labels"})
 
 # The one REQUIRED non-default KSM label.
 count(kube_endpointslice_labels{label_kubernetes_io_service_name!=""})
@@ -1349,16 +1356,16 @@ count(qos_read_ops)
 
 The code-side pins: `TestQueryDims_EveryQueryListed` fails if a `Query`
 constant is missing from the dimension table; `TestReadTopology_FanOutLegCount`
-fails if topology issues anything other than 40 queries when no claim matches a
-Harvest volume, or 46 when one does (37 and 43 under the `annotation`
-Application source). `TestBuildStorage_FanOutLegCount` pins the
+fails if topology issues anything other than 37 queries when no claim matches a
+Harvest volume, or 43 when one does, under either Application source.
+`TestBuildStorage_FanOutLegCount` pins the
 storage plan's by-reference fan-out the same way: 18 legs when nothing is
 named, growing by exactly what the loaded pods, nodes and resolved owners name
-— 26 / 28 / 28 with one
-StatefulSet-, Deployment- or CronJob-owned pod, and 35 with every controller
-kind present, 41 with one matched FlexVol added. With `io_delta=true` the same
+— 25 / 27 / 27 with one
+StatefulSet-, Deployment- or CronJob-owned pod, and 32 with every controller
+kind present, 38 with one matched FlexVol added. With `io_delta=true` the same
 rows issue 6 more queries for a one-chunk scope and none when no FlexVol
 matched; the delta queries reuse the family names, so the distinct-family
 counts above do not move.
 `TestBuildStorage_FanOutLegCount_Hub` pins a storage seed: families with no
-candidate, 14 with a candidate naming no claim, 32 for one claim's full path.
+candidate, 14 with a candidate naming no claim, 31 for one claim's full path.

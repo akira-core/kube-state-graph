@@ -152,8 +152,8 @@ func (r NodeDetailRequest) span() (nodeDetailPlan, error) {
 // The pod list, pod CPU, pod memory and node usage reads are required. A failed
 // read of pressure or capacity data is named in NodeDetail.FailedInputs, logged
 // at Warn, and leaves the figures that depend on it unknown. A failed
-// controller-label read is named application_labels and leaves the annotation
-// to answer for that controller kind; any other failed controller read is named
+// controller-label read is named application_labels and leaves the pods that
+// depend on that controller kind without an Application; any other failed controller read is named
 // controllers and leaves every Application empty.
 //
 // Outcomes are checked in a fixed order: a validation failure

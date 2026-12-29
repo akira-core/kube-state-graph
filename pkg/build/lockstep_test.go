@@ -78,7 +78,7 @@ func runLockstep(t *testing.T, fx map[promql.Query]model.Vector, opts Options, r
 	t.Helper()
 	var out lockstepBuild
 	synctest.Test(t, func(t *testing.T) {
-		lq := newLockstepQuerier(promqlfake.New(fx))
+		lq := newLockstepQuerier(promqlfake.New(bothApps(fx)))
 		type result struct {
 			g   *graph.Graph
 			err error

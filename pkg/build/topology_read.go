@@ -93,8 +93,8 @@ func recovering(ctx context.Context, name promql.Query, run func() error) func()
 // connection-string endpoints simply fall back to `external/<label>`.
 // Harvest and kubelet legs are OPTIONAL with log-and-continue error
 // semantics (a non-NetApp deployment must build cleanly). Existing KSM
-// legs keep abort-on-error semantics, except kube_replicaset_annotations
-// and kube_job_annotations whose cardinality accumulates with history
+// legs keep abort-on-error semantics, except the ReplicaSet and Job families
+// of the selected Application source, whose cardinality accumulates with history
 // and kube_pod_container_info whose
 // cardinality multiplies with containers, image variants and pod churn;
 // all three degrade like Harvest.
@@ -157,9 +157,8 @@ func readTopology(
 	if prepErr != nil {
 		return Topology{}, prepErr
 	}
-	if !opts.ApplicationSource.readsLabels() {
-		plan = plan.withoutLabelLegs()
-	}
+	plan = plan.withoutSource(opts.ApplicationSource.other())
+	v.ApplicationSource = opts.ApplicationSource
 	v.VolumeLabelsRestricted = plan.rootedClaims()
 	v.MaterialiseUnboundClaims = plan.claimSeeded()
 
@@ -269,12 +268,15 @@ func readTopology(
 	// its scope is computed from land instead of behind the slowest
 	// kube-state-metrics leg.
 	pvcInfoDone, volumeLabelsDone, bindingsDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	pvcAnnotationsDone := make(chan struct{})
+	pvcAppsDone := make(chan struct{})
+	// One key, the selected source's claim family: two keys for one channel
+	// would close it twice.
+	claimApps := opts.ApplicationSource.families().claim.query
 	signals := map[promql.Query]chan struct{}{
-		promql.QPVCInfo:        pvcInfoDone,
-		promql.QVolumeLabels:   volumeLabelsDone,
-		promql.QPVCBindings:    bindingsDone,
-		promql.QPVCAnnotations: pvcAnnotationsDone,
+		promql.QPVCInfo:      pvcInfoDone,
+		promql.QVolumeLabels: volumeLabelsDone,
+		promql.QPVCBindings:  bindingsDone,
+		claimApps:            pvcAppsDone,
 	}
 	if plan.rootedClaims() || plan.claimSeeded() {
 		// The claim families are not beside-seed legs for a Harvest root or a
@@ -282,7 +284,7 @@ func readTopology(
 		// when they return, and closing them here as well would panic.
 		delete(signals, promql.QPVCInfo)
 		delete(signals, promql.QPVCBindings)
-		delete(signals, promql.QPVCAnnotations)
+		delete(signals, claimApps)
 	}
 	if plan.bindingsFromSeed() {
 		// The node or pod seed closes bindingsDone. Closing it here as well
@@ -297,7 +299,7 @@ func readTopology(
 		// twice would panic.
 		delete(signals, promql.QPVCInfo)
 		delete(signals, promql.QVolumeLabels)
-		delete(signals, promql.QPVCAnnotations)
+		delete(signals, claimApps)
 	}
 	// svmRows are phase 1's SVM-group rows, kept apart for owner completion.
 	// Written by the phase-1 leg before volumeLabelsDone closes.
@@ -353,7 +355,7 @@ func readTopology(
 	//
 	// The hub's claim chain runs beside that tail (claimscope.go): the
 	// claim-info read waits on phase 1 and closes pvcInfoDone; the claim-name
-	// read waits on it and closes bindingsDone and pvcAnnotationsDone — the
+	// read waits on it and closes bindingsDone and pvcAppsDone — the
 	// three channels the first wave closes outside hub mode. Every one closes
 	// on every return path, so a failed leg empties the scopes downstream of it
 	// instead of blocking them.
@@ -366,7 +368,7 @@ func readTopology(
 		}, pvcInfoDone))
 		g.Go(signalWhenDone(signalWhenDone(func() error {
 			return readHubClaimFamilies(ctx, q, window, end, opts, sel, &v, &scopeMu, &cov, pvcInfoDone)
-		}, bindingsDone), pvcAnnotationsDone))
+		}, bindingsDone), pvcAppsDone))
 		finalDone := make(chan struct{})
 		g.Go(signalWhenDone(func() error {
 			return readVolumeLabelsTail(ctx, q, window, end, opts, sel, plan, &v, &svmRows,
@@ -395,7 +397,7 @@ func readTopology(
 		}, pvcInfoDone))
 		g.Go(signalWhenDone(signalWhenDone(func() error {
 			return readHubClaimFamilies(ctx, q, window, end, opts, sel, &v, &scopeMu, &cov, pvcInfoDone)
-		}, bindingsDone), pvcAnnotationsDone))
+		}, bindingsDone), pvcAppsDone))
 		finalDone := make(chan struct{})
 		g.Go(signalWhenDone(func() error {
 			return readWorkloadVolumeLabels(ctx, q, window, end, opts, sel, plan, &v, &scopeMu, pvcInfoDone)
@@ -411,14 +413,14 @@ func readTopology(
 			// empty scope from the nil VolumeLabels.
 			g.Go(signalWhenDone(signalWhenDone(signalWhenDone(func() error {
 				return readK8sWorkload(ctx, q, window, end, opts, sel, plan, &v, &scopeMu)
-			}, bindingsDone), pvcInfoDone), pvcAnnotationsDone))
+			}, bindingsDone), pvcInfoDone), pvcAppsDone))
 			close(finalDone)
 		} else {
 			// Inside this block readsK8sWorkload() is exactly kubernetesOnly, so
 			// only a storage plan reaches here.
 			g.Go(signalWhenDone(signalWhenDone(func() error {
 				return readWorkloadClaims(ctx, q, window, end, opts, sel, plan, &v, &scopeMu, bindingsDone, appDone)
-			}, pvcInfoDone), pvcAnnotationsDone))
+			}, pvcInfoDone), pvcAppsDone))
 			g.Go(signalWhenDone(func() error {
 				return readWorkloadVolumeLabels(ctx, q, window, end, opts, sel, plan, &v, &scopeMu, pvcInfoDone)
 			}, finalDone))
@@ -430,8 +432,8 @@ func readTopology(
 			plan.ioRollup, plan.ioDelta, pvcInfoDone, volumeLabelsFinal)
 	}))
 	// Under a by-reference plan, kube_pod_info / kube_pod_owner, the four
-	// kube_node_* families and the eleven controller-owner /
-	// controller-annotation families are three more second waves: pods
+	// kube_node_* families and the controller-owner and controller Application
+	// families are three more second waves: pods
 	// restricted to the pods a claim-binding series names plus the request's
 	// pod roots, issued once the binding family has landed; nodes and
 	// controllers each restricted to what the LOADED pods name, issued once the
@@ -483,7 +485,7 @@ func readTopology(
 		podsDone := make(chan struct{})
 		g.Go(recovering(ctx, promql.QPodInfo, signalWhenDone(func() error {
 			return readScopedPods(ctx, q, window, end, opts, sel, plan.pods, plan.applicationRoots, &v, &scopeMu,
-				bindingsDone, appDone, pvcAnnotationsDone, &recovered)
+				bindingsDone, appDone, pvcAppsDone, &recovered)
 		}, podsDone)))
 		g.Go(recovering(ctx, promql.QNodeInfo, func() error {
 			return readScopedNodes(ctx, q, window, end, opts, sel, plan.nodeRoots, &v, &scopeMu, podsDone)

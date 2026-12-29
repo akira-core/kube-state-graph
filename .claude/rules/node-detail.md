@@ -48,7 +48,7 @@ Disclosed reference for `CLAUDE.md`. The text is the authoritative statement of 
 
 - **The direct controller comes from the discovery rows** (`created_by_kind` / `created_by_name`, restated as `kube_pod_owner` samples), never from a `kube_pod_owner` query. It is used only to find the Application: neither the result nor the body carries an owner. `<none>` and empty values name none.
 - **The reads reuse `controllerReads`** (at most two rounds, by name), start in the same errgroup when discovery returns 1 to 1000 pods, and are evaluated at `End` over window plus one lookback. They are ordinary instant queries, so `NodeDetailQuerier` carries `Instant`; the source setting applies (`NodeDetailRequest.ApplicationSource`).
-- **They never cancel a figure**: the errgroup member always returns nil. Each label family is read by its own call, so a failure costs only that family (`application_labels`, the annotation answers); any other failure is `controllers` and no pod has an Application.
+- **They never cancel a figure**: the errgroup member always returns nil. Each label family is read by its own call, so a failure costs only the Applications that depend on that family (`application_labels`; the annotation never answers instead), and a lost `kube_job_labels` suppresses the Job → CronJob hop (`TestResolveNodeDetail_LabelReadFailsAlone`). Any other failure, an annotation family under the annotation source included, is `controllers` and no pod has an Application (`TestResolveNodeDetail_ControllerReadFails`).
 
 ## Body (`pkg/nodedetail`)
 

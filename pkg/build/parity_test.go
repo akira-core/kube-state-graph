@@ -1,6 +1,7 @@
 package build
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -281,9 +282,14 @@ func parityRescheduledOrders() map[promql.Query]model.Vector {
 
 func parityInheritedAAA() map[promql.Query]model.Vector {
 	fx := planEstate()
-	for _, s := range fx[promql.QStatefulSetAnnotations] {
-		if s.Metric["statefulset"] == "zeta" {
-			s.Metric[model.LabelName(trackingLabel)] = "aaa:apps/StatefulSet:shop/zeta"
+	for _, s := range slices.Concat(fx[promql.QStatefulSetAnnotations], fx[promql.QStatefulSetLabels]) {
+		if s.Metric["statefulset"] != "zeta" {
+			continue
+		}
+		if _, ok := s.Metric[promql.InstanceLabel]; ok {
+			s.Metric[promql.InstanceLabel] = "aaa"
+		} else {
+			s.Metric[promql.TrackingIDLabel] = "aaa:apps/StatefulSet:shop/zeta"
 		}
 	}
 	return fx

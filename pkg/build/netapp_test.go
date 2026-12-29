@@ -934,11 +934,12 @@ func TestReadTopology_QoSLegFailureDoesNotFailBuild(t *testing.T) {
 	require.NoError(t, err, "a failing QoS leg must not fail the build")
 }
 
-// The fan-out is 46 legs with a matched volume and 40 without: the six QoS
-// workload legs are the difference, and the three controller-label families are
-// read beside their annotation twins.
+// The fan-out is 43 legs with a matched volume and 37 without, under either
+// Application source: the six QoS workload legs are the difference.
 // Pinning the count catches a leg silently dropped or double-registered.
-func TestReadTopology_FanOutLegCount(t *testing.T) {
+func TestReadTopology_FanOutLegCount(t *testing.T) { forEachSource(t, testReadTopology_FanOutLegCount) }
+
+func testReadTopology_FanOutLegCount(t *testing.T, source ApplicationSource) {
 	// The six QoS workload legs are no longer unconditional: they are issued
 	// only for FlexVol names a loaded claim already matched, so the fan-out has
 	// two shapes and both are pinned here.
@@ -959,7 +960,7 @@ func TestReadTopology_FanOutLegCount(t *testing.T) {
 			Maybe()
 
 		_, err := ReadTopology(t.Context(), q, time.Minute, time.Unix(1, 0).UTC(),
-			Options{}, promql.Selector{})
+			Options{ApplicationSource: source}, promql.Selector{})
 		require.NoError(t, err)
 
 		mu.Lock()
@@ -973,6 +974,12 @@ func TestReadTopology_FanOutLegCount(t *testing.T) {
 
 	assertOncePerLeg := func(t *testing.T, seen map[string]int, want int, msg string) {
 		t.Helper()
+		for _, q := range appQueries(source) {
+			assert.Equal(t, 1, seen[string(q)], string(q))
+		}
+		for _, q := range appQueries(source.other()) {
+			assert.Zero(t, seen[string(q)], string(q))
+		}
 		assert.Len(t, seen, want, msg)
 		total := 0
 		for _, n := range seen {
@@ -983,7 +990,7 @@ func TestReadTopology_FanOutLegCount(t *testing.T) {
 
 	t.Run("no matched volume issues no QoS workload query", func(t *testing.T) {
 		seen := fanOut(t, nil)
-		assertOncePerLeg(t, seen, 40, "40 legs, the six QoS workload families withheld")
+		assertOncePerLeg(t, seen, 37, "37 legs, the six QoS workload families withheld")
 		for _, q := range promql.QoSWorkloadQueries {
 			assert.Zero(t, seen[string(q)], string(q))
 		}
@@ -1000,7 +1007,7 @@ func TestReadTopology_FanOutLegCount(t *testing.T) {
 				"node": "ontap-prod-01", "aggr": "aggr1", "svm": "svm0",
 			}, Value: 1}},
 		})
-		assertOncePerLeg(t, seen, 46, "one query per leg, no duplicates")
+		assertOncePerLeg(t, seen, 43, "one query per leg, no duplicates")
 		for _, q := range promql.QoSWorkloadQueries {
 			assert.Equal(t, 1, seen[string(q)], string(q))
 		}
@@ -1050,38 +1057,42 @@ func failingLegs(vec model.Vector, err error, names ...promql.Query) map[promql.
 
 // readTopologyDefaults runs ReadTopology with the zero LabelKeys / Selector —
 // the shape every leg-failure test wants.
-func readTopologyDefaults(ctx context.Context, q promql.Querier) (Topology, error) {
-	return ReadTopology(ctx, q, time.Minute, time.Unix(1, 0).UTC(), Options{}, promql.Selector{})
+func readTopologyDefaults(ctx context.Context, source ApplicationSource, q promql.Querier) (Topology, error) {
+	return ReadTopology(ctx, q, time.Minute, time.Unix(1, 0).UTC(), Options{ApplicationSource: source}, promql.Selector{})
 }
 
-func TestReadTopology_AccumulatingAnnotationLegDegrades(t *testing.T) {
+func TestReadTopology_AccumulatingApplicationLegDegrades(t *testing.T) {
+	forEachSource(t, testReadTopology_AccumulatingApplicationLegDegrades)
+}
+
+func testReadTopology_AccumulatingApplicationLegDegrades(t *testing.T, source ApplicationSource) {
 	// Samples returned ALONGSIDE the error: fetchOptional must discard them.
-	discarded := sampleVec(ctrlAnn("replicaset", "shop", "rs-1", "app:apps/ReplicaSet:shop/rs-1"))
+	discarded := sampleVec(ctrlApp(source, "replicaset", "shop", "rs-1", "app"))
 	legs := failingLegs(discarded, errors.New("search.maxUniqueTimeseries exceeded"),
-		promql.QReplicaSetAnnotations, promql.QJobAnnotations)
+		appQuery(source, "ReplicaSet"), appQuery(source, "Job"))
 
 	// A sibling family that SUCCEEDS, and a pod that depends on it. Without them
 	// the whole fixture is empty, so a degrade that clobbered more than its own
 	// destination (a shared dst, a parseTopology that bails on one nil vector)
 	// would be invisible.
 	survivor := sampleVec(
-		ctrlAnn("deployment", "shop", "web", "storefront:apps/Deployment:shop/web"),
-		ctrlAnn("deployment", "shop", "api", "storefront:apps/Deployment:shop/api"),
+		ctrlApp(source, "deployment", "shop", "web", "storefront"),
+		ctrlApp(source, "deployment", "shop", "api", "storefront"),
 	)
-	legs[promql.QDeploymentAnnotations] = legFixture{survivor, nil}
+	legs[appQuery(source, "Deployment")] = legFixture{survivor, nil}
 	legs[promql.QPodInfo] = legFixture{sampleVec(appPod("shop", "web-1", "uid-web-1")), nil}
 	legs[promql.QPodOwner] = legFixture{sampleVec(appOwner("shop", "web-1", "Deployment", "web")), nil}
 	q := legQuerier(t, legs)
 
-	tp, err := readTopologyDefaults(t.Context(), q)
+	tp, err := readTopologyDefaults(t.Context(), source, q)
 	require.NoError(t, err, "an accumulating-cardinality annotation leg must not fail the build")
-	for _, name := range []promql.Query{promql.QReplicaSetAnnotations, promql.QJobAnnotations} {
+	for _, name := range []promql.Query{appQuery(source, "ReplicaSet"), appQuery(source, "Job")} {
 		require.Contains(t, tp.RawSeriesCount, string(name),
 			"%s must still be counted after degrading (an absent key is not the same as 0)", name)
 		assert.Zero(t, tp.RawSeriesCount[string(name)],
 			"%s: a query error must yield an empty vector, discarding any samples returned with the error", name)
 	}
-	assert.Equal(t, len(survivor), tp.RawSeriesCount[string(promql.QDeploymentAnnotations)],
+	assert.Equal(t, len(survivor), tp.RawSeriesCount[string(appQuery(source, "Deployment"))],
 		"a degrading leg must not disturb a sibling family that succeeded")
 	require.Len(t, tp.Pods, 1, "the surviving pod family must still parse")
 	assert.Equal(t, "storefront", tp.Pods[0].Application(),
@@ -1103,21 +1114,21 @@ func TestReadTopology_ContainerInfoLegDegrades(t *testing.T) {
 	}, Value: 100})
 	fixture := func(leg legFixture) map[promql.Query]legFixture {
 		return map[promql.Query]legFixture{
-			promql.QPodContainerInfo:      leg,
-			promql.QPodInfo:               {sampleVec(appPod("shop", "web-1", "uid-web-1")), nil},
-			promql.QPodOwner:              {sampleVec(appOwner("shop", "web-1", "Deployment", "web")), nil},
-			promql.QDeploymentAnnotations: {sampleVec(ctrlAnn("deployment", "shop", "web", "storefront:apps/Deployment:shop/web")), nil},
+			promql.QPodContainerInfo: leg,
+			promql.QPodInfo:          {sampleVec(appPod("shop", "web-1", "uid-web-1")), nil},
+			promql.QPodOwner:         {sampleVec(appOwner("shop", "web-1", "Deployment", "web")), nil},
+			promql.QDeploymentLabels: {sampleVec(ctrlLabel("deployment", "shop", "web", "storefront")), nil},
 		}
 	}
 
-	alive, err := readTopologyDefaults(t.Context(), legQuerier(t, fixture(legFixture{containers, nil})))
+	alive, err := readTopologyDefaults(t.Context(), ApplicationSourceLabel, legQuerier(t, fixture(legFixture{containers, nil})))
 	require.NoError(t, err)
 	require.Len(t, alive.Pods, 1)
 	require.Equal(t, []graph.Container{{Name: "app", Image: "reg/app:1.2"}}, alive.Pods[0].Containers(),
 		"positive control: the fixture resolves containers while the leg answers")
 
 	// Samples returned ALONGSIDE the error: fetchOptional must discard them.
-	degraded, err := readTopologyDefaults(t.Context(), legQuerier(t, fixture(legFixture{
+	degraded, err := readTopologyDefaults(t.Context(), ApplicationSourceLabel, legQuerier(t, fixture(legFixture{
 		containers, errors.New("the number of matching timeseries exceeds 67108"),
 	})))
 	require.NoError(t, err, "a rejected container leg must not fail the build")
@@ -1131,11 +1142,11 @@ func TestReadTopology_ContainerInfoLegDegrades(t *testing.T) {
 	assert.Zero(t, degraded.RawSeriesCount[string(promql.QPodContainerInfo)])
 }
 
-// TestReadTopology_DegradedJobAnnotationsSuppressCronJobHop pins the one
+// TestReadTopology_DegradedJobFamilySuppressesCronJobHop pins the one
 // degrade that could substitute a WRONG value rather than omit one. The
-// Job -> CronJob hop's precondition is "the Job carries no annotation of its
-// own", which is only knowable when kube_job_annotations was actually READ:
-// after a degrade a Job that DOES carry its own tracking-id is indistinguishable
+// Job -> CronJob hop's precondition is "the Job has no Application of its
+// own", which is only knowable when the source's Job family was actually READ:
+// after a degrade a Job that DOES have its own is indistinguishable
 // from one that does not, so following the hop would silently re-attribute the
 // pod to the CronJob's Application. Every other optional leg is subtractive;
 // this one must be too.
@@ -1143,39 +1154,43 @@ func TestReadTopology_ContainerInfoLegDegrades(t *testing.T) {
 // The subtests are a matched pair: the SAME fixture with the leg alive must
 // still take the hop, so a broken fixture cannot make the suppression look
 // correct.
-func TestReadTopology_DegradedJobAnnotationsSuppressCronJobHop(t *testing.T) {
-	fixture := func(jobAnn legFixture) map[promql.Query]legFixture {
+func TestReadTopology_DegradedJobFamilySuppressesCronJobHop(t *testing.T) {
+	forEachSource(t, testReadTopology_DegradedJobFamilySuppressesCronJobHop)
+}
+
+func testReadTopology_DegradedJobFamilySuppressesCronJobHop(t *testing.T, source ApplicationSource) {
+	fixture := func(jobFamily legFixture) map[promql.Query]legFixture {
 		return map[promql.Query]legFixture{
-			promql.QJobAnnotations: jobAnn,
-			promql.QPodInfo:        {sampleVec(appPod("shop", "migrate-1-xyz", "uid-1")), nil},
-			promql.QPodOwner:       {sampleVec(appOwner("shop", "migrate-1-xyz", "Job", "migrate-1")), nil},
+			appQuery(source, "Job"): jobFamily,
+			promql.QPodInfo:         {sampleVec(appPod("shop", "migrate-1-xyz", "uid-1")), nil},
+			promql.QPodOwner:        {sampleVec(appOwner("shop", "migrate-1-xyz", "Job", "migrate-1")), nil},
 			promql.QJobOwner: {sampleVec(model.Sample{Metric: model.Metric{
 				"cluster": "c", "namespace": "shop", "job_name": "migrate-1",
 				"owner_kind": "CronJob", "owner_name": "nightly", "owner_is_controller": "true",
 			}}), nil},
-			promql.QCronJobAnnotations: {
-				sampleVec(ctrlAnn("cronjob", "shop", "nightly", "reports:batch/CronJob:shop/nightly")), nil},
+			appQuery(source, "CronJob"): {
+				sampleVec(ctrlApp(source, "cronjob", "shop", "nightly", "reports")), nil},
 		}
 	}
 
 	t.Run("degraded suppresses the hop", func(t *testing.T) {
 		q := legQuerier(t, fixture(legFixture{nil, errors.New("search.maxUniqueTimeseries exceeded")}))
 
-		tp, err := readTopologyDefaults(t.Context(), q)
+		tp, err := readTopologyDefaults(t.Context(), source, q)
 		require.NoError(t, err, "the leg must still degrade rather than fail the build")
 		require.Len(t, tp.Pods, 1)
 		assert.Empty(t, tp.Pods[0].Application(),
-			"a degraded kube_job_annotations must omit the Application, never attribute the pod to the CronJob")
+			"a degraded Job family must omit the Application, never attribute the pod to the CronJob")
 		require.NotNil(t, tp.Pods[0].Owner())
 		assert.Equal(t, graph.Owner{Kind: "Job", Name: "migrate-1"}, *tp.Pods[0].Owner(),
 			"suppressing the hop must not disturb the owner attribute")
 	})
 
 	t.Run("alive leg still takes the hop", func(t *testing.T) {
-		// An empty vector is the genuine "this Job carries no annotation" answer.
+		// An empty vector is the genuine "this Job has none of its own" answer.
 		q := legQuerier(t, fixture(legFixture{model.Vector{}, nil}))
 
-		tp, err := readTopologyDefaults(t.Context(), q)
+		tp, err := readTopologyDefaults(t.Context(), source, q)
 		require.NoError(t, err)
 		require.Len(t, tp.Pods, 1)
 		assert.Equal(t, "reports", tp.Pods[0].Application(),
@@ -1183,38 +1198,48 @@ func TestReadTopology_DegradedJobAnnotationsSuppressCronJobHop(t *testing.T) {
 	})
 }
 
-// TestReadTopology_RequiredAnnotationLegFailsBuild covers every leg the
-// abort-on-error half of the split names — the four controller-annotation
-// families that stayed on `fetch` plus kube_job_owner. Only the two
+// TestReadTopology_RequiredApplicationLegFailsBuild covers every leg the
+// abort-on-error half of the split names — of either source, every Application
+// family but the ReplicaSet and Job ones, plus kube_job_owner. Only those two
 // accumulating-cardinality families are allowed to degrade, so flipping any of
-// these five to fetchOptional must fail here (TestReadTopology_FanOutLegCount
+// these to fetchOptional must fail here (TestReadTopology_FanOutLegCount
 // pins the total, not which leg is on which side).
-func TestReadTopology_RequiredAnnotationLegFailsBuild(t *testing.T) {
+func TestReadTopology_RequiredApplicationLegFailsBuild(t *testing.T) {
+	forEachSource(t, testReadTopology_RequiredApplicationLegFailsBuild)
+}
+
+func testReadTopology_RequiredApplicationLegFailsBuild(t *testing.T, source ApplicationSource) {
 	for _, name := range []promql.Query{
-		promql.QDeploymentAnnotations,
-		promql.QStatefulSetAnnotations,
-		promql.QDaemonSetAnnotations,
-		promql.QCronJobAnnotations,
+		appQuery(source, "Deployment"),
+		appQuery(source, "StatefulSet"),
+		appQuery(source, "DaemonSet"),
+		appQuery(source, "CronJob"),
+		appQuery(source, "Service"),
+		appQuery(source, "PersistentVolumeClaim"),
 		promql.QJobOwner,
 	} {
 		t.Run(string(name), func(t *testing.T) {
 			q := legQuerier(t, failingLegs(nil, errors.New("upstream 5xx"), name))
 
-			_, err := readTopologyDefaults(t.Context(), q)
+			_, err := readTopologyDefaults(t.Context(), source, q)
 			require.Error(t, err, "%s is abort-on-error and must fail the build", name)
 		})
 	}
 }
 
 func TestReadTopology_DegradingLegHonoursCallerCancellation(t *testing.T) {
-	for _, leg := range []promql.Query{promql.QJobAnnotations, promql.QPodContainerInfo} {
+	forEachSource(t, testReadTopology_DegradingLegHonoursCallerCancellation)
+}
+
+func testReadTopology_DegradingLegHonoursCallerCancellation(t *testing.T, source ApplicationSource) {
+	for _, leg := range []promql.Query{appQuery(source, "Job"), promql.QPodContainerInfo} {
 		t.Run(string(leg), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 
 			q := legQuerier(t, failingLegs(nil, errors.New("context canceled"), leg))
 
-			_, err := readTopologyDefaults(ctx, q)
+			_, err := readTopologyDefaults(ctx, source, q)
 			require.Error(t, err, "caller cancellation must fail a degrading family rather than swallow it")
 
 			// Positive control: the SAME leg and the SAME error under a live caller
@@ -1222,7 +1247,7 @@ func TestReadTopology_DegradingLegHonoursCallerCancellation(t *testing.T) {
 			// the leg is on fetch or fetchOptional, so it would not actually pin
 			// optionalQueryFatal's callerCtx branch — only the pair does.
 			live := legQuerier(t, failingLegs(nil, errors.New("upstream 5xx"), leg))
-			_, err = readTopologyDefaults(t.Context(), live)
+			_, err = readTopologyDefaults(t.Context(), source, live)
 			require.NoError(t, err, "the same leg and error must degrade when the caller is still alive")
 		})
 	}

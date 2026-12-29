@@ -132,7 +132,11 @@ func TestNodeSeed_IncarnationAndBindingsAreNamespaced(t *testing.T) {
 // An application root tracks the claims of the recovered (namespace, pod)
 // pairs only: a same-named pod in another namespace contributes no claim.
 func TestApplicationSeed_SameNamedPodInAnotherNamespaceIsNotTracked(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testApplicationSeed_SameNamedPodInAnotherNamespaceIsNotTracked)
+}
+
+func testApplicationSeed_SameNamedPodInAnotherNamespaceIsNotTracked(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "checkout:apps/Deployment:shop/web"),
 		},
@@ -146,10 +150,10 @@ func TestApplicationSeed_SameNamedPodInAnotherNamespaceIsNotTracked(t *testing.T
 			planKSM("namespace", "shop", "pod", "web-0", "persistentvolumeclaim", "orders-data"),
 			planKSM("namespace", "platform", "pod", "web-0", "persistentvolumeclaim", "platform-data"),
 		},
-	})
+	}))
 	scope, err := graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"checkout"})
 	require.NoError(t, err)
-	_, err = New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	_, err = New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 	require.NoError(t, err)
 
 	var byPod []string

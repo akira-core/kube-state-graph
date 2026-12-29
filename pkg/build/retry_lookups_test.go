@@ -82,7 +82,11 @@ func TestNodeLookups_RetriesOfOptionalReadsLeaveTimeForTheAnswer(t *testing.T) {
 	detail := func(ctx context.Context, t *testing.T, stalled promql.Query) (build.NodeDetail, error) {
 		fx := detailApps()
 		client := &detailAppsClient{detailClient: detailClient{vecs: fx.vecs}, ksm: promqlfake.New(fx.ksm)}
-		return build.ResolveNodeDetail(ctx, routerOver(t, &stallingStore{rangeStore: client, query: stalled}), detailRequest())
+		req := detailRequest()
+		if stalled == promql.QStatefulSetAnnotations {
+			req.ApplicationSource = build.ApplicationSourceAnnotation
+		}
+		return build.ResolveNodeDetail(ctx, routerOver(t, &stallingStore{rangeStore: client, query: stalled}), req)
 	}
 	failedInputs := func(want string) func(context.Context, *testing.T, promql.Query) error {
 		return func(ctx context.Context, t *testing.T, stalled promql.Query) error {

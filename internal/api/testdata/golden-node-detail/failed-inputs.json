@@ -40,7 +40,6 @@
         "uid-hog"
       ],
       "host_network": false,
-      "application": "batch",
       "cpu": {
         "psi": {
           "waiting": 0.02,

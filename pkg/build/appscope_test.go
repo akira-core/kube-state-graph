@@ -35,8 +35,12 @@ func recoverNames(t *testing.T, f promql.Querier, opts Options, sel promql.Selec
 // Spec: "Only the recovered pods' bindings are read" and "A claim annotated
 // with the Application is tracked without its pods".
 func TestApplicationSeed_TracksRecoveredPodsAndAnnotatedClaims(t *testing.T) {
+	forEachSource(t, testApplicationSeed_TracksRecoveredPodsAndAnnotatedClaims)
+}
+
+func testApplicationSeed_TracksRecoveredPodsAndAnnotatedClaims(t *testing.T, source ApplicationSource) {
 	const tracking = trackingLabel
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", tracking, "checkout:apps/Deployment:shop/web"),
 		},
@@ -55,10 +59,10 @@ func TestApplicationSeed_TracksRecoveredPodsAndAnnotatedClaims(t *testing.T) {
 			planKSM("namespace", "shop", "pod", "catalog-0", "persistentvolumeclaim", "catalog-data"),
 			planKSM("namespace", "shop", "pod", "ledger-0", "persistentvolumeclaim", "ledger-data"),
 		},
-	})
+	}))
 	scope, err := graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"checkout"})
 	require.NoError(t, err)
-	_, err = New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	_, err = New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 	require.NoError(t, err)
 
 	var byPod string
@@ -79,8 +83,12 @@ func TestApplicationSeed_TracksRecoveredPodsAndAnnotatedClaims(t *testing.T) {
 
 // Spec: "A claim annotated with the Application is tracked without its pods".
 func TestApplicationSeed_AnnotatedClaimLoadsItsMounter(t *testing.T) {
+	forEachSource(t, testApplicationSeed_AnnotatedClaimLoadsItsMounter)
+}
+
+func testApplicationSeed_AnnotatedClaimLoadsItsMounter(t *testing.T, source ApplicationSource) {
 	const tracking = trackingLabel
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QPVCAnnotations: {
 			planKSM("namespace", "shop", "persistentvolumeclaim", "ledger-data", tracking, "billing:apps/PersistentVolumeClaim:shop/ledger-data"),
 		},
@@ -90,15 +98,18 @@ func TestApplicationSeed_AnnotatedClaimLoadsItsMounter(t *testing.T) {
 		promql.QPodInfo: {
 			planKSM("namespace", "shop", "pod", "ledger-0", "uid", "uid-l", "node", "worker-1"),
 		},
-	})
+	}))
 	scope, err := graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"billing"})
 	require.NoError(t, err)
-	_, err = New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	_, err = New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 	require.NoError(t, err)
 
-	anns := f.QueriesFor(promql.QPVCAnnotations)
-	require.Len(t, anns, 2, "tracking-id recovery, then the claim-name read")
-	assert.Contains(t, anns[0], `annotation_argocd_argoproj_io_tracking_id=~"(?:billing)(?::.*)?"`)
+	anns := f.QueriesFor(appQuery(source, "PersistentVolumeClaim"))
+	require.Len(t, anns, 2, "the recovery by root, then the claim-name read")
+	assert.Contains(t, anns[0], map[ApplicationSource]string{
+		ApplicationSourceLabel:      `label_app_kubernetes_io_instance="billing"`,
+		ApplicationSourceAnnotation: `annotation_argocd_argoproj_io_tracking_id=~"(?:billing)(?::.*)?"`,
+	}[source])
 	assert.Contains(t, anns[1], `namespace="shop",persistentvolumeclaim="ledger-data"`)
 	for _, query := range f.QueriesFor(promql.QPodOwner) {
 		assert.NotContains(t, query, `owner_kind=`, "no controller carries billing, so stage 3 does not run")
@@ -124,7 +135,11 @@ func TestTallySeries_AddsExtraSeries(t *testing.T) {
 }
 
 func TestReadScopedApplications_DeploymentManagedClaimlessPod(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testReadScopedApplications_DeploymentManagedClaimlessPod)
+}
+
+func testReadScopedApplications_DeploymentManagedClaimlessPod(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "checkout:apps/Deployment:shop/web"),
 		},
@@ -134,19 +149,19 @@ func TestReadScopedApplications_DeploymentManagedClaimlessPod(t *testing.T) {
 		promql.QPodOwner: {
 			planKSM("namespace", "shop", "pod", "web-7d9f-abc", "owner_kind", "ReplicaSet", "owner_name", "web-7d9f", "owner_is_controller", "true"),
 		},
-	})
-	names, _, err := recoverNames(t, f, Options{}, storageSel, []string{"checkout"})
+	}))
+	names, _, err := recoverNames(t, f, Options{ApplicationSource: source}, storageSel, []string{"checkout"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"web-7d9f-abc"}, names)
 
 	for _, q := range []promql.Query{
-		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
-		promql.QCronJobAnnotations, promql.QReplicaSetAnnotations, promql.QJobAnnotations,
+		appQuery(source, "Deployment"), appQuery(source, "StatefulSet"), appQuery(source, "DaemonSet"),
+		appQuery(source, "CronJob"), appQuery(source, "ReplicaSet"), appQuery(source, "Job"),
 	} {
-		assert.Equal(t, [][]string{{"checkout"}}, f.ScopeValues(q, promql.TrackingIDLabel), string(q))
+		assert.Equal(t, [][]string{{"checkout"}}, f.ScopeValues(q, string(source.families().valueLabel)), string(q))
 		got := f.QueriesFor(q)
 		require.Len(t, got, 1, string(q))
-		assert.Contains(t, got[0], trackingLabel+`!=""`)
+		assert.Contains(t, got[0], presence(source))
 		assert.Contains(t, got[0], `az="zone-a"`)
 		assert.Contains(t, got[0], `env="prod"`)
 	}
@@ -162,7 +177,11 @@ func TestReadScopedApplications_DeploymentManagedClaimlessPod(t *testing.T) {
 }
 
 func TestReadScopedApplications_CronJobManagedPod(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testReadScopedApplications_CronJobManagedPod)
+}
+
+func testReadScopedApplications_CronJobManagedPod(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QCronJobAnnotations: {
 			planKSM("namespace", "batch", "cronjob", "nightly", trackingLabel, "reports:batch/CronJob:batch/nightly"),
 		},
@@ -175,8 +194,8 @@ func TestReadScopedApplications_CronJobManagedPod(t *testing.T) {
 		promql.QPodInfo: {
 			planKSM("namespace", "batch", "pod", "nightly-28901-x", "uid", "uid-nightly", "node", "worker-1"),
 		},
-	})
-	names, _, err := recoverNames(t, f, Options{}, promql.Selector{}, []string{"reports"})
+	}))
+	names, _, err := recoverNames(t, f, Options{ApplicationSource: source}, promql.Selector{}, []string{"reports"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"nightly-28901-x"}, names)
 
@@ -190,7 +209,7 @@ func TestReadScopedApplications_CronJobManagedPod(t *testing.T) {
 	assert.Contains(t, f.ScopeValues(promql.QPodOwner, "owner_name"), []string{"nightly-28901"})
 
 	scope := graph.StorageScope{Roots: graph.StorageRoots{Kind: graph.StorageRootApplication, Names: []string{"reports"}}}
-	g, err := New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), promql.Selector{}, scope.Roots)
+	g, err := New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), promql.Selector{}, scope.Roots)
 	require.NoError(t, err)
 	body := cytoscape.Serialise(g, graph.ProjectStorage(g, scope))
 	var pod *cytoscape.NodeData
@@ -211,17 +230,21 @@ func TestReadScopedApplications_CronJobManagedPod(t *testing.T) {
 }
 
 func TestReadScopedApplications_NoControllerMatches(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testReadScopedApplications_NoControllerMatches)
+}
+
+func testReadScopedApplications_NoControllerMatches(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "other:apps/Deployment:shop/web"),
 		},
-	})
-	names, _, err := recoverNames(t, f, Options{}, promql.Selector{}, []string{"typo"})
+	}))
+	names, _, err := recoverNames(t, f, Options{ApplicationSource: source}, promql.Selector{}, []string{"typo"})
 	require.NoError(t, err)
 	assert.Empty(t, names)
 	for _, q := range []promql.Query{
-		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
-		promql.QCronJobAnnotations, promql.QReplicaSetAnnotations, promql.QJobAnnotations,
+		appQuery(source, "Deployment"), appQuery(source, "StatefulSet"), appQuery(source, "DaemonSet"),
+		appQuery(source, "CronJob"), appQuery(source, "ReplicaSet"), appQuery(source, "Job"),
 	} {
 		assert.Len(t, f.QueriesFor(q), 1, string(q))
 	}
@@ -229,20 +252,24 @@ func TestReadScopedApplications_NoControllerMatches(t *testing.T) {
 	assert.Empty(t, f.QueriesFor(promql.QJobOwner))
 	assert.Empty(t, f.QueriesFor(promql.QPodOwner))
 	assert.Empty(t, f.QueriesFor(promql.QPVCBindings), "nothing recovered and no annotated claim: no binding query")
-	require.Len(t, f.QueriesFor(promql.QPVCAnnotations), 1)
-	assert.Contains(t, f.QueriesFor(promql.QPVCAnnotations)[0], trackingLabel+`=~`)
+	require.Len(t, f.QueriesFor(appQuery(source, "PersistentVolumeClaim")), 1)
+	assert.Equal(t, [][]string{{"typo"}}, f.ScopeValues(appQuery(source, "PersistentVolumeClaim"), string(source.families().valueLabel)))
 }
 
 // Spec: "No controller or claim carries the Application": the recovery finds no
 // name, so no binding or pod query follows and the body is empty.
 func TestReadScopedApplications_NoControllerMatchesDrawsNothing(t *testing.T) {
+	forEachSource(t, testReadScopedApplications_NoControllerMatchesDrawsNothing)
+}
+
+func testReadScopedApplications_NoControllerMatchesDrawsNothing(t *testing.T, source ApplicationSource) {
 	scope := vlrScope(t, graph.StorageRootApplication, []string{"typo"})
-	q := promqlfake.New(map[promql.Query]model.Vector{
+	q := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "other:apps/Deployment:shop/web"),
 		},
-	})
-	g, err := New(q, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	}))
+	g, err := New(q, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 	require.NoError(t, err)
 	assert.Empty(t, q.QueriesFor(promql.QPVCBindings))
 	assert.Empty(t, q.QueriesFor(promql.QPodInfo))
@@ -250,7 +277,11 @@ func TestReadScopedApplications_NoControllerMatchesDrawsNothing(t *testing.T) {
 }
 
 func TestReadScopedApplications_NamespaceFilterNarrows(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testReadScopedApplications_NamespaceFilterNarrows)
+}
+
+func testReadScopedApplications_NamespaceFilterNarrows(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "checkout:apps/Deployment:shop/web"),
 			planKSM("namespace", "platform", "deployment", "web", trackingLabel, "checkout:apps/Deployment:platform/web"),
@@ -263,9 +294,9 @@ func TestReadScopedApplications_NamespaceFilterNarrows(t *testing.T) {
 			planKSM("namespace", "shop", "pod", "shop-pod", "owner_kind", "ReplicaSet", "owner_name", "web-shop", "owner_is_controller", "true"),
 			planKSM("namespace", "platform", "pod", "plat-pod", "owner_kind", "ReplicaSet", "owner_name", "web-plat", "owner_is_controller", "true"),
 		},
-	})
+	}))
 	sel := promql.Selector{Namespace: []string{"shop"}}
-	names, _, err := recoverNames(t, f, Options{}, sel, []string{"checkout"})
+	names, _, err := recoverNames(t, f, Options{ApplicationSource: source}, sel, []string{"checkout"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"shop-pod"}, names)
 	for _, is := range f.Issued() {
@@ -277,49 +308,61 @@ func TestReadScopedApplications_NamespaceFilterNarrows(t *testing.T) {
 // runs only on /v1/storage-graph, which fails closed on the two families
 // /v1/graph degrades.
 func TestReadScopedApplications_DegradingFamilyFailsClosed(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testReadScopedApplications_DegradingFamilyFailsClosed)
+}
+
+func testReadScopedApplications_DegradingFamilyFailsClosed(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "checkout:apps/Deployment:shop/web"),
 		},
 		promql.QJobAnnotations: {
 			planKSM("namespace", "shop", "job_name", "batch-1", trackingLabel, "checkout:batch/Job:shop/batch-1"),
 		},
-	})
+	}))
 	f.Fail = func(name, _ string) error {
-		if name == string(promql.QJobAnnotations) {
+		if name == string(appQuery(source, "Job")) {
 			return errors.New("upstream 5xx")
 		}
 		return nil
 	}
-	_, _, err := recoverNames(t, f, Options{}, promql.Selector{}, []string{"checkout"})
+	_, _, err := recoverNames(t, f, Options{ApplicationSource: source}, promql.Selector{}, []string{"checkout"})
 	require.Error(t, err)
 	qe, ok := errors.AsType[*QueryError](err)
 	require.True(t, ok)
-	assert.Equal(t, string(promql.QJobAnnotations), qe.Query)
+	assert.Equal(t, string(appQuery(source, "Job")), qe.Query)
 }
 
 func TestReadScopedApplications_RequiredStageFails(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testReadScopedApplications_RequiredStageFails)
+}
+
+func testReadScopedApplications_RequiredStageFails(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "checkout:apps/Deployment:shop/web"),
 		},
 		promql.QReplicaSetOwner: {
 			planKSM("namespace", "shop", "replicaset", "web-7d9f", "owner_kind", "Deployment", "owner_name", "web"),
 		},
-	})
+	}))
 	f.Fail = func(name, _ string) error {
 		if name == string(promql.QPodOwner) {
 			return errors.New("upstream 5xx")
 		}
 		return nil
 	}
-	_, _, err := recoverNames(t, f, Options{}, promql.Selector{}, []string{"checkout"})
+	_, _, err := recoverNames(t, f, Options{ApplicationSource: source}, promql.Selector{}, []string{"checkout"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "upstream 5xx")
 }
 
 func TestReadScopedApplications_StagesAreOrdered(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testReadScopedApplications_StagesAreOrdered)
+}
+
+func testReadScopedApplications_StagesAreOrdered(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", trackingLabel, "checkout:apps/Deployment:shop/web"),
 		},
@@ -336,14 +379,14 @@ func TestReadScopedApplications_StagesAreOrdered(t *testing.T) {
 			planKSM("namespace", "shop", "pod", "web-pod", "owner_kind", "ReplicaSet", "owner_name", "web-7d9f", "owner_is_controller", "true"),
 			planKSM("namespace", "shop", "pod", "job-pod", "owner_kind", "Job", "owner_name", "nightly-1", "owner_is_controller", "true"),
 		},
-	})
-	_, _, err := recoverNames(t, f, Options{}, promql.Selector{}, []string{"checkout"})
+	}))
+	_, _, err := recoverNames(t, f, Options{ApplicationSource: source}, promql.Selector{}, []string{"checkout"})
 	require.NoError(t, err)
 
 	stage1 := map[string]bool{
-		string(promql.QDeploymentAnnotations): true, string(promql.QStatefulSetAnnotations): true,
-		string(promql.QDaemonSetAnnotations): true, string(promql.QCronJobAnnotations): true,
-		string(promql.QReplicaSetAnnotations): true, string(promql.QJobAnnotations): true,
+		string(appQuery(source, "Deployment")): true, string(appQuery(source, "StatefulSet")): true,
+		string(appQuery(source, "DaemonSet")): true, string(appQuery(source, "CronJob")): true,
+		string(appQuery(source, "ReplicaSet")): true, string(appQuery(source, "Job")): true,
 	}
 	last1, first2, last2, first3 := -1, -1, -1, -1
 	for i, is := range f.Issued() {
@@ -514,8 +557,12 @@ func TestApplicationSeed_RolloutPodIsNotRecovered(t *testing.T) {
 // Spec: "The forward resolution alone decides a root" — a pod whose controller
 // chain resolves the root Application is loaded, resolves it and is drawn.
 func TestApplicationSeed_PodResolvesItsControllersApplication(t *testing.T) {
+	forEachSource(t, testApplicationSeed_PodResolvesItsControllersApplication)
+}
+
+func testApplicationSeed_PodResolvesItsControllersApplication(t *testing.T, source ApplicationSource) {
 	scope := vlrScope(t, graph.StorageRootApplication, []string{"x"})
-	q := promqlfake.New(map[promql.Query]model.Vector{
+	q := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QPodInfo: {planKSM("namespace", "shop", "pod", "web-0", "uid", "uid-w0", "node", "worker-1")},
 		promql.QPodOwner: {
 			planKSM("namespace", "shop", "pod", "web-0", "owner_kind", "StatefulSet", "owner_name", "web", "owner_is_controller", "true"),
@@ -523,8 +570,8 @@ func TestApplicationSeed_PodResolvesItsControllersApplication(t *testing.T) {
 		promql.QStatefulSetAnnotations: {
 			planKSM("namespace", "shop", "statefulset", "web", trackingLabel, "x:apps/StatefulSet:shop/web"),
 		},
-	})
-	g, err := New(q, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+	}))
+	g, err := New(q, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 	require.NoError(t, err)
 
 	const pod = "zone-a-prod-c1/uid-w0"
@@ -543,6 +590,10 @@ func TestApplicationSeed_PodResolvesItsControllersApplication(t *testing.T) {
 // the only root cap, so a set within it is admitted however small the byte
 // budget makes its chunks.
 func TestApplicationSeed_RootSetWithinTheTrackingCapIsAdmitted(t *testing.T) {
+	forEachSource(t, testApplicationSeed_RootSetWithinTheTrackingCapIsAdmitted)
+}
+
+func testApplicationSeed_RootSetWithinTheTrackingCapIsAdmitted(t *testing.T, source ApplicationSource) {
 	const budget = 38
 	apps := make([]string, maxApplicationRootChunks+1)
 	for i := range apps {
@@ -553,15 +604,20 @@ func TestApplicationSeed_RootSetWithinTheTrackingCapIsAdmitted(t *testing.T) {
 
 	scope := vlrScope(t, graph.StorageRootApplication, apps)
 	q := promqlfake.New(nil)
-	_, err := New(q, Options{QoSScopeBatchBytes: budget}, nil, nil).
+	_, err := New(q, Options{ApplicationSource: source, QoSScopeBatchBytes: budget}, nil, nil).
 		BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 	require.NoError(t, err)
-	assert.NotEmpty(t, q.QueriesFor(promql.QDeploymentAnnotations), "annotation recovery runs")
+	assert.NotEmpty(t, q.QueriesFor(appQuery(source, "Deployment")), "the recovery runs")
 }
 
 // Spec: "A request with another root kind issues no recovery": no query is
-// restricted on a tracking-id or on a controller's name as an owner.
+// restricted on an Application or on a controller's name as an owner.
 func TestApplicationSeed_OtherRootKindsIssueNoRecovery(t *testing.T) {
+	forEachSource(t, testApplicationSeed_OtherRootKindsIssueNoRecovery)
+}
+
+func testApplicationSeed_OtherRootKindsIssueNoRecovery(t *testing.T, source ApplicationSource) {
+	value := string(source.families().valueLabel)
 	for name, tc := range map[string]struct {
 		kind  graph.StorageRootKind
 		roots []string
@@ -571,14 +627,14 @@ func TestApplicationSeed_OtherRootKindsIssueNoRecovery(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			q := promqlfake.New(claimSeedEstate())
-			_, err := New(q, Options{}, nil, nil).BuildStorage(
+			_, err := New(q, Options{ApplicationSource: source}, nil, nil).BuildStorage(
 				t.Context(), time.Minute, vlrEnd, vlrSel, vlrScope(t, tc.kind, tc.roots).Roots)
 			require.NoError(t, err)
 			issued := q.Issued()
 			require.NotEmpty(t, issued)
 			for _, is := range issued {
-				assert.NotContains(t, is.Query, trackingLabel+"=~", is.Name)
-				assert.NotContains(t, is.Query, trackingLabel+`="`, is.Name)
+				assert.NotContains(t, is.Query, value+"=~", is.Name)
+				assert.NotContains(t, is.Query, value+`="`, is.Name)
 				assert.NotContains(t, is.Query, "owner_name=~", is.Name)
 				assert.NotContains(t, is.Query, `owner_name="`, is.Name)
 			}

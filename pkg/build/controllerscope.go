@@ -11,9 +11,10 @@ import (
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
-// controllerTargets are the eleven kube-state-metrics owner,
-// controller-annotation and controller-label families a by-reference plan
-// reads by reference, with the slot each lands in. They are exactly promql.ControllerScopedQueries.
+// controllerTargets are the kube-state-metrics owner, controller-annotation and
+// controller-label families a by-reference plan can read by reference, with the
+// slot each lands in. They are exactly promql.ControllerScopedQueries; one build
+// issues the owner families and one source's six.
 func controllerTargets(v *topologyVectors) []scopedTarget {
 	return []scopedTarget{
 		{promql.QReplicaSetOwner, &v.ReplicaSetOwner},
@@ -26,7 +27,10 @@ func controllerTargets(v *topologyVectors) []scopedTarget {
 		{promql.QCronJobAnnotations, &v.CronJobAnnotations},
 		{promql.QDeploymentLabels, &v.DeploymentLabels},
 		{promql.QStatefulSetLabels, &v.StatefulSetLabels},
+		{promql.QDaemonSetLabels, &v.DaemonSetLabels},
 		{promql.QCronJobLabels, &v.CronJobLabels},
+		{promql.QReplicaSetLabels, &v.ReplicaSetLabels},
+		{promql.QJobLabels, &v.JobLabels},
 	}
 }
 
@@ -69,7 +73,7 @@ func controllerScope(podOwner model.Vector) map[string][]string {
 	return byKind
 }
 
-// deploymentScope is the scope kube_deployment_annotations is read by
+// deploymentScope is the scope the Deployment Application family is read by
 // reference against: the union of (a) pods DIRECTLY owned by a Deployment
 // (direct — controllerScope's "Deployment" bucket) and (b) every Deployment
 // name a loaded kube_replicaset_owner series resolves a ReplicaSet up to — the
@@ -89,7 +93,7 @@ func deploymentScope(direct []string, rsOwner model.Vector) []string {
 	return sortedNames(names)
 }
 
-// cronJobScope is the scope kube_cronjob_annotations is read by reference
+// cronJobScope is the scope the CronJob Application family is read by reference
 // against: the union of (a) pods DIRECTLY owned by a CronJob (direct —
 // controllerScope's "CronJob" bucket, a kind no stock controller ever
 // produces but surfaced defensively) and (b) every owner_name a loaded
@@ -107,22 +111,18 @@ func cronJobScope(direct []string, jobOwner model.Vector) []string {
 	return sortedNames(names)
 }
 
-// readScopedControllers issues the eleven controller-owner,
-// controller-annotation and controller-label families restricted to the controller names the
-// loaded pods' resolved owners name, in two stages.
+// readScopedControllers issues the two controller-owner families and the
+// selected source's six controller families, restricted to the controller names
+// the loaded pods' resolved owners name, in two stages.
 //
 // Stage A scopes six families directly off the loaded pods' owner refs
-// (controllerScope): kube_replicaset_owner / kube_replicaset_annotations on
-// the ReplicaSet names, kube_job_owner / kube_job_annotations on the Job
-// names, kube_statefulset_annotations on the StatefulSet names,
-// kube_daemonset_annotations on the DaemonSet names. Stage B, which waits for
-// stage A's whole sub-wave to return, scopes the two annotation families whose names are
-// only known ONE HOP LATER: kube_deployment_annotations on
-// deploymentScope(direct Deployment owners, the now-landed
-// v.ReplicaSetOwner), and kube_cronjob_annotations on cronJobScope(direct
-// CronJob owners, the now-landed v.JobOwner). Each label family is read in the
-// stage, and on the scope, of its annotation family; under the annotation
-// source none is.
+// (controllerScope): kube_replicaset_owner and the source's ReplicaSet family on
+// the ReplicaSet names, kube_job_owner and its Job family on the Job names, its
+// StatefulSet and DaemonSet families on theirs. Stage B, which waits for stage
+// A's whole sub-wave to return, scopes the two families whose names are only
+// known ONE HOP LATER: the Deployment one on deploymentScope(direct Deployment
+// owners, the now-landed v.ReplicaSetOwner), and the CronJob one on
+// cronJobScope(direct CronJob owners, the now-landed v.JobOwner).
 //
 // A kind no loaded pod is owned by — and, for stage B, a two-hop kind no
 // stage-A series resolved — issues no query for its families at all: the
@@ -147,35 +147,24 @@ func readScopedControllers(
 
 	byKind := controllerScope(v.PodOwner)
 
-	stageA := []scopedFamily{
+	fams := opts.ApplicationSource.families()
+
+	stageA := append([]scopedFamily{
 		{query: promql.QReplicaSetOwner, dst: &v.ReplicaSetOwner, scope: byKind["ReplicaSet"]},
-		{query: promql.QReplicaSetAnnotations, dst: &v.ReplicaSetAnnotations, scope: byKind["ReplicaSet"]},
 		{query: promql.QJobOwner, dst: &v.JobOwner, scope: byKind["Job"]},
-		{query: promql.QJobAnnotations, dst: &v.JobAnnotations, scope: byKind["Job"]},
-		{query: promql.QStatefulSetAnnotations, dst: &v.StatefulSetAnnotations, scope: byKind["StatefulSet"]},
-		{query: promql.QDaemonSetAnnotations, dst: &v.DaemonSetAnnotations, scope: byKind["DaemonSet"]},
-	}
-	labels := opts.ApplicationSource.readsLabels()
-	if labels {
-		stageA = append(stageA, scopedFamily{
-			query: promql.QStatefulSetLabels, dst: &v.StatefulSetLabels, scope: byKind["StatefulSet"],
-		})
-	}
+	}, fams.scopedReads(v, map[string][]string{
+		"ReplicaSet":  byKind["ReplicaSet"],
+		"Job":         byKind["Job"],
+		"StatefulSet": byKind["StatefulSet"],
+		"DaemonSet":   byKind["DaemonSet"],
+	})...)
 	if err := issueScopedFamilies(ctx, q, window, end, opts, sel, v, scopeMu, stageA); err != nil {
 		return err
 	}
 
-	deployments := deploymentScope(byKind["Deployment"], v.ReplicaSetOwner)
-	cronJobs := cronJobScope(byKind["CronJob"], v.JobOwner)
-	stageB := []scopedFamily{
-		{query: promql.QDeploymentAnnotations, dst: &v.DeploymentAnnotations, scope: deployments},
-		{query: promql.QCronJobAnnotations, dst: &v.CronJobAnnotations, scope: cronJobs},
-	}
-	if labels {
-		stageB = append(stageB,
-			scopedFamily{query: promql.QDeploymentLabels, dst: &v.DeploymentLabels, scope: deployments},
-			scopedFamily{query: promql.QCronJobLabels, dst: &v.CronJobLabels, scope: cronJobs},
-		)
-	}
+	stageB := fams.scopedReads(v, map[string][]string{
+		"Deployment": deploymentScope(byKind["Deployment"], v.ReplicaSetOwner),
+		"CronJob":    cronJobScope(byKind["CronJob"], v.JobOwner),
+	})
 	return issueScopedFamilies(ctx, q, window, end, opts, sel, v, scopeMu, stageB)
 }

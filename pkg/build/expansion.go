@@ -39,20 +39,22 @@ func readWorkloadClaims(
 	}
 	keys := opts.LabelKeys.OrDefault()
 	tracked := trackedClaimKeys(v.PVC, keys)
-	for k := range annotatedClaimKeys(v.PVCAnnotations, plan.applicationRoots, keys) {
+	fams := opts.ApplicationSource.families()
+	for k := range rootedClaimKeys(fams, *fams.claim.slot(v), plan.applicationRoots, keys) {
 		tracked[k] = struct{}{}
 	}
 	if len(tracked) == 0 {
 		return nil
 	}
-	// The application seed already landed tracking-id rows in this vector.
-	// The claim-name read replaces it; the tally keeps both reads.
-	if n := len(v.PVCAnnotations); n > 0 {
-		addExtraSeries(v, scopeMu, promql.QPVCAnnotations, n)
+	// The application seed already landed the rows naming a root in this
+	// vector. The claim-name read replaces it — a claim can carry a second value
+	// that is not a root and decides; the tally keeps both reads.
+	if n := len(*fams.claim.slot(v)); n > 0 {
+		addExtraSeries(v, scopeMu, fams.claim.query, n)
 	}
 	return issueClaimFamiliesByPair(ctx, q, window, end, opts, sel, v, scopeMu, []scopedTarget{
 		{promql.QPVCInfo, &v.PVCInfo},
-		{promql.QPVCAnnotations, &v.PVCAnnotations},
+		{fams.claim.query, fams.claim.slot(v)},
 		{promql.QKubeletVolumeUsedBytes, &v.KubeletVolumeUsed},
 		{promql.QKubeletVolumeCapacityBytes, &v.KubeletVolumeCapacity},
 	}, tracked)
@@ -172,7 +174,9 @@ func trackedClaimKeys(rows model.Vector, keys promql.LabelKeys) map[claimKey]str
 	return out
 }
 
-func annotatedClaimKeys(rows model.Vector, roots []string, keys promql.LabelKeys) map[claimKey]struct{} {
+// rootedClaimKeys is the claims whose own row of the source's claim family names
+// a root Application.
+func rootedClaimKeys(fams *applicationFamilies, rows model.Vector, roots []string, keys promql.LabelKeys) map[claimKey]struct{} {
 	if len(roots) == 0 || len(rows) == 0 {
 		return nil
 	}
@@ -184,7 +188,7 @@ func annotatedClaimKeys(rows model.Vector, roots []string, keys promql.LabelKeys
 	}
 	out := make(map[claimKey]struct{})
 	for _, s := range rows {
-		app := argoAppName(string(s.Metric[argoTrackingIDLabel]))
+		app := fams.application(s.Metric)
 		if app == "" {
 			continue
 		}

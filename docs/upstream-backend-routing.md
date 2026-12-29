@@ -80,7 +80,7 @@ Every query belongs to exactly one family. The mapping is hardcoded
 
 | Family | Series | Routed by zone? |
 |---|---|---|
-| `ksm` | every `kube_*` kube-state-metrics series — pod, node, claim, Service, EndpointSlice, owner, controller-label, controller-annotation; and `node_detail_capacity` | yes |
+| `ksm` | every `kube_*` kube-state-metrics series — pod, node, claim, Service, EndpointSlice, owner, instance-label, tracking-id-annotation; and `node_detail_capacity` | yes |
 | `kubelet` | `kubelet_volume_stats_used_bytes`, `kubelet_volume_stats_capacity_bytes`; and the eight cAdvisor usage queries of the node pod usage lookup (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_network_{receive,transmit}_bytes_total`, `node_root_{cpu_usage,memory_working_set,network_receive,network_transmit}`); its four [pressure queries](#range-query); and ten of the [node detail queries](#node-detail-query). These read cAdvisor and node_exporter series, and no graph build issues them | yes |
 | `harvest` | every NetApp Harvest series: `volume_labels`, the six `qos_*` families, the two `qos_policy_fixed_max_throughput_*`, `aggr_new_status`, `aggr_space_used`, `aggr_space_total`, `node_new_status`, `node_labels`, `node_cpu_busy`, `node_total_ops`, `node_total_latency`, `node_total_data` | yes — **without a matcher** |
 | `servicegraph` | the three `traces_service_graph_*` series | **no** |
@@ -171,8 +171,8 @@ missing pods lose their edges, the connectivity prune then removes their nodes,
 claims and aggregates, and the response is a plausible, smaller, **wrong** graph.
 
 Legs the builder already treats as optional (the Harvest and kubelet families,
-`kube_replicaset_annotations`, `kube_job_annotations`, the three controller-label
-families on `/v1/graph`) keep degrading exactly as
+`kube_pod_container_info`, and the ReplicaSet and Job families of the selected
+Application source on `/v1/graph`) keep degrading exactly as
 they do for any upstream error: that leg is dropped, the build continues. The
 [node detail](#node-detail-query) and the node pod usage
 [pressure opt-in](#node-pod-usage) have their own lists of what may fail.
@@ -557,9 +557,8 @@ Other rules:
 
 `build.ResolvePodApplication` is built on this path. It resolves one pod's
 Application with the graph build's rules (controller owner, ReplicaSet →
-Deployment, the controller's instance label and then its tracking-id annotation,
-Job → CronJob) in two to five `ksm` queries. A label hit issues no annotation
-query:
+Deployment, the controller's Application in the selected source, Job → CronJob)
+in at most four `ksm` queries:
 
 ```go
 app, err := build.ResolvePodApplication(ctx, router, build.PodApplicationRequest{
@@ -573,8 +572,9 @@ app, err := build.ResolvePodApplication(ctx, router, build.PodApplicationRequest
 
 `ApplicationSource` on each of these requests (`PodApplicationRequest`,
 `PodApplicationsRequest`, `NodePodUsageRequest`, `NodeDetailRequest`) takes the
-values of the server's `--application-source`; its zero value means label first,
-and an unknown value is rejected before any query.
+values of the server's `--application-source`; its zero value means `label`,
+and an unknown value is rejected before any query. Only the selected source is
+read: the `app.kubernetes.io/instance` label, or the tracking-id annotation.
 
 `Cluster` is the raw `cluster` label. `AZ` and `Env` are optional, as on the
 graph request. Each one left empty is read off the pod-owner series and pinned
@@ -617,9 +617,9 @@ apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequ
   nothing.
 - **Rounds.** One to three, each issued in parallel: the pod owners by
   `(namespace, pod)` pair (rows of unrequested cross pairs are dropped before
-  anything else is scoped from them), then the controller families, labels and
-  annotations together, with a read-ahead of the Deployments / CronJobs the
-  ReplicaSet and Job names imply, then only what that guess missed. A pod with no controller
+  anything else is scoped from them), then the controller
+  families of the selected source, with a read-ahead of the Deployments /
+  CronJobs the ReplicaSet and Job names imply, then only what that guess missed. A pod with no controller
   owner stops after the first round.
 - **Routing.** A `promql.QuerierSource` (a `*promql.Router`) is bound once to
   the request zone, so every round reaches that zone's `ksm` backends and one
@@ -630,7 +630,7 @@ apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequ
 - **Errors.** Fail closed: any query error fails the call, wrapped in a
   `*build.QueryError` naming the family, with no partial result. A partial
   answer could otherwise put a CronJob's Application on a Job that carries its
-  own, or an annotation's where the label would have decided. A cancelled or
+  own. A cancelled or
   expired context returns the context's error, even when
   every read would be answered from the query-result cache.
 - **Window.** Each series is read as its last value in `(At - Window, At]`, as

@@ -87,23 +87,23 @@ func parseTopology(v topologyVectors, keys promql.LabelKeys) Topology {
 
 	// Pod container list + ArgoCD Application resolution. Both feed typed pod
 	// attributes (never labels) set during the per-pod assembly below. The
-	// Application is joined from the pod's controller — ArgoCD annotates the
+	// Application is joined from the pod's controller — ArgoCD marks the
 	// managed workload object, never the pods it spawns — reusing the controller
 	// owner resolved above, so the Deployment case needs no extra owner hop.
 	podContainers := resolvePodContainers(v.PodContainerInfo, mc)
 	podApplications := resolvePodApplications(
 		podOwners,
-		resolveControllerApplications(v, mc),
+		resolveControllerApplications(v.ApplicationSource, v, mc),
 		resolveJobCronJobOwners(v.JobOwner, mc),
-		v.Degraded[promql.QJobAnnotations],
+		v.Degraded[v.ApplicationSource.families().jobQuery()],
 	)
 
-	// Service / PVC ArgoCD Application resolution (annotation tracking-id). Built
+	// Service / PVC ArgoCD Application resolution, from the same source. Built
 	// up-front: the PVC index enriches each PVC at the per-PVC assembly below; the
 	// service index is threaded into the service-graph reader (service nodes are
-	// materialised there, on demand). Both reuse the pod's segment-before-":" parse.
-	pvcApplications := resolvePVCApplications(v.PVCAnnotations, mc)
-	serviceApplications := resolveServiceApplications(v.ServiceAnnotations, mc)
+	// materialised there, on demand).
+	pvcApplications := resolvePVCApplications(v.ApplicationSource, v, mc)
+	serviceApplications := resolveServiceApplications(v.ApplicationSource, v, mc)
 
 	// K8s node Ready-status resolution. Built up-front so the per-node assembly
 	// below can set each node's typed ReadyStatus attribute (never a label).
@@ -424,8 +424,8 @@ func parseTopology(v topologyVectors, keys promql.LabelKeys) Topology {
 
 	// PVC ArgoCD Application inheritance: a PVC with no Application of its
 	// own inherits the lexically-smallest Application among the pods that mount
-	// it, so an unannotated PVC still nests under its workload's application
-	// group. The PVC's own annotation (set above from pvcApplications) ALWAYS
+	// it, so such a PVC still nests under its workload's application
+	// group. The PVC's own value (set above from pvcApplications) ALWAYS
 	// wins — this pass only fills app-less PVCs — and runs before graph.NewGraph
 	// freezes the nodes. Pure function of the (binding set, pod Applications), so
 	// order-independent and byte-stable.

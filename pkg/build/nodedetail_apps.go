@@ -3,7 +3,6 @@ package build
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 
 	"github.com/prometheus/common/model"
@@ -13,8 +12,9 @@ import (
 )
 
 // The names failed_inputs gives the controller reads. application_labels is a
-// failed label read, which the annotation answers for; controllers is any other
-// failure, which leaves every Application unknown.
+// failed label read, which leaves the pods whose Application depends on that
+// family without one; controllers is any other failure, which leaves every
+// Application unknown.
 const (
 	nodeDetailFailedLabels      = "application_labels"
 	nodeDetailFailedControllers = "controllers"
@@ -110,7 +110,7 @@ func readNodeDetailApps(
 	var (
 		v    = topologyVectors{PodOwner: owners}
 		mu   sync.Mutex
-		ctrl = controllerReads{readLabels: req.ApplicationSource.readsLabels()}
+		ctrl = controllerReads{source: req.ApplicationSource}
 		// lost holds the slots of the label families that failed.
 		lost = map[promql.Query]*model.Vector{}
 	)
@@ -125,7 +125,7 @@ func readNodeDetailApps(
 		var labels, rest []nameRead
 		for _, read := range stage() {
 			switch {
-			case !isControllerLabelQuery(read.query):
+			case !labelFamilies.reads(read.query):
 				rest = append(rest, read)
 			case lost[read.query] == nil:
 				labels = append(labels, read)
@@ -160,14 +160,10 @@ func readNodeDetailApps(
 	mc := newClusterResolver(req.LabelKeys)
 	apps := resolvePodApplications(
 		resolvePodOwners(v.PodOwner, v.ReplicaSetOwner, mc),
-		resolveControllerApplications(v, mc),
+		resolveControllerApplications(req.ApplicationSource, v, mc),
 		resolveJobCronJobOwners(v.JobOwner, mc),
-		false,
+		lost[req.ApplicationSource.families().jobQuery()] != nil,
 	)
 	out.byPod = projectApplications(apps, sel, pairs)
 	return out
-}
-
-func isControllerLabelQuery(q promql.Query) bool {
-	return slices.ContainsFunc(controllerLabelFamilies, func(f controllerFamily) bool { return f.query == q })
 }

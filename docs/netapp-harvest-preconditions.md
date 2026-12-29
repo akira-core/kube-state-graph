@@ -2,7 +2,7 @@
 
 This document is the install-side companion to the Harvest + kubelet table in
 `README.md` and the complete catalog in
-[`upstream-metrics.md`](upstream-metrics.md) — all 49 graph-input series plus
+[`upstream-metrics.md`](upstream-metrics.md) — all 54 graph-input series plus
 the `up` diagnostic probe.
 
 ## The join is derive-then-suffix, and needs no relabel rule

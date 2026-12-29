@@ -43,7 +43,7 @@ import (
 // only the order of the reads differs.
 //
 // It closes nothing itself: readTopology wraps it so bindingsDone, pvcInfoDone
-// and pvcAnnotationsDone close on every return path, which is what lets the
+// and pvcAppsDone close on every return path, which is what lets the
 // scoped QoS read compute an empty scope and return.
 func readK8sWorkload(
 	ctx context.Context,
@@ -61,7 +61,7 @@ func readK8sWorkload(
 		ctx: ctx, q: q, window: window, end: end, opts: opts, sel: sel, plan: plan, v: v, mu: scopeMu,
 		lk:        opts.LabelKeys.OrDefault(),
 		nodesRead: map[string]struct{}{},
-		ctrl:      controllerReads{readLabels: opts.ApplicationSource.readsLabels()},
+		ctrl:      controllerReads{source: opts.ApplicationSource},
 	}
 	switch plan.kind {
 	case graph.StorageRootNode:
@@ -245,10 +245,11 @@ type claimTarget struct {
 // pods run on, and the first stage of their controllers. Nothing in it waits on
 // another member, so they are one round.
 func (r *k8sRead) fanOut(tracked map[claimKey]struct{}, rootInfo, rootOwner model.Vector) error {
+	claimApps := r.opts.ApplicationSource.families().claim
 	targets := []claimTarget{
 		{promql.QPVCBindings, &r.v.PVC}, // mounter completion
 		{promql.QPVCInfo, &r.v.PVCInfo},
-		{promql.QPVCAnnotations, &r.v.PVCAnnotations},
+		{claimApps.query, claimApps.slot(r.v)},
 		{promql.QKubeletVolumeUsedBytes, &r.v.KubeletVolumeUsed},
 		{promql.QKubeletVolumeCapacityBytes, &r.v.KubeletVolumeCapacity},
 	}

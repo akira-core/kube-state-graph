@@ -47,15 +47,19 @@ func manyNamespaceEstate(n int) map[promql.Query]model.Vector {
 // family's namespace alternation at 100 values into 3 chunks, merged in chunk
 // order, and still builds every pod and claim.
 func TestBuildStorage_ManyNamespaceRootGroupsItsReads(t *testing.T) {
+	forEachSource(t, testBuildStorage_ManyNamespaceRootGroupsItsReads)
+}
+
+func testBuildStorage_ManyNamespaceRootGroupsItsReads(t *testing.T, source ApplicationSource) {
 	for _, tc := range []struct{ namespaces, chunks int }{
 		{namespaces: 40, chunks: 1},
 		{namespaces: 250, chunks: 3},
 	} {
 		t.Run(fmt.Sprintf("namespaces=%d", tc.namespaces), func(t *testing.T) {
-			q := promqlfake.New(manyNamespaceEstate(tc.namespaces))
+			q := promqlfake.New(bothApps(manyNamespaceEstate(tc.namespaces)))
 			scope := vlrScope(t, graph.StorageRootNode, []string{"worker-1"})
 
-			g, err := New(q, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+			g, err := New(q, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 			require.NoError(t, err)
 
 			counts := map[promql.Query]int{}
@@ -70,7 +74,7 @@ func TestBuildStorage_ManyNamespaceRootGroupsItsReads(t *testing.T) {
 			// by-claim read.
 			assert.Equal(t, 2*tc.chunks, counts[promql.QPVCBindings])
 			for _, fam := range []promql.Query{
-				promql.QPVCInfo, promql.QPVCAnnotations,
+				promql.QPVCInfo, appQuery(source, "PersistentVolumeClaim"),
 				promql.QKubeletVolumeUsedBytes, promql.QKubeletVolumeCapacityBytes,
 			} {
 				assert.Equal(t, tc.chunks, counts[fam], fam)

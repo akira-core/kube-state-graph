@@ -43,7 +43,8 @@ func jobOwner(job, cronJob string) *model.Sample {
 	return usageZoneRow("shop", "job_name", job, "owner_kind", "CronJob", "owner_name", cronJob, "owner_is_controller", "true")
 }
 
-// detailApps is a node with one pod of every way to an Application, on top of
+// detailApps is a node with one pod of every way to an Application, which the
+// two sources name differently, on top of
 // baseDetail's a/x, which names no controller.
 func detailApps() *detailUpstream {
 	u := baseDetail()
@@ -59,16 +60,22 @@ func detailApps() *detailUpstream {
 	)
 	u.pod(promql.QNodeDetailPodCPU, "", "shop", "usage-only", 10)
 	u.ksm = map[promql.Query]model.Vector{
-		promql.QReplicaSetOwner:        {rsOwner("web-7d9", "web")},
+		promql.QReplicaSetOwner: {rsOwner("web-7d9", "web")},
+		promql.QJobOwner:        {jobOwner("own-job", "nightly"), jobOwner("nightly-29", "nightly")},
+
+		promql.QReplicaSetLabels:  {instance("replicaset", "bare-rs", "bare-label")},
+		promql.QDeploymentLabels:  {instance("deployment", "web", "web-prod")},
+		promql.QStatefulSetLabels: {instance("statefulset", "db", "db-label")},
+		promql.QDaemonSetLabels:   {instance("daemonset", "agent", "agent-label")},
+		promql.QJobLabels:         {instance("job_name", "own-job", "job-label")},
+		promql.QCronJobLabels:     {instance("cronjob", "nightly", "cron-label")},
+
 		promql.QReplicaSetAnnotations:  {usageTracking("shop", "replicaset", "bare-rs", "bare-app:apps/ReplicaSet:shop/bare-rs")},
 		promql.QDeploymentAnnotations:  {usageTracking("shop", "deployment", "web", "storefront:apps/Deployment:shop/web")},
-		promql.QDeploymentLabels:       {instance("deployment", "web", "web-prod")},
 		promql.QStatefulSetAnnotations: {usageTracking("shop", "statefulset", "db", "db-app:apps/StatefulSet:shop/db")},
 		promql.QDaemonSetAnnotations:   {usageTracking("shop", "daemonset", "agent", "agent-app")},
-		promql.QJobOwner:               {jobOwner("own-job", "nightly"), jobOwner("nightly-29", "nightly")},
 		promql.QJobAnnotations:         {usageTracking("shop", "job_name", "own-job", "job-app")},
 		promql.QCronJobAnnotations:     {usageTracking("shop", "cronjob", "nightly", "batch-app:batch/CronJob:shop/nightly")},
-		promql.QCronJobLabels:          {instance("cronjob", "nightly", "cron-label")},
 	}
 	return u
 }
@@ -86,12 +93,36 @@ func applications(d build.NodeDetail) map[string]string {
 
 func labelledApps() map[string]string {
 	return map[string]string{
-		"web-7d9-x": "web-prod", "db-0": "db-app", "agent-x": "agent-app",
-		"bare-1": "bare-app", "own-1": "job-app", "nightly-29-x": "cron-label",
+		"web-7d9-x": "web-prod", "db-0": "db-label", "agent-x": "agent-label",
+		"bare-1": "bare-label", "own-1": "job-label", "nightly-29-x": "cron-label",
 	}
 }
 
-var labelFamilies = []promql.Query{promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels}
+func annotatedApps() map[string]string {
+	return map[string]string{
+		"web-7d9-x": "storefront", "db-0": "db-app", "agent-x": "agent-app",
+		"bare-1": "bare-app", "own-1": "job-app", "nightly-29-x": "batch-app",
+	}
+}
+
+var labelFamilies = []promql.Query{
+	promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QDaemonSetLabels,
+	promql.QReplicaSetLabels, promql.QJobLabels, promql.QCronJobLabels,
+}
+
+var annotationFamilies = []promql.Query{
+	promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
+	promql.QReplicaSetAnnotations, promql.QJobAnnotations, promql.QCronJobAnnotations,
+}
+
+func resolveDetailUnder(t *testing.T, u *detailUpstream, source build.ApplicationSource) build.NodeDetail {
+	t.Helper()
+	req := detailRequest()
+	req.ApplicationSource = source
+	got, err := build.ResolveNodeDetail(t.Context(), u.querier(t), req)
+	require.NoError(t, err)
+	return got
+}
 
 func failingReads(queries ...promql.Query) func(context.Context, string, string) error {
 	return func(_ context.Context, name, _ string) error {
@@ -131,18 +162,14 @@ func TestResolveNodeDetail_Applications(t *testing.T) {
 		}
 		assert.NotEqual(t, string(promql.QPodOwner), is.Name, "the discovery rows name the controllers")
 	}
+	for _, q := range annotationFamilies {
+		assert.Empty(t, u.controllers.QueriesFor(q), q)
+	}
 }
 
 func TestResolveNodeDetail_ApplicationsUnderTheAnnotationSource(t *testing.T) {
 	u := detailApps()
-	req := detailRequest()
-	req.ApplicationSource = build.ApplicationSourceAnnotation
-	got, err := build.ResolveNodeDetail(t.Context(), u.querier(t), req)
-	require.NoError(t, err)
-
-	want := labelledApps()
-	want["web-7d9-x"], want["nightly-29-x"] = "storefront", "batch-app"
-	assert.Equal(t, want, applications(got))
+	assert.Equal(t, annotatedApps(), applications(resolveDetailUnder(t, u, build.ApplicationSourceAnnotation)))
 	for _, q := range labelFamilies {
 		assert.Empty(t, u.controllers.QueriesFor(q), q)
 	}
@@ -178,54 +205,64 @@ func TestResolveNodeDetail_SeveralRowsOfOnePod(t *testing.T) {
 	}
 }
 
+// A failed label read costs the Applications that depend on it and nothing else:
+// no annotation answers instead, and a lost Job family does not let the CronJob
+// answer for its Jobs.
 func TestResolveNodeDetail_LabelReadFailsAlone(t *testing.T) {
-	for _, tc := range []struct {
-		query        promql.Query
-		pod, instead string
-	}{
-		{promql.QDeploymentLabels, "web-7d9-x", "storefront"},
-		{promql.QStatefulSetLabels, "db-0", "db-app"},
-		{promql.QCronJobLabels, "nightly-29-x", "batch-app"},
-	} {
-		t.Run(string(tc.query), func(t *testing.T) {
+	lost := map[promql.Query][]string{
+		promql.QDeploymentLabels:  {"web-7d9-x"},
+		promql.QStatefulSetLabels: {"db-0"},
+		promql.QDaemonSetLabels:   {"agent-x"},
+		promql.QReplicaSetLabels:  {"bare-1"},
+		promql.QJobLabels:         {"own-1", "nightly-29-x"},
+		promql.QCronJobLabels:     {"nightly-29-x"},
+	}
+	require.Len(t, lost, len(labelFamilies))
+	for query, pods := range lost {
+		t.Run(string(query), func(t *testing.T) {
 			want := resolveDetail(t, detailApps())
 			buf := testlog.Capture(t)
 			u := detailApps()
-			u.instantHook = failingReads(tc.query)
+			u.instantHook = failingReads(query)
 			got := resolveDetail(t, u)
 
+			require.NotEmpty(t, u.controllers.Issued())
 			apps := labelledApps()
-			apps[tc.pod] = tc.instead
+			for _, pod := range pods {
+				delete(apps, pod)
+			}
 			assert.Equal(t, apps, applications(got))
 			assert.Equal(t, []string{"application_labels"}, got.FailedInputs)
 			assert.Equal(t, withoutApplications(want), withoutApplications(got), "no figure changes")
 			assert.Equal(t, 1, countWarns(buf.String()), "%s", buf)
-			assert.Contains(t, buf.String(), "query="+string(tc.query))
+			assert.Contains(t, buf.String(), "query="+string(query))
 			assert.NotContains(t, buf.String(), "vm:8428", "no error chain in the log")
 		})
 	}
 }
 
 func TestResolveNodeDetail_ControllerReadFails(t *testing.T) {
-	for _, q := range []promql.Query{
-		promql.QReplicaSetOwner, promql.QReplicaSetAnnotations, promql.QJobOwner, promql.QJobAnnotations,
-		promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
-		promql.QDeploymentAnnotations, promql.QCronJobAnnotations,
+	owners := []promql.Query{promql.QReplicaSetOwner, promql.QJobOwner}
+	for source, reads := range map[build.ApplicationSource][]promql.Query{
+		build.ApplicationSourceLabel:      owners,
+		build.ApplicationSourceAnnotation: slices.Concat(owners, annotationFamilies),
 	} {
-		t.Run(string(q), func(t *testing.T) {
-			want := resolveDetail(t, detailApps())
-			buf := testlog.Capture(t)
-			u := detailApps()
-			u.instantHook = failingReads(q)
-			got := resolveDetail(t, u)
+		for _, q := range reads {
+			t.Run(string(source)+"/"+string(q), func(t *testing.T) {
+				want := resolveDetailUnder(t, detailApps(), source)
+				buf := testlog.Capture(t)
+				u := detailApps()
+				u.instantHook = failingReads(q)
+				got := resolveDetailUnder(t, u, source)
 
-			assert.Empty(t, applications(got), "an incomplete chain could give the wrong one")
-			assert.Equal(t, []string{"controllers"}, got.FailedInputs)
-			assert.Equal(t, withoutApplications(want), withoutApplications(got), "no figure changes")
-			assert.Equal(t, 1, countWarns(buf.String()), "%s", buf)
-			assert.Contains(t, buf.String(), "query="+string(q))
-			assert.NotContains(t, buf.String(), "vm:8428")
-		})
+				assert.Empty(t, applications(got), "an incomplete chain could give the wrong one")
+				assert.Equal(t, []string{"controllers"}, got.FailedInputs)
+				assert.Equal(t, withoutApplications(want), withoutApplications(got), "no figure changes")
+				assert.Equal(t, 1, countWarns(buf.String()), "%s", buf)
+				assert.Contains(t, buf.String(), "query="+string(q))
+				assert.NotContains(t, buf.String(), "vm:8428")
+			})
+		}
 	}
 }
 
@@ -239,7 +276,7 @@ func TestResolveNodeDetail_ControllerFailureCancelsNoOtherRead(t *testing.T) {
 		web             string
 	}{
 		{"owner fails", promql.QReplicaSetOwner, promql.QDeploymentLabels, []string{"controllers"}, ""},
-		{"label fails", promql.QDeploymentLabels, promql.QReplicaSetOwner, []string{"application_labels"}, "storefront"},
+		{"label fails", promql.QDeploymentLabels, promql.QReplicaSetOwner, []string{"application_labels"}, ""},
 		{"one label family fails", promql.QStatefulSetLabels, promql.QDeploymentLabels, []string{"application_labels"}, "web-prod"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -283,8 +320,6 @@ func TestResolveNodeDetail_LabelFamilyFailsInTheSecondRound(t *testing.T) {
 		createdBy("api-5f-x", "ReplicaSet", "api-5f"),
 	}
 	u.ksm[promql.QReplicaSetOwner] = append(u.ksm[promql.QReplicaSetOwner], rsOwner("api-5f", "backend"))
-	u.ksm[promql.QDeploymentAnnotations] = append(u.ksm[promql.QDeploymentAnnotations],
-		usageTracking("shop", "deployment", "backend", "backend-anno"))
 	u.ksm[promql.QDeploymentLabels] = append(u.ksm[promql.QDeploymentLabels], instance("deployment", "backend", "backend-label"))
 	assert.Equal(t, map[string]string{"web-7d9-x": "web-prod", "api-5f-x": "backend-label"}, applications(resolveDetail(t, u)))
 	assert.Len(t, u.controllers.QueriesFor(promql.QDeploymentLabels), 2, "the guess missed backend")
@@ -296,7 +331,7 @@ func TestResolveNodeDetail_LabelFamilyFailsInTheSecondRound(t *testing.T) {
 		return nil
 	}
 	got := resolveDetail(t, u)
-	assert.Equal(t, map[string]string{"web-7d9-x": "storefront", "api-5f-x": "backend-anno"}, applications(got))
+	assert.Empty(t, applications(got))
 	assert.Equal(t, []string{"application_labels"}, got.FailedInputs)
 }
 
@@ -368,8 +403,8 @@ func TestResolveNodeDetail_ControllersAreReadInBoundedQueries(t *testing.T) {
 	assert.Len(t, applications(got), 250)
 	assert.Equal(t, "app-dep0", applications(got)["p0000"])
 	for q, label := range map[promql.Query]string{
-		promql.QReplicaSetOwner: "replicaset", promql.QReplicaSetAnnotations: "replicaset",
-		promql.QDeploymentAnnotations: "deployment", promql.QDeploymentLabels: "deployment",
+		promql.QReplicaSetOwner: "replicaset", promql.QReplicaSetLabels: "replicaset",
+		promql.QDeploymentLabels: "deployment",
 	} {
 		scopes := u.controllers.ScopeValues(q, label)
 		assert.Len(t, scopes, 3, "%s: 250 names in one round", q)
@@ -377,7 +412,7 @@ func TestResolveNodeDetail_ControllersAreReadInBoundedQueries(t *testing.T) {
 			assert.LessOrEqual(t, len(s), 100, q)
 		}
 	}
-	assert.Len(t, u.controllers.Issued(), 12, "the guess covered every Deployment, so one round")
+	assert.Len(t, u.controllers.Issued(), 9, "the guess covered every Deployment, so one round")
 }
 
 func TestResolveNodeDetail_TooManyPodsReadNoController(t *testing.T) {
@@ -431,7 +466,7 @@ func TestResolveNodeDetail_ControllerReadsStayInTheRequestZone(t *testing.T) {
 
 	got, err := build.ResolveNodeDetail(t.Context(), router, detailRequest())
 	require.NoError(t, err)
-	assert.Equal(t, "db-app", applications(got)["db-0"])
+	assert.Equal(t, "db-label", applications(got)["db-0"])
 	_, asked := clients["zone-a"].names.Load(string(promql.QStatefulSetLabels))
 	assert.True(t, asked)
 	clients["zone-b"].names.Range(func(name, _ any) bool {

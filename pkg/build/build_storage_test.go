@@ -66,12 +66,13 @@ func TestBuildStorage_IssuesNoServiceGraphOrProbeQuery(t *testing.T) {
 		promql.QServiceGraphFailedTotal,
 		promql.QServiceGraphServerSecondsBucket,
 		promql.QUpProbe,
-		// The five families the storage body cannot carry (the storage plan).
+		// The families the storage body cannot carry (the storage plan).
 		promql.QPodContainerInfo,
 		promql.QServiceInfo,
 		promql.QEndpointSliceEndpoints,
 		promql.QEndpointSliceLabels,
 		promql.QServiceAnnotations,
+		promql.QServiceLabels,
 	} {
 		assert.Falsef(t, issued[string(forbidden)], "%s must not be issued by BuildStorage", forbidden)
 	}

@@ -39,19 +39,26 @@ func TestClaimKeyOf_BucketsTheClusterAsTheParseDoes(t *testing.T) {
 	assert.Equal(t, model.LabelValue("unknown"), got[0].Metric["cluster"])
 }
 
-// The Application seed and the claim expansion read a claim's own tracking-id
+// The Application seed and the claim expansion read a claim's own Application
 // through one function, so both track the same claims for the same roots.
-func TestAnnotatedClaimKeys(t *testing.T) {
+func TestRootedClaimKeys(t *testing.T) {
 	keys := promql.LabelKeys{}.OrDefault()
 	rows := model.Vector{
-		planKSM("namespace", "shop", "persistentvolumeclaim", "ledger-data", trackingLabel, "billing:/PersistentVolumeClaim:shop/ledger-data"),
-		planKSM("namespace", "shop", "persistentvolumeclaim", "orders-data", trackingLabel, "checkout:/PersistentVolumeClaim:shop/orders-data"),
-		planKSM("namespace", "shop", trackingLabel, "billing:/PersistentVolumeClaim:shop/nameless"),
+		planKSM("namespace", "shop", "persistentvolumeclaim", "ledger-data",
+			trackingLabel, "billing:/PersistentVolumeClaim:shop/ledger-data", promql.InstanceLabel, "ledger"),
+		planKSM("namespace", "shop", "persistentvolumeclaim", "orders-data",
+			trackingLabel, "checkout:/PersistentVolumeClaim:shop/orders-data", promql.InstanceLabel, "billing"),
+		planKSM("namespace", "shop", trackingLabel, "billing:/PersistentVolumeClaim:shop/nameless", promql.InstanceLabel, "billing"),
 	}
-	got := annotatedClaimKeys(rows, []string{"billing", ""}, keys)
-	require.Len(t, got, 1)
-	for k := range got {
-		assert.Equal(t, "ledger-data", k.claim)
+	for source, want := range map[ApplicationSource]string{
+		ApplicationSourceAnnotation: "ledger-data",
+		ApplicationSourceLabel:      "orders-data",
+	} {
+		got := rootedClaimKeys(source.families(), rows, []string{"billing", ""}, keys)
+		require.Len(t, got, 1, "%s", source)
+		for k := range got {
+			assert.Equal(t, want, k.claim, "%s", source)
+		}
+		assert.Nil(t, rootedClaimKeys(source.families(), rows, nil, keys), "no root tracks no claim")
 	}
-	assert.Nil(t, annotatedClaimKeys(rows, nil, keys), "no root tracks no claim")
 }
