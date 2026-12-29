@@ -226,10 +226,12 @@ func TestStorageParityHarness(t *testing.T) {
 			for _, root := range tc.roots {
 				t.Run(string(root.kind), func(t *testing.T) {
 					t.Parallel()
-					body := assertStorageParity(t, tc.fx, root)
-					if tc.check != nil {
-						tc.check(t, root, body)
-					}
+					forEachSource(t, func(t *testing.T, source ApplicationSource) {
+						body := assertStorageParity(t, source, tc.fx, root)
+						if tc.check != nil {
+							tc.check(t, root, body)
+						}
+					})
 				})
 			}
 		})
@@ -320,7 +322,7 @@ func parityFlowless() map[promql.Query]model.Vector {
 // assertStorageParity builds fx under fullPlan and under the storage plan for
 // root, projects both with that root, and requires byte-identical bodies once
 // containers are removed from the control. It returns the agreed body.
-func assertStorageParity(t *testing.T, fx map[promql.Query]model.Vector, root parityRoot) cytoscape.Body {
+func assertStorageParity(t *testing.T, source ApplicationSource, fx map[promql.Query]model.Vector, root parityRoot) cytoscape.Body {
 	t.Helper()
 	scope, err := graph.NewStorageScope(nil, nil, root.kind, root.values)
 	require.NoError(t, err)
@@ -328,10 +330,10 @@ func assertStorageParity(t *testing.T, fx map[promql.Query]model.Vector, root pa
 	end := time.Unix(1, 0).UTC()
 
 	fullQ := promqlfake.New(fx)
-	full, err := New(fullQ, Options{}, nil, nil).buildStorage(t.Context(), time.Minute, end, sel, fullPlan)
+	full, err := New(fullQ, Options{ApplicationSource: source}, nil, nil).buildStorage(t.Context(), time.Minute, end, sel, fullPlan)
 	require.NoError(t, err)
 	scopedQ := promqlfake.New(fx)
-	scoped, err := New(scopedQ, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, end, sel, scope.Roots)
+	scoped, err := New(scopedQ, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, end, sel, scope.Roots)
 	require.NoError(t, err)
 
 	fullBody := cytoscape.Serialise(full, graph.ProjectStorage(full, scope))

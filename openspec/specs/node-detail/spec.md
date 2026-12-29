@@ -411,7 +411,7 @@ A pod's or container's under-pressure figure SHALL be omitted when the store tha
 
 ### Requirement: Optional reads degrade
 
-A failed upstream read of pressure, capacity or controller data SHALL NOT fail the request. What depends on it SHALL be omitted, unless an annotation answers for a failed label read. Its name SHALL appear in the sorted `failed_inputs`, absent when nothing failed. The names SHALL be `application_labels`, `capacity`, `container_pressure`, `container_under_pressure`, `controllers`, `cpu_under_pressure`, `io_under_pressure`, `memory_under_pressure`, `node_pressure` and `pod_pressure`.
+A failed upstream read of pressure, capacity or controller data SHALL NOT fail the request. What depends on it SHALL be omitted. Its name SHALL appear in the sorted `failed_inputs`, absent when nothing failed. The names SHALL be `application_labels`, `capacity`, `container_pressure`, `container_under_pressure`, `controllers`, `cpu_under_pressure`, `io_under_pressure`, `memory_under_pressure`, `node_pressure` and `pod_pressure`.
 
 #### Scenario: Capacity read fails
 
@@ -472,7 +472,7 @@ When kube-state-metrics lists pods on the node but no pod CPU or memory series h
 
 ### Requirement: Node detail series bound
 
-A node detail SHALL list at most 1000 pods and 5000 containers. When the pod list or any one signal of a read is longer than the bound for its kind, or the pod list exceeds the label query's own limit, the server SHALL return 400 with `reason: "too_many_series"` and a message naming the bound and advising a shorter window. It SHALL NOT return a truncated list.
+A node detail SHALL list at most 1000 pods and 5000 containers. When the pod list or any one signal of a read is longer than the bound for its kind, the CFS periods of containers with a CPU limit excepted, or the pod list exceeds the label query's own limit, the server SHALL return 400 with `reason: "too_many_series"` and a message naming the bound and advising a shorter window. It SHALL NOT return a truncated list.
 
 #### Scenario: Pod churn over a long window
 
@@ -488,6 +488,11 @@ A node detail SHALL list at most 1000 pods and 5000 containers. When the pod lis
 
 - **WHEN** kube-state-metrics lists 10001 pods on the node over a week-long window and few of them have usage series
 - **THEN** the server returns 400 with `reason: "too_many_series"`, not 502
+
+#### Scenario: Many containers with a CPU limit
+
+- **WHEN** no container pressure is available and the node ran 900 pods with 5400 containers that have a CPU limit during the window
+- **THEN** the server returns 200, because the summary lists no container
 
 ### Requirement: Node detail body
 
@@ -538,7 +543,7 @@ The body SHALL be a pure function of the aligned window, the node identity and t
 
 ### Requirement: Node detail load is bounded and shared
 
-One node detail SHALL issue at most 12 logical upstream queries for its figures and pod list, whatever the number of pods or containers or the window length. For Applications it SHALL add at most two rounds of controller reads by name, at most 100 names per query, and none when kube-state-metrics places more than 1000 pods on the node. Every query SHALL be eligible for the query-result cache and for coalescing.
+One node detail SHALL issue at most 13 logical upstream queries for its figures and pod list, one of which reads the steps to leave out, whatever the number of pods or containers or the window length. For Applications it SHALL add at most two rounds of controller reads by name, at most 100 names per query, and none when kube-state-metrics places more than 1000 pods on the node. Every query SHALL be eligible for the query-result cache and for coalescing.
 
 #### Scenario: Many viewers of one node
 
@@ -592,20 +597,6 @@ The engine SHALL offer the same summary in-process: as a lookup that takes a typ
 - **WHEN** a Go consumer modifies a returned summary
 - **THEN** a later identical request returns the original values
 
-### Requirement: Pod Application in a node detail
-
-Each listed pod that resolves an ArgoCD Application SHALL carry it as `application`, by the rules and the configured source of the `cluster-topology-source` capability. A pod that resolves none SHALL carry no `application`. The body SHALL NOT report the controller.
-
-#### Scenario: Label before annotation
-
-- **WHEN** the pod's Deployment carries label value `web-prod` and tracking-id `storefront:apps/Deployment:shop/web`
-- **THEN** its `application` is `web-prod` and the pod carries no `owner`
-
-#### Scenario: Same Application as the graph
-
-- **WHEN** a pod ran only on this node, its `kube_pod_info` names its controller, the owners, labels and tracking-ids of its controllers did not change during the window or the one lookback before it, and `/v1/k8s-graph` is asked for it over the same window
-- **THEN** both report the same `application`
-
 ### Requirement: Pod controller behind a node detail's Application
 
 The direct controller of a listed pod SHALL come from the `created_by_kind` and `created_by_name` labels of its `kube_pod_info` series on the node. A ReplicaSet SHALL be replaced by the Deployment that owns it; among several controllers, the smallest `(kind, name)` after that replacement SHALL win. Controllers SHALL be read over the span the pod list covers.
@@ -617,7 +608,7 @@ The direct controller of a listed pod SHALL come from the `created_by_kind` and 
 
 #### Scenario: CronJob-managed pod
 
-- **WHEN** a pod was created by Job `nightly-29`, which has no tracking-id and which CronJob `nightly` controls
+- **WHEN** a pod was created by Job `nightly-29`, which has no Application of its own in the selected source and which CronJob `nightly` controls
 - **THEN** its `application` is that of CronJob `nightly`
 
 #### Scenario: Pod without a controller
@@ -627,19 +618,90 @@ The direct controller of a listed pod SHALL come from the `created_by_kind` and 
 
 ### Requirement: Controller reads of a node detail degrade
 
-A failed controller-label read SHALL leave the annotation to answer for that controller kind only and SHALL be named `application_labels` in `failed_inputs`. When any other controller read fails, no pod SHALL carry `application` and `failed_inputs` SHALL name `controllers`. Neither SHALL change any figure or fail the request.
+Under the label source a failed label family SHALL be named `application_labels` in `failed_inputs`, and only the pods whose Application depends on it SHALL have none. A failed `kube_job_labels` read SHALL also withhold the CronJob's Application from the pods of Jobs. When any other controller read fails, an annotation family under the annotation source included, no pod SHALL carry `application` and `failed_inputs` SHALL name `controllers`. Neither SHALL change any figure or fail the request.
 
 #### Scenario: Label read fails
 
-- **WHEN** only the `kube_deployment_labels` query fails and the Deployment carries tracking-id `storefront:apps/Deployment:shop/web`
-- **THEN** its pods carry `application` `storefront` and `failed_inputs` is `["application_labels"]`
+- **WHEN** only the `kube_deployment_labels` query fails and Deployment `shop/web` carries tracking-id `storefront:apps/Deployment:shop/web`
+- **THEN** its pods carry no `application`, no annotation query is issued, and `failed_inputs` is `["application_labels"]`
 
 #### Scenario: One label family fails
 
 - **WHEN** only the `kube_cronjob_labels` query fails and Deployment `shop/web` carries label value `web-prod`
 - **THEN** its pods carry `application` `web-prod` and `failed_inputs` is `["application_labels"]`
 
+#### Scenario: Job label read fails
+
+- **WHEN** only the `kube_job_labels` query fails, and a pod's Job is controlled by CronJob `nightly`, which carries label value `reports`
+- **THEN** the pod carries no `application`, never `reports`, and `failed_inputs` is `["application_labels"]`
+
+#### Scenario: Annotation read fails
+
+- **WHEN** under the annotation source only the `kube_cronjob_annotations` query fails and Deployment `shop/web` carries tracking-id `storefront:apps/Deployment:shop/web`
+- **THEN** the server returns 200 with every figure, no pod carries `application`, and `failed_inputs` is `["controllers"]`
+
 #### Scenario: Owner read fails
 
 - **WHEN** only the `kube_replicaset_owner` query fails
 - **THEN** the server returns 200 with every figure, no pod carries `application`, and `failed_inputs` is `["controllers"]`
+
+### Requirement: Application of a node detail's pods
+
+Each listed pod that resolves an ArgoCD Application SHALL carry it as `application`, from the selected source, by the rules of the `cluster-topology-source` capability. A pod that resolves none SHALL carry no `application`. The body SHALL NOT report the controller.
+
+#### Scenario: Only the selected source is read
+
+- **WHEN** the pod's Deployment carries label value `web-prod` and tracking-id `storefront:apps/Deployment:shop/web`
+- **THEN** its `application` is `web-prod` under the label source and `storefront` under the annotation source, and the pod carries no `owner`
+
+#### Scenario: Nothing in the selected source
+
+- **WHEN** under the label source the pod's Deployment carries a tracking-id and no instance label
+- **THEN** the pod carries no `application`, and `failed_inputs` names neither `application_labels` nor `controllers`
+
+#### Scenario: Same Application as the graph
+
+- **WHEN** a pod ran only on this node, its `kube_pod_info` names its controller, the owners, labels and tracking-ids of its controllers did not change during the window or the one lookback before it, and `/v1/k8s-graph` is asked for it over the same window
+- **THEN** both report the same `application`
+
+### Requirement: The steps to leave out are read once
+
+One node detail SHALL read which steps to leave out in one query, and every figure read from cAdvisor SHALL leave out the steps it names. A store MAY evaluate that query at an earlier instant than the window's end. The steps SHALL then be read against the window that ends at that instant, and a later step SHALL be left out of every figure read from cAdvisor.
+
+#### Scenario: Window with a scrape gap
+
+- **WHEN** a node's cAdvisor series have no sample for 20 minutes of a 24-hour window
+- **THEN** the body is the one obtained when each query for figures read from cAdvisor determines the steps itself
+
+#### Scenario: Store evaluates a recent window earlier
+
+- **WHEN** a window of 12 steps ends now, the store evaluates it 30 seconds earlier, and the node's first sample is newer than the first step of that earlier window
+- **THEN** that step is left out and no divisor counts it
+
+### Requirement: Figures do not depend on the query for the steps
+
+When the stores' answers do not settle every step, including when the query fails or takes more than a third of the time the request has left, each query for figures read from cAdvisor SHALL determine the steps from the series of the store it reads, with the same rule. That failure SHALL NOT fail the request, omit a figure, or appear in `failed_inputs`. A request whose own deadline passed or whose client left meanwhile SHALL fail as such.
+
+#### Scenario: Query for the steps fails
+
+- **WHEN** only the query for the steps to leave out fails upstream
+- **THEN** the server returns 200 with every figure, and `failed_inputs` is absent
+
+#### Scenario: Query for the steps never answers
+
+- **WHEN** a request has 15 seconds and the store does not answer the query for the steps
+- **THEN** the queries for figures read from cAdvisor start after 5 seconds and the body holds every figure
+
+#### Scenario: Client leaves while the steps are read
+
+- **WHEN** the client disconnects before the steps to leave out are known
+- **THEN** no figure query is started
+
+### Requirement: Figures without a sample in the window are unknown
+
+A step near the window's start can count on samples from before the window. When the store that answers holds no sample inside the window of any series summed for pod usage, pod pressure or container pressure, those figures SHALL be omitted.
+
+#### Scenario: Window begins as scraping stops
+
+- **WHEN** a 2-minute window begins at the last cAdvisor sample before a gap that outlasts the window
+- **THEN** no pod carries a CPU `usage`

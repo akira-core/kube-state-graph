@@ -278,6 +278,7 @@ func stripContainers(body *cytoscape.Body) (stripped int) {
 func TestBuildStorage_PlanIsOutputPreserving(t *testing.T) {
 	cases := map[string]struct {
 		namespaces []string
+		labelOnly  bool // the root names an Application only the label source knows
 		scope      func() (graph.StorageScope, error)
 	}{
 		"claimless pod root": {scope: func() (graph.StorageScope, error) {
@@ -325,45 +326,50 @@ func TestBuildStorage_PlanIsOutputPreserving(t *testing.T) {
 		"application root": {scope: func() (graph.StorageScope, error) {
 			return graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"beta"})
 		}},
-		"application root named by a label over an annotation": {scope: func() (graph.StorageScope, error) {
+		"application root named by a label over an annotation": {labelOnly: true, scope: func() (graph.StorageScope, error) {
 			return graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"redis-label"})
 		}},
-		"application root named by a label alone": {scope: func() (graph.StorageScope, error) {
+		"application root named by a label alone": {labelOnly: true, scope: func() (graph.StorageScope, error) {
 			return graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"api-label"})
 		}},
 	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			scope, err := tc.scope()
-			require.NoError(t, err)
-			sel := promql.Selector{AZ: []string{"zone-a"}, Env: []string{"prod"}, Namespace: tc.namespaces}
-			end := time.Unix(1, 0).UTC()
-
-			fullQ := promqlfake.New(planEstate())
-			full, err := New(fullQ, Options{}, nil, nil).buildStorage(t.Context(), time.Minute, end, sel, fullPlan)
-			require.NoError(t, err)
-			scopedQ := promqlfake.New(planEstate())
-			scoped, err := New(scopedQ, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, end, sel, scope.Roots)
-			require.NoError(t, err)
-
-			fullBody := cytoscape.Serialise(full, graph.ProjectStorage(full, scope))
-			scopedBody := cytoscape.Serialise(scoped, graph.ProjectStorage(scoped, scope))
-			require.NotEmpty(t, scopedBody.Elements.Nodes, "a vacuous body would prove nothing")
-
-			// Positive control: the full read DOES carry containers, so the strip
-			// below is load-bearing and equality after it proves containers are
-			// the only difference.
-			if stripContainers(&fullBody) == 0 {
-				assert.NotEqual(t, "no root", name, "the full read must resolve containers for drawn pods")
+	forEachSource(t, func(t *testing.T, source ApplicationSource) {
+		for name, tc := range cases {
+			if tc.labelOnly && source != ApplicationSourceLabel {
+				continue
 			}
-			assert.JSONEq(t, planBodyJSON(t, fullBody), planBodyJSON(t, scopedBody))
+			t.Run(name, func(t *testing.T) {
+				scope, err := tc.scope()
+				require.NoError(t, err)
+				sel := promql.Selector{AZ: []string{"zone-a"}, Env: []string{"prod"}, Namespace: tc.namespaces}
+				end := time.Unix(1, 0).UTC()
 
-			// And the storage read really is narrower.
-			assert.Empty(t, scopedQ.QueriesFor(promql.QPodContainerInfo))
-			assert.Empty(t, scopedQ.QueriesFor(promql.QServiceInfo))
-			assert.NotEmpty(t, fullQ.QueriesFor(promql.QPodContainerInfo))
-		})
-	}
+				fullQ := promqlfake.New(planEstate())
+				full, err := New(fullQ, Options{ApplicationSource: source}, nil, nil).buildStorage(t.Context(), time.Minute, end, sel, fullPlan)
+				require.NoError(t, err)
+				scopedQ := promqlfake.New(planEstate())
+				scoped, err := New(scopedQ, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, end, sel, scope.Roots)
+				require.NoError(t, err)
+
+				fullBody := cytoscape.Serialise(full, graph.ProjectStorage(full, scope))
+				scopedBody := cytoscape.Serialise(scoped, graph.ProjectStorage(scoped, scope))
+				require.NotEmpty(t, scopedBody.Elements.Nodes, "a vacuous body would prove nothing")
+
+				// Positive control: the full read DOES carry containers, so the strip
+				// below is load-bearing and equality after it proves containers are
+				// the only difference.
+				if stripContainers(&fullBody) == 0 {
+					assert.NotEqual(t, "no root", name, "the full read must resolve containers for drawn pods")
+				}
+				assert.JSONEq(t, planBodyJSON(t, fullBody), planBodyJSON(t, scopedBody))
+
+				// And the storage read really is narrower.
+				assert.Empty(t, scopedQ.QueriesFor(promql.QPodContainerInfo))
+				assert.Empty(t, scopedQ.QueriesFor(promql.QServiceInfo))
+				assert.NotEmpty(t, fullQ.QueriesFor(promql.QPodContainerInfo))
+			})
+		}
+	})
 }
 
 // A pod name is unique per namespace only. The pod read is keyed by

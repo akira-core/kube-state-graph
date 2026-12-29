@@ -85,7 +85,7 @@ func TestPodSeed_ReadsBindingsByReference(t *testing.T) {
 // Spec: "Claimless pod root is still drawn", kept identical to an unrestricted
 // read of the same estate.
 func TestPodSeed_ClaimlessRootMatchesUnrestricted(t *testing.T) {
-	body := assertStorageParity(t, parityFlowless(), parityRoot{kind: graph.StorageRootPod, values: []string{"shop/web-0"}})
+	body := assertStorageParity(t, ApplicationSourceLabel, parityFlowless(), parityRoot{kind: graph.StorageRootPod, values: []string{"shop/web-0"}})
 	assert.True(t, parityHasID(body, "zone-a-prod-c1/uid-w0"))
 }
 

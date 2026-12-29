@@ -97,14 +97,14 @@ func (s *nodeDetailSuite) get(api *httptest.Server) []byte {
 
 func (s *nodeDetailSuite) getEndingAt(api *httptest.Server, end time.Time) []byte {
 	s.T().Helper()
-	return s.getNode(api, ndNode, end)
+	return s.getNode(api, ndNode, end.Add(-ndWindow), end)
 }
 
-func (s *nodeDetailSuite) getNode(api *httptest.Server, node string, end time.Time) []byte {
+func (s *nodeDetailSuite) getNode(api *httptest.Server, node string, start, end time.Time) []byte {
 	s.T().Helper()
 	query := url.Values{
 		"cluster": {"c1"}, "az": {"zone-a"}, "env": {"prod"}, "node": {node},
-		"start": {end.Add(-ndWindow).Format(time.RFC3339)}, "end": {end.Format(time.RFC3339)},
+		"start": {start.Format(time.RFC3339)}, "end": {end.Format(time.RFC3339)},
 	}
 	req, err := http.NewRequestWithContext(s.T().Context(), http.MethodGet, api.URL+"/v1/node-detail?"+query.Encode(), nil)
 	s.Require().NoError(err)
@@ -420,15 +420,30 @@ func (s *nodeDetailSuite) TestPressureAndUsageInDifferentStores() {
 	}
 }
 
+// The first steps of a window that begins as scraping stops count on samples
+// from before it, which is no usage of the window.
+func (s *nodeDetailSuite) TestWindowBeginsAsScrapingStops() {
+	router, _ := s.router()
+	api := s.StartAPIServer(nil, WithNodeDetailQuerier(router))
+	start := ndStart.Add(ndGapFrom)
+	var body nodedetail.Body
+	s.Require().NoError(json.Unmarshal(s.getNode(api, ndNode, start, start.Add(2*time.Minute)), &body))
+	s.Require().NotEmpty(body.Pods)
+	for _, p := range body.Pods {
+		s.Nil(p.CPU.Usage, p.Name)
+	}
+}
+
 // Two stores hold the same node for different parts of the window. Each query is
 // answered by one of them, so a pod's sum must be divided by the steps of the
 // store that summed it, and a store too young to have a step must not answer
 // for the one that has them all.
 func (s *nodeDetailSuite) TestStoresWithUnequalHistory() {
 	const node = "worker-2"
-	s.ingestCopy(node, "full", ndWindow+ndPre, true)
-	s.ingestCopy(node, "no-pod-pressure", 2*time.Hour, false)
-	s.ingestCopy(node, "new", 3*time.Minute, true)
+	s.ingestCopy(node, "full", ndWindow+ndPre, true, true)
+	s.ingestCopy(node, "root-only", ndWindow+ndPre, false, false)
+	s.ingestCopy(node, "no-pod-pressure", 2*time.Hour, true, false)
+	s.ingestCopy(node, "new", 3*time.Minute, true, true)
 
 	var requests atomic.Int64
 	decode := func(copies ...string) (body nodedetail.Body) {
@@ -442,7 +457,7 @@ func (s *nodeDetailSuite) TestStoresWithUnequalHistory() {
 			backends = append(backends, promql.NewBackend(strconv.Itoa(i), s.store(&requests, `{copy="`+c+`"}`), families, nil, "", ""))
 		}
 		api := s.StartAPIServer(nil, WithNodeDetailQuerier(s.routerOver(backends...)))
-		s.Require().NoError(json.Unmarshal(s.getNode(api, node, ndEnd), &body))
+		s.Require().NoError(json.Unmarshal(s.getNode(api, node, ndStart, ndEnd), &body))
 		return body
 	}
 
@@ -452,6 +467,12 @@ func (s *nodeDetailSuite) TestStoresWithUnequalHistory() {
 	s.figure(0.25, full.Pods[0].CPU.PSI.Waiting, "waiting")
 	s.figure(0.25, full.Pods[0].CPU.PSI.WaitingUnderPressure, "waiting under pressure")
 	s.Equal(full, decode("new", "full"), "a store with less than one lookback answers nothing")
+
+	rootFirst := decode("root-only", "full")
+	s.Require().Len(rootFirst.Pods, 1)
+	s.Require().NotNil(full.Pods[0].Memory.Usage)
+	s.Equal(full.Pods[0].CPU.Usage, rootFirst.Pods[0].CPU.Usage, "a store without pod usage answers no pod usage")
+	s.Equal(full.Pods[0].Memory.Usage, rootFirst.Pods[0].Memory.Usage)
 
 	mixed := decode("no-pod-pressure", "full")
 	s.Require().Len(mixed.Pods, 1)
@@ -466,7 +487,7 @@ func (s *nodeDetailSuite) TestStoresWithUnequalHistory() {
 // ingestCopy writes the last history of a node as one store holds it: a pod
 // that used one core throughout and waited half the time in the first half of
 // the window, on a node that waited a fifth of the time.
-func (s *nodeDetailSuite) ingestCopy(node, name string, history time.Duration, podPressure bool) {
+func (s *nodeDetailSuite) ingestCopy(node, name string, history time.Duration, podUsage, podPressure bool) {
 	s.T().Helper()
 	var out strings.Builder
 	counters := map[string]float64{}
@@ -484,7 +505,10 @@ func (s *nodeDetailSuite) ingestCopy(node, name string, history time.Duration, p
 	for o := scrape - ndPre; o <= ndWindow; o += scrape {
 		sample("kube_pod_info", pod+`,uid="web-0"`, 1, o)
 		count("container_cpu_usage_seconds_total", `,id="/"`, 1.5, o)
-		count("container_cpu_usage_seconds_total", pod+`,container="app",image="i"`, 1, o)
+		if podUsage {
+			count("container_cpu_usage_seconds_total", pod+`,container="app",image="i"`, 1, o)
+			sample("container_memory_working_set_bytes", pod+`,container="app",image="i"`, 1e8, o)
+		}
 		waiting := 0.0
 		if o > 0 && o <= ndWindow/2 {
 			waiting = 0.5

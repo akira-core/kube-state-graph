@@ -77,3 +77,14 @@ func testTallySeries_CountsApplicationSeedBindings(t *testing.T, source Applicat
 	// bindings: the recovered pod's (web-0) + by claim (web-0, db-0).
 	assert.Equal(t, 3, raw[string(promql.QPVCBindings)])
 }
+
+// A family read as an aggregation is tallied by the rows it returned.
+func TestTallySeries_CountsAnAggregatedFamilyByItsRows(t *testing.T) {
+	row := func(createdBy string) *model.Sample {
+		return planKSM("namespace", "shop", "pod", "web-0", "uid", "u-web", "node", "worker-1", "created_by_name", createdBy)
+	}
+	fx := map[promql.Query]model.Vector{promql.QPodInfo: {row("web-1"), row("web-2")}}
+	tp, err := readTopology(t.Context(), promqlfake.New(fx), time.Minute, time.Unix(1, 0).UTC(), Options{}, promql.Selector{}, fullPlan)
+	require.NoError(t, err)
+	assert.Equal(t, 1, tp.RawSeriesCount[string(promql.QPodInfo)])
+}

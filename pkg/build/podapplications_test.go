@@ -752,3 +752,21 @@ func TestResolvePodApplications_SourceReachesTheReads(t *testing.T) {
 		assert.Empty(t, q.QueriesFor(promql.Query(familyName(source.other(), "deployment"))), "source %q", source)
 	}
 }
+
+// A controller marked only in the other source leaves its pods out.
+func TestResolvePodApplications_NoFallback(t *testing.T) {
+	forEachSource(t, func(t *testing.T, source ApplicationSource) {
+		fx := fakeEstate(podAppFixture())
+		require.NotEmpty(t, fx[appQuery(source.other(), "Deployment")])
+		delete(fx, appQuery(source, "Deployment"))
+		q := promqlfake.New(fx)
+		req := batchAppRequest("web-abc", "db-0")
+		req.At, req.ApplicationSource = podAppAt, source
+		got, err := ResolvePodApplications(t.Context(), q, req)
+		require.NoError(t, err)
+		assert.Equal(t, map[promql.NamePair]string{{Namespace: "shop", Name: "db-0"}: bySource("db-app")[source]}, got)
+		for _, f := range source.other().families().all() {
+			assert.Empty(t, q.QueriesFor(f.query), string(f.query))
+		}
+	})
+}

@@ -71,7 +71,7 @@ func TestNodeSeed_RescheduledPodFollowsItsNewestIncarnation(t *testing.T) {
 		planKSM("namespace", "shop", "persistentvolumeclaim", "db-data", "volumename", "pvc-db"),
 		planKSM("namespace", "shop", "persistentvolumeclaim", "stay-data", "volumename", "pvc-stay"))
 
-	body := assertStorageParity(t, fx, parityRoot{kind: graph.StorageRootNode, values: []string{"worker-1"}})
+	body := assertStorageParity(t, ApplicationSourceLabel, fx, parityRoot{kind: graph.StorageRootNode, values: []string{"worker-1"}})
 	assert.False(t, parityHasID(body, "zone-a-prod-c1/uid-old"))
 	assert.False(t, parityHasID(body, "zone-a-prod-c1/uid-new"), "db-0's newest incarnation is on worker-2")
 

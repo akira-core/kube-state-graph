@@ -589,7 +589,7 @@ func TestONTAPNodeSeed_TouchedAggregateAnotherControllerOwnsContributesNoClaim(t
 		{"trident_pvc_redis", "ontap-prod", "ontap-b", "aggr9", "svm_platform", 90},
 		{"owned_by_a", "ontap-prod", "ontap-a", "aggr9", "svm_platform", 1},
 	}))
-	body := assertStorageParity(t, fx, parityRoot{kind: graph.StorageRootONTAPNode, values: []string{"ontap-b"}})
+	body := assertStorageParity(t, ApplicationSourceLabel, fx, parityRoot{kind: graph.StorageRootONTAPNode, values: []string{"ontap-b"}})
 	assert.True(t, parityHasID(body, "zone-a-prod-c1/uid-o0"), "aggr1 is owned by ontap-b, so its claim is tracked")
 	assert.False(t, parityHasID(body, "zone-a-prod-c1/uid-r0"), "aggr9's vote is ontap-a, so its claim is not a candidate")
 
