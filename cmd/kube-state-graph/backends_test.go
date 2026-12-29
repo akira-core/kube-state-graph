@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,6 +178,32 @@ func TestBuildRouter_ImplicitBackendRoutesEveryFamily(t *testing.T) {
 		sel := r.Table().Select(f, []string{"zone-a"})
 		require.Len(t, sel, 1, "family %q must have exactly one destination", f)
 		assert.Equal(t, config.DefaultBackendName, sel[0].Name())
+	}
+}
+
+// The configured number of retries reaches the store's guard and the startup log.
+func TestBuildRouter_MaxRetries(t *testing.T) {
+	var requests atomic.Int64
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer store.Close()
+
+	for retries, want := range map[int]int64{0: 1, 1: 2} {
+		cfg := config.Defaults()
+		cfg.PromURL = store.URL
+		cfg.UpstreamMaxRetries = retries
+		var buf bytes.Buffer
+		r, _, err := buildRouter(cfg, nil, capturingLogger(&buf), noEnv)
+		require.NoError(t, err)
+
+		requests.Store(0)
+		_, err = r.Instant(t.Context(), string(promql.QPodInfo), "kube_pod_info", time.Now())
+		require.Error(t, err)
+		assert.True(t, promql.IsTooManyRequests(err))
+		assert.Equal(t, want, requests.Load())
+		assert.Contains(t, buf.String(), fmt.Sprintf(`"max_retries":%d`, retries))
 	}
 }
 

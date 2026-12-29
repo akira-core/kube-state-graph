@@ -95,7 +95,7 @@ func startPressureLegs(g *errgroup.Group, gctx context.Context, q NodeUsageQueri
 	reads.requested = true
 	for i, query := range nodePressureLegs {
 		g.Go(func() error {
-			reads.mats[i], reads.errs[i] = q.QueryRange(gctx, usageRangeQuery(req, p, query))
+			reads.mats[i], reads.errs[i] = q.QueryRange(promql.OptionalRead(gctx), usageRangeQuery(req, p, query))
 			if reads.errs[i] != nil {
 				reads.mats[i] = nil
 			}

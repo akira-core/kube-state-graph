@@ -49,17 +49,17 @@ func (m *Metrics) SetClustersObserved(n int) {
 }
 
 // SetBackends records the live routing table's backends. It sets the backend
-// gauge and pre-creates each backend's failure counter at zero, so a healthy
-// backend is a visible zero series rather than an absent one — a counter that
-// materialises only on the first failure is a dashboard trap.
+// gauge and pre-creates each backend's failure and retry counters at zero, so
+// a healthy backend is a visible zero series rather than an absent one — a
+// counter that materialises only on the first failure is a dashboard trap.
 //
 // Satisfies pkg/promql.RouterMetrics — the OPTIONAL upgrade over
 // pkg/promql.Metrics, so an embedder supplying only the two required methods
 // keeps working unchanged.
 //
-// The per-backend limiter series follow the table too: the in-flight gauge
-// and slot-wait histogram of every backend the new table no longer names are
-// deleted. They are deleted rather than Reset: a reset would zero a KEPT
+// The per-backend limiter series follow the table too: the in-flight gauge,
+// slot-wait histogram and retry counter of every backend the new table no
+// longer names are deleted. They are deleted rather than Reset: a reset would zero a KEPT
 // backend's in-flight count while its queries are still running, and their
 // decrements would then drive it negative.
 func (m *Metrics) SetBackends(names []string) {
@@ -75,10 +75,14 @@ func (m *Metrics) SetBackends(names []string) {
 	}
 	m.liveMu.Lock()
 	defer m.liveMu.Unlock()
+	for n := range live {
+		m.UpstreamRetries.WithLabelValues(n)
+	}
 	for n := range m.liveBackends {
 		if _, kept := live[n]; !kept {
 			m.UpstreamInflight.DeleteLabelValues(n)
 			m.UpstreamSlotWait.DeleteLabelValues(n)
+			m.UpstreamRetries.DeleteLabelValues(n)
 		}
 	}
 	m.liveBackends = live
@@ -131,6 +135,16 @@ func (m *Metrics) ObserveSlotWait(backend string, seconds float64) {
 	defer m.liveMu.RUnlock()
 	if m.observesBackend(backend) {
 		m.UpstreamSlotWait.WithLabelValues(backend).Observe(seconds)
+	}
+}
+
+// IncUpstreamRetry counts a query sent again after a 429. Satisfies
+// pkg/promql.RetryMetrics. A removed backend is ignored, as in AddInflight.
+func (m *Metrics) IncUpstreamRetry(backend string) {
+	m.liveMu.RLock()
+	defer m.liveMu.RUnlock()
+	if m.observesBackend(backend) {
+		m.UpstreamRetries.WithLabelValues(backend).Inc()
 	}
 }
 

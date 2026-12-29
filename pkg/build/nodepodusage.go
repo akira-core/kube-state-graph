@@ -312,7 +312,7 @@ func startApplicationWave(g *errgroup.Group, gctx context.Context, req NodePodUs
 	}
 	pairs = promql.SortedNamePairs(pairs)
 	g.Go(func() error {
-		reads.apps, reads.appsErr = resolveNodeApplications(gctx, req, p, pairs)
+		reads.apps, reads.appsErr = resolveNodeApplications(promql.OptionalRead(gctx), req, p, pairs)
 		return nil
 	})
 }

@@ -13,6 +13,7 @@ import (
 // would silently no-op every limiter and cache observation.
 var (
 	_ promql.LimiterMetrics        = (*observability.Metrics)(nil)
+	_ promql.RetryMetrics          = (*observability.Metrics)(nil)
 	_ promql.CacheMetrics          = (*observability.Metrics)(nil)
 	_ promql.CacheOversizedMetrics = (*observability.Metrics)(nil)
 )
@@ -21,6 +22,7 @@ func TestMetrics_LimitAndCacheMetricNamesExposed(t *testing.T) {
 	m := observability.NewMetrics()
 	m.AddInflight("zone-a", 1)
 	m.ObserveSlotWait("zone-a", 0.2)
+	m.IncUpstreamRetry("zone-a")
 	m.IncCacheHit()
 	m.IncCacheMiss()
 	m.IncCacheMiss()
@@ -32,6 +34,7 @@ func TestMetrics_LimitAndCacheMetricNamesExposed(t *testing.T) {
 
 	assert.Contains(t, body, `kube_state_graph_upstream_inflight{backend="zone-a"} 1`)
 	assert.Contains(t, body, `kube_state_graph_upstream_slot_wait_seconds_count{backend="zone-a"} 1`)
+	assert.Contains(t, body, `kube_state_graph_upstream_retries_total{backend="zone-a"} 1`)
 	assert.Contains(t, body, "kube_state_graph_query_cache_hits_total 1")
 	assert.Contains(t, body, "kube_state_graph_query_cache_misses_total 2")
 	assert.Contains(t, body, "kube_state_graph_query_cache_coalesced_total 1")

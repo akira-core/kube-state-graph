@@ -46,7 +46,7 @@ type Options struct {
 	// carry it: change the cache namespace when you change it.
 	ApplicationSource build.ApplicationSource
 
-	// The four knobs below follow one convention: zero ⇒ the exported default
+	// The knobs below follow one convention: zero ⇒ the exported default
 	// (so an embedder writing no option gets what the server runs with),
 	// negative ⇒ disabled, positive ⇒ that value.
 
@@ -66,6 +66,15 @@ type Options struct {
 	// cache, as a negative QueryCacheMaxSeries does. Ignored for a
 	// *promql.Router.
 	QueryCacheTTL time.Duration
+	// MaxRetries bounds how often one query is sent again after the store
+	// answered 429 Too Many Requests, when New is handed a plain Querier. A
+	// retry is only sent while ctx leaves more time than the rejected attempt
+	// took plus the pause before it, so a ctx without a deadline allows them
+	// all; the retries of a read a build can do without take at most a third
+	// of the time left. Default
+	// promql.DefaultMaxRetries. Ignored for a *promql.Router
+	// (promql.WithMaxRetries).
+	MaxRetries int
 }
 
 // Engine wraps a build.Builder and exposes the build → project → serialise
@@ -93,7 +102,8 @@ type Engine struct {
 // *promql.Client built from a VictoriaMetrics URL, or any Querier).
 //
 // A plain Querier is wrapped in promql.Guard — a per-store concurrency limit
-// and query-result cache, ON by default (see Options). A promql.QuerierSource
+// and query-result cache, and retries of rejected queries, ON by default (see
+// Options). A promql.QuerierSource
 // (a *promql.Router) is used as-is: it already guards each of its stores, and
 // wrapping it would hide the zone routing the builder type-asserts for.
 func New(q promql.Querier, opts Options) *Engine {
@@ -115,6 +125,7 @@ func New(q promql.Querier, opts Options) *Engine {
 		bq = promql.Guard(q,
 			promql.WithMaxConcurrency(resolveInt(opts.MaxConcurrency, promql.DefaultMaxConcurrency)),
 			promql.WithQueryCache(cacheSeries, opts.QueryCacheTTL),
+			promql.WithMaxRetries(resolveInt(opts.MaxRetries, promql.DefaultMaxRetries)),
 			promql.WithGuardMetrics(m),
 		)
 	}

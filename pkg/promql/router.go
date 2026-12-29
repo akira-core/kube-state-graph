@@ -114,10 +114,11 @@ var (
 // NewRouter constructs a Router serving table t. factory may be nil, in which
 // case DefaultClientFactory(m) is used.
 //
-// Every store the table names is fronted by a concurrency limit and a shared
-// query-result cache. With no opts both are ON at DefaultMaxConcurrency and
-// DefaultQueryCacheMaxSeries / DefaultQueryCacheTTL; WithMaxConcurrency(0) and
-// WithQueryCache(0, 0) disable them.
+// Every store the table names is fronted by a concurrency limit, a shared
+// query-result cache and retries of rejected queries. With no opts all are ON
+// at DefaultMaxConcurrency, DefaultQueryCacheMaxSeries / DefaultQueryCacheTTL
+// and DefaultMaxRetries; WithMaxConcurrency(0), WithQueryCache(0, 0) and
+// WithMaxRetries(0) disable them.
 func NewRouter(t *Table, m Metrics, factory ClientFactory, opts ...RouterOption) (*Router, error) {
 	if t == nil || t.Len() == 0 {
 		return nil, fmt.Errorf("router: nil or empty routing table")
@@ -227,7 +228,7 @@ func (r *Router) buildState(t *Table, prev *routerState) (*routerState, error) {
 		// A store's guard is created with its client and carried with it
 		// across reloads, so its in-flight bound and cache identity persist.
 		r.nextStore++
-		q = newGuard(q, r.nextStore, r.guard.maxConcurrency, r.cache, r.metrics)
+		q = newGuard(q, r.nextStore, r.guard, r.cache, r.metrics)
 		st.byKey[key] = q
 		st.clients[b.Name()] = q
 	}

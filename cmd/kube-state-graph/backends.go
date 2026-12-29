@@ -31,12 +31,14 @@ func buildRouter(cfg config.Config, m promql.Metrics, logger *slog.Logger, looku
 		promql.DefaultClientFactory(m, promql.WithMaxResponseBytes(cfg.UpstreamMaxResponseBytes)),
 		promql.WithMaxConcurrency(cfg.UpstreamMaxConcurrency),
 		promql.WithQueryCache(cfg.QueryCacheMaxSeries, cfg.QueryCacheTTL),
+		promql.WithMaxRetries(cfg.UpstreamMaxRetries),
 	)
 	if err != nil {
 		return nil, nil, err
 	}
 	logger.Info("upstream load controls",
 		"max_concurrency_per_store", cfg.UpstreamMaxConcurrency,
+		"max_retries", cfg.UpstreamMaxRetries,
 		"max_response_bytes", cfg.UpstreamMaxResponseBytes,
 		"query_cache_max_series", cfg.QueryCacheMaxSeries,
 		"query_cache_ttl", cfg.QueryCacheTTL,

@@ -21,6 +21,9 @@ const (
 	DefaultQueryCacheMaxSeries = 100000
 	// DefaultQueryCacheTTL is how long a cached result may be served.
 	DefaultQueryCacheTTL = 60 * time.Second
+	// DefaultMaxRetries is how often one query is sent again after its store
+	// answered 429 Too Many Requests.
+	DefaultMaxRetries = 2
 )
 
 // CacheMetrics is the OPTIONAL upgrade interface a Metrics implementation may
