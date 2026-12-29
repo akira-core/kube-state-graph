@@ -39,7 +39,21 @@ unless on (az, env, cluster, namespace, deployment)
   kube_deployment_labels{label_app_kubernetes_io_instance!=""}
 ```
 
-Then list the DaemonSets, ReplicaSets, Jobs, Services and claims whose two names differ, with the first query of the [next entry](#breaking--a-pods-application-comes-from-its-controllers-instance-label-first) and the same replacements. If either lists objects whose annotation is the right one, set `KSG_APPLICATION_SOURCE=annotation` (in Go, `build.ApplicationSourceAnnotation`). No setting restores label with a fallback to the annotation. Rollback is pinning the previous version.
+Then list the DaemonSets, ReplicaSets, Jobs, Services and claims whose two names differ, with the first query of [the entry on the instance label](#breaking--a-pods-application-comes-from-its-controllers-instance-label-first) and the same replacements. If either lists objects whose annotation is the right one, set `KSG_APPLICATION_SOURCE=annotation` (in Go, `build.ApplicationSourceAnnotation`). No setting restores label with a fallback to the annotation. Rollback is pinning the previous version.
+
+---
+
+# NOT breaking — queries rejected with `429` are sent again
+
+*Change: `retry-rejected-queries`.*
+
+**What changed.** An upstream query that the store answers with `429 Too Many Requests` is sent again, at most twice, after a random pause of 0.5–1 s and then 1–2 s. Before, it failed at once. No other failure is retried. A retry is sent only while the request's deadline leaves more time than the rejected attempt took plus the pause, and the retries of a read the request can do without take at most a third of the time left. Graph bodies do not change for the same upstream answers.
+
+**Who is affected.** Anyone whose store rejects queries: a request can now succeed or carry data it lacked before, and can take longer to fail. An embedder whose context has no deadline waits for up to three queue times of a permanently full store instead of one. A filtered graph reads the service graph only after the topology, so with a rejected optional query such a build can now time out when its later required reads need more than about two thirds of the deadline. `kube_state_graph_upstream_query_failures_total` still counts every rejected attempt, also when a later one succeeds.
+
+**New.** `--upstream-max-retries` / `KSG_UPSTREAM_MAX_RETRIES`, `kube_state_graph_upstream_retries_total{backend}`, `kubegraph.Options.MaxRetries`, and in `promql`: `WithMaxRetries`, `DefaultMaxRetries`, `IsTooManyRequests`, `OptionalRead` and the optional metrics interface `RetryMetrics`.
+
+**Rollback.** `--upstream-max-retries=0`, `promql.WithMaxRetries(0)`, or `kubegraph.Options{MaxRetries: -1}`.
 
 ---
 
@@ -546,7 +560,7 @@ for an embedder of `pkg/kubegraph` / `pkg/promql` alike:
 - **Per-store concurrency limit** (`--upstream-max-concurrency=32`). Excess
   queries queue in the server instead of overflowing VictoriaMetrics' own
   search queue. An overloaded upstream now surfaces as `504 timeout` more
-  often and as `502 upstream` (a VictoriaMetrics `503`) less often.
+  often and as `502 upstream` (a VictoriaMetrics `429`, or `503` before 2024) less often.
 
 **Restoring the previous behaviour.** Operators:
 `--end-align=0 --query-cache-max-series=0 --upstream-max-concurrency=0`

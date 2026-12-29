@@ -456,7 +456,7 @@ func TestGuard_SlotWaitMetricsAndContext(t *testing.T) {
 		sawWait.Store(int64(slotWaitFrom(ctx)))
 		return nil, nil
 	})
-	g := newGuard(inner, 1, 4, nil, m)
+	g := newGuard(inner, 1, guardConfig{maxConcurrency: 4}, nil, m)
 	_, err := g.instant(t.Context(), "zone-a", string(QPodInfo), "q", ts0)
 	require.NoError(t, err)
 	assert.Equal(t, 1, m.waits["zone-a"])

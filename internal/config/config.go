@@ -116,6 +116,10 @@ type Config struct {
 	// KSG_UPSTREAM_MAX_CONCURRENCY). A query finding its store saturated
 	// waits for a slot until its build deadline. 0 disables the bound.
 	UpstreamMaxConcurrency int
+	// UpstreamMaxRetries bounds how often one upstream query is sent again
+	// after its store answered 429 (--upstream-max-retries /
+	// KSG_UPSTREAM_MAX_RETRIES). 0 disables the retries.
+	UpstreamMaxRetries int
 	// UpstreamMaxResponseBytes bounds every upstream response body
 	// (--upstream-max-response-bytes / KSG_UPSTREAM_MAX_RESPONSE_BYTES). A
 	// larger answer fails its query like any upstream error. 0 disables the
@@ -189,6 +193,7 @@ func Defaults() Config {
 		// The library's exported defaults, so the server and an embedder that
 		// writes no option run with identical limits.
 		UpstreamMaxConcurrency:   promql.DefaultMaxConcurrency,
+		UpstreamMaxRetries:       promql.DefaultMaxRetries,
 		UpstreamMaxResponseBytes: promql.DefaultMaxResponseBytes,
 		QueryCacheMaxSeries:      promql.DefaultQueryCacheMaxSeries,
 		QueryCacheTTL:            promql.DefaultQueryCacheTTL,
@@ -223,6 +228,7 @@ func Parse(args []string, lookup LookupEnvFunc) (Config, error) {
 	fs.Var(&volumeKeyRewriteFlag{dst: &cfg.NetAppVolumeKeyRewrite}, "netapp-volume-key-rewrite", "Ordered `<regex>=<replacement>` rule deriving the Harvest match token from a PVC's bound PV name. Repeat for several rules, applied in order. Unset uses `-=_`. Splits on the first `=`; write \\x3d for a literal one.")
 	fs.IntVar(&cfg.NetAppQoSScopeBatchBytes, "netapp-qos-scope-batch-bytes", cfg.NetAppQoSScopeBatchBytes, "Byte budget for one data-derived alternation: a scoped QoS query's `volume`, a storage-graph pod/node/controller-name read's scope, an application recovery's tracking-id or owner-name alternation, or a storage-rooted volume_labels read's aggregate / cluster / token set. A larger set is split across several queries; a literal alternation is also split at 100 values, independently of this budget.")
 	fs.IntVar(&cfg.UpstreamMaxConcurrency, "upstream-max-concurrency", cfg.UpstreamMaxConcurrency, "Maximum upstream queries in flight to each backend store, shared by every request. Excess queries wait until their build deadline. 0 disables the bound.")
+	fs.IntVar(&cfg.UpstreamMaxRetries, "upstream-max-retries", cfg.UpstreamMaxRetries, "Maximum times one upstream query is sent again after its store answered 429 Too Many Requests. A retry is only sent while the build deadline leaves more time than the rejected attempt took plus the pause before the retry, and the retries of a read the request can do without take at most a third of the time left. 0 disables the retries.")
 	fs.Int64Var(&cfg.UpstreamMaxResponseBytes, "upstream-max-response-bytes", cfg.UpstreamMaxResponseBytes, "Maximum size of one upstream response body; a larger answer fails its query like any upstream error. 0 disables the bound.")
 	fs.IntVar(&cfg.QueryCacheMaxSeries, "query-cache-max-series", cfg.QueryCacheMaxSeries, "Total series the in-process upstream query-result cache may hold (least-recently-used eviction). 0 disables the cache.")
 	fs.DurationVar(&cfg.QueryCacheTTL, "query-cache-ttl", cfg.QueryCacheTTL, "How long a cached upstream query result may be served.")
@@ -330,6 +336,9 @@ func applyEnv(cfg *Config, lookup LookupEnvFunc) error {
 	if err := getInt("KSG_UPSTREAM_MAX_CONCURRENCY", &cfg.UpstreamMaxConcurrency); err != nil {
 		return err
 	}
+	if err := getInt("KSG_UPSTREAM_MAX_RETRIES", &cfg.UpstreamMaxRetries); err != nil {
+		return err
+	}
 	if err := getInt64("KSG_UPSTREAM_MAX_RESPONSE_BYTES", &cfg.UpstreamMaxResponseBytes); err != nil {
 		return err
 	}
@@ -398,6 +407,9 @@ func (c Config) Validate() error {
 	}
 	if c.UpstreamMaxConcurrency < 0 {
 		return errors.New("upstream-max-concurrency must not be negative (0 disables the bound)")
+	}
+	if c.UpstreamMaxRetries < 0 {
+		return errors.New("upstream-max-retries must not be negative (0 disables the retries)")
 	}
 	if c.UpstreamMaxResponseBytes < 0 {
 		return errors.New("upstream-max-response-bytes must not be negative (0 disables the bound)")

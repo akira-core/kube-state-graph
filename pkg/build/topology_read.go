@@ -235,7 +235,7 @@ func readTopology(
 	// kubelet, and the accumulating-cardinality kube-state-metrics families.
 	fetchOptional := func(name promql.Query, dst *model.Vector) func() error {
 		return fetchOptionalVia(name, dst, func() (model.Vector, error) {
-			return q.Instant(ctx, string(name), promql.Render(name, window, keys, sel), end)
+			return q.Instant(promql.OptionalRead(ctx), string(name), promql.Render(name, window, keys, sel), end)
 		})
 	}
 
@@ -251,6 +251,7 @@ func readTopology(
 	fetchAlerts := func(dst *model.Vector) func() error {
 		name := promql.QAlerts
 		return fetchOptionalVia(name, dst, func() (model.Vector, error) {
+			ctx := promql.OptionalRead(ctx)
 			out, qerr := q.Instant(ctx, string(name), promql.Render(name, window, keys, sel), end)
 			if qerr == nil || !promql.IsBadQuery(qerr) || optionalQueryFatal(callerCtx, qerr) != nil {
 				return out, qerr

@@ -116,7 +116,7 @@ func readNodeDetailApps(
 	)
 	issue := func(reads []nameRead) (err error) {
 		defer recoverScopedPanic(ctx, reads[0].query, &err)
-		return issueNameReads(ctx, q, p.window+p.lookback, req.End, opts, sel, &v, &mu, reads)
+		return issueNameReads(promql.OptionalRead(ctx), q, p.window+p.lookback, req.End, opts, sel, &v, &mu, reads)
 	}
 	for _, stage := range []func() []nameRead{
 		func() []nameRead { return ctrl.firstStage(&v, v.PodOwner) },

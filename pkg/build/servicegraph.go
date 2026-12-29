@@ -127,7 +127,7 @@ func fetchServiceGraph(ctx context.Context, q promql.Querier, window time.Durati
 		return err // only the total query's error fails the group
 	})
 	g.Go(func() error {
-		vec, err := q.Instant(gctx,
+		vec, err := q.Instant(promql.OptionalRead(gctx),
 			string(promql.QServiceGraphFailedTotal),
 			promql.Render(promql.QServiceGraphFailedTotal, window, promql.LabelKeys{}, promql.Selector{}),
 			end,
@@ -136,7 +136,7 @@ func fetchServiceGraph(ctx context.Context, q promql.Querier, window time.Durati
 		return optionalQueryFatal(ctx, err) // non-fatal except on caller cancellation
 	})
 	g.Go(func() error {
-		vec, err := q.Instant(gctx,
+		vec, err := q.Instant(promql.OptionalRead(gctx),
 			string(promql.QServiceGraphServerSecondsBucket),
 			promql.Render(promql.QServiceGraphServerSecondsBucket, window, promql.LabelKeys{}, promql.Selector{}),
 			end,

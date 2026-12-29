@@ -40,6 +40,7 @@ type Metrics struct {
 	// established self-metric gains a label.
 	UpstreamInflight  *prometheus.GaugeVec
 	UpstreamSlotWait  *prometheus.HistogramVec
+	UpstreamRetries   *prometheus.CounterVec
 	QueryCacheHits    prometheus.Counter
 	QueryCacheMisses  prometheus.Counter
 	QueryCacheShared  prometheus.Counter
@@ -139,6 +140,10 @@ func NewMetrics() *Metrics {
 			Help:    "Time an upstream query waited for its backend store's concurrency slot.",
 			Buckets: []float64{0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
 		}, []string{"backend"}),
+		UpstreamRetries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "kube_state_graph_upstream_retries_total",
+			Help: "Upstream PromQL queries sent again after the store answered 429 Too Many Requests, by the backend they were routed through.",
+		}, []string{"backend"}),
 		QueryCacheHits: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "kube_state_graph_query_cache_hits_total",
 			Help: "Upstream queries answered from the in-process query-result cache.",
@@ -191,6 +196,7 @@ func NewMetrics() *Metrics {
 		m.BackendQueryFailed,
 		m.UpstreamInflight,
 		m.UpstreamSlotWait,
+		m.UpstreamRetries,
 		m.QueryCacheHits,
 		m.QueryCacheMisses,
 		m.QueryCacheShared,

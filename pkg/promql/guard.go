@@ -33,16 +33,17 @@ type noopLimiterMetrics struct{}
 func (noopLimiterMetrics) AddInflight(string, int)         {}
 func (noopLimiterMetrics) ObserveSlotWait(string, float64) {}
 
-// RouterOption configures the concurrency limit and query-result cache a
-// Router (or Guard) applies to each backend store. With no option the defaults
-// apply: DefaultMaxConcurrency and a DefaultQueryCacheMaxSeries /
-// DefaultQueryCacheTTL cache.
+// RouterOption configures the concurrency limit, the query-result cache and the
+// retries a Router (or Guard) applies to each backend store. With no option the
+// defaults apply: DefaultMaxConcurrency, a DefaultQueryCacheMaxSeries /
+// DefaultQueryCacheTTL cache and DefaultMaxRetries.
 type RouterOption func(*guardConfig)
 
 type guardConfig struct {
 	maxConcurrency int
 	cacheMaxSeries int
 	cacheTTL       time.Duration
+	maxRetries     int
 	metrics        Metrics
 	now            func() time.Time
 }
@@ -52,6 +53,7 @@ func newGuardConfig(opts []RouterOption) guardConfig {
 		maxConcurrency: DefaultMaxConcurrency,
 		cacheMaxSeries: DefaultQueryCacheMaxSeries,
 		cacheTTL:       DefaultQueryCacheTTL,
+		maxRetries:     DefaultMaxRetries,
 	}
 	for _, o := range opts {
 		if o != nil {
@@ -80,7 +82,7 @@ func WithQueryCache(maxSeries int, ttl time.Duration) RouterOption {
 	}
 }
 
-// WithGuardMetrics supplies the recorder Guard reports limiter and cache
+// WithGuardMetrics supplies the recorder Guard reports limiter, cache and retry
 // observations to. A Router ignores it — it reports to the Metrics passed to
 // NewRouter.
 func WithGuardMetrics(m Metrics) RouterOption {
@@ -93,11 +95,13 @@ func withClock(now func() time.Time) RouterOption {
 }
 
 // guard fronts ONE backend store: query-result cache, then miss coalescing,
-// then the store's concurrency slot, then the real client. It is shared by
-// every routing-table backend naming the same store and survives a reload that
-// keeps the store, so the bound is per store and process-wide.
+// then the store's concurrency slot, then the real client. A caller whose
+// query the store rejects with a 429 goes through all of it again (see
+// withRetries). It is shared by every routing-table backend naming the same
+// store and survives a reload that keeps the store, so the bound is per store
+// and process-wide.
 //
-// Probe-family queries bypass all three: readiness and retention must observe
+// Probe-family queries bypass all of it: readiness and retention must observe
 // the live upstream, and must never queue behind builds.
 type guard struct {
 	inner   Querier
@@ -106,6 +110,9 @@ type guard struct {
 	cache   *queryCache         // shared across stores; nil ⇒ disabled
 	limiter LimiterMetrics
 	cm      CacheMetrics
+	retries RetryMetrics
+
+	maxRetries int // per query; 0 ⇒ a rejected query fails
 
 	// mu guards flights and every mutable field of each flight in it.
 	mu      sync.Mutex
@@ -114,27 +121,34 @@ type guard struct {
 
 var _ Querier = (*guard)(nil)
 
-func newGuard(inner Querier, store uint64, maxConcurrency int, cache *queryCache, m Metrics) *guard {
+func newGuard(inner Querier, store uint64, cfg guardConfig, cache *queryCache, m Metrics) *guard {
 	g := &guard{
 		inner:   inner,
 		store:   store,
 		cache:   cache,
 		limiter: limiterMetricsOf(m),
 		cm:      cacheMetricsOf(m),
+		retries: retryMetricsOf(m),
+
+		maxRetries: cfg.maxRetries,
 	}
-	if maxConcurrency > 0 {
-		g.sem = semaphore.NewWeighted(int64(maxConcurrency))
+	if _, guarded := inner.(*guard); guarded {
+		g.maxRetries = 0 // the inner guard has already retried
+	}
+	if cfg.maxConcurrency > 0 {
+		g.sem = semaphore.NewWeighted(int64(cfg.maxConcurrency))
 	}
 	return g
 }
 
-// Guard wraps a single plain Querier in the same concurrency limit and
-// query-result cache a Router applies to each of its stores, with the same
-// defaults. Use it when handing the engine one client rather than a Router.
+// Guard wraps a single plain Querier in the same concurrency limit,
+// query-result cache and retries a Router applies to each of its stores, with
+// the same defaults. Use it when handing build.New one client rather than a
+// Router; kubegraph.New does it itself.
 func Guard(q Querier, opts ...RouterOption) Querier {
 	cfg := newGuardConfig(opts)
 	cache := newQueryCache(cfg.cacheMaxSeries, cfg.cacheTTL, cacheMetricsOf(cfg.metrics), cfg.now)
-	return newGuard(q, 1, cfg.maxConcurrency, cache, cfg.metrics)
+	return newGuard(q, 1, cfg, cache, cfg.metrics)
 }
 
 // Instant satisfies Querier for a guard used outside a Router.
@@ -163,8 +177,17 @@ func (g *guard) instant(ctx context.Context, backend, name, query string, ts tim
 	if isProbe(name) {
 		return g.inner.Instant(ctx, name, query, ts)
 	}
+	return withRetries(ctx, g, opInstant, name, func(ctx, wait context.Context, retry int) (model.Vector, error) {
+		return g.instantOnce(ctx, wait, backend, name, query, ts, retry)
+	})
+}
+
+// instantOnce answers a query from the cache, a running flight or one attempt
+// of its own. The caller stops waiting when wait, which never outlasts ctx,
+// ends.
+func (g *guard) instantOnce(ctx, wait context.Context, backend, name, query string, ts time.Time, retry int) (model.Vector, error) {
 	if g.cache == nil {
-		return g.fetch(ctx, backend, name, query, ts)
+		return g.fetch(wait, backend, name, query, ts, retry)
 	}
 
 	key := cacheKeyFor(g.store, query, ts)
@@ -180,9 +203,9 @@ func (g *guard) instant(ctx context.Context, backend, name, query string, ts tim
 	// ending the query for the others.
 	f, leader := g.join(ctx, key)
 	if leader {
-		go g.run(key, f, backend, name, query, ts)
+		go g.run(key, f, backend, name, query, ts, retry)
 	}
-	return g.await(ctx, key, f, leader, name)
+	return g.await(wait, key, f, leader, name)
 }
 
 func isContextErr(err error) bool {
@@ -200,14 +223,11 @@ func cloneVector(v model.Vector) model.Vector {
 	return out
 }
 
-// fetch acquires the store's slot and issues the real query.
-func (g *guard) fetch(ctx context.Context, backend, name, query string, ts time.Time) (model.Vector, error) {
-	ctx, release, err := g.acquire(ctx, backend, opInstant, name)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return g.inner.Instant(ctx, name, query, ts)
+// fetch acquires the store's slot and issues the real query once.
+func (g *guard) fetch(ctx context.Context, backend, name, query string, ts time.Time, retry int) (model.Vector, error) {
+	return attempt(ctx, g, backend, opInstant, name, retry, func(ctx context.Context) (model.Vector, error) {
+		return g.inner.Instant(ctx, name, query, ts)
+	})
 }
 
 // acquire takes the store's concurrency slot (when bounded), records the wait
@@ -234,8 +254,9 @@ func (g *guard) acquire(ctx context.Context, backend, op, name string) (context.
 	}, nil
 }
 
-// queryRange issues a range query under the store's slot. It never reads or
-// fills the result cache and never coalesces: the cache key holds one
+// queryRange issues a range query, each attempt under the store's slot, and
+// retries it like an instant query. It never reads or fills the result cache
+// and never coalesces: the cache key holds one
 // evaluation instant and its cost counts series, not points, so a range
 // result could be neither keyed nor charged correctly.
 func (g *guard) queryRange(ctx context.Context, backend, name, query string, r Range) (model.Matrix, error) {
@@ -243,12 +264,11 @@ func (g *guard) queryRange(ctx context.Context, backend, name, query string, r R
 	if !ok {
 		return nil, fmt.Errorf("%s %s: %w", opRange, name, ErrRangeUnsupported)
 	}
-	ctx, release, err := g.acquire(ctx, backend, opRange, name)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return rq.QueryRange(ctx, name, query, r)
+	return withRetries(ctx, g, opRange, name, func(_, wait context.Context, retry int) (model.Matrix, error) {
+		return attempt(wait, g, backend, opRange, name, retry, func(ctx context.Context) (model.Matrix, error) {
+			return rq.QueryRange(ctx, name, query, r)
+		})
+	})
 }
 
 type slotWaitKey struct{}

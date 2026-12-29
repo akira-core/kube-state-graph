@@ -273,10 +273,15 @@ applied in this order:
    first served) until its build deadline; a deadline that expires while
    waiting is the ordinary `504 timeout`. A cache hit or a coalesced wait holds
    no slot, and one saturated store never delays a query to another.
+3. **Retry of a rejected query.** A query the store answers with
+   `429 Too Many Requests` is sent again, at most `--upstream-max-retries`
+   times (default 2), after a random pause of 0.5–1 s, then 1–2 s. See
+   [Retries of rejected queries](#retries-of-rejected-queries).
 
-**Range queries take only the slot.** A range query (the node pod usage lookup)
+**Range queries take only the slot and the retries.** A range query (the node pod usage lookup)
 is never cached and never coalesced: it waits for a slot on each store it is
-sent to, exactly like a cache miss, and holds it until the store answers. It
+sent to, exactly like a cache miss, and holds it until the store answers. It is
+retried like an instant query. It
 records the same per-query self-metrics as an instant query.
 
 Every query issued under a deadline also sends the upstream API's `timeout`
@@ -289,7 +294,7 @@ Every upstream response body is bounded by `--upstream-max-response-bytes`
 upstream error.
 
 The guard survives a routing-table reload for every store the reload keeps.
-Readiness and the outside-retention probe bypass both steps: they must
+Readiness and the outside-retention probe bypass all three steps: they must
 observe the live upstream and must never queue behind builds. The probe query
 is `count(up)` — one series per store, empty exactly when `up` is. Concurrent
 `/readyz` probes share one probe of each backend, and a completed outcome is
@@ -303,7 +308,8 @@ identical queries at one instant and share cache entries.
 **Sizing.** The limit is per replica. Keep
 `--upstream-max-concurrency × replicas` at or below each vmselect's
 `-search.maxConcurrentRequests`; above it VictoriaMetrics queues the excess
-itself and answers `503` once `-search.maxQueueDuration` passes. Budget roughly
+itself and answers `429` once a query has waited `-search.maxQueueDuration`
+(default 10 s; releases before 2024 answered `503`). Budget roughly
 1–2 KB of memory per cached series.
 
 **A budget smaller than one build caches next to nothing.** The entries of one
@@ -314,20 +320,60 @@ above the budget. Size the budget to at least the series one build loads
 (`kube_state_graph_upstream_query_result_series`), times the distinct requests
 that should stay warm within one lifetime.
 
-Setting any of the three to `0` disables that control.
+### Retries of rejected queries
+
+VictoriaMetrics answers `429` when a query found no free
+`-search.maxConcurrentRequests` slot, normally after it has queued for up to
+`-search.maxQueueDuration`. It has not started the query, so sending it again
+repeats no work. vmauth answers `429` for its own limits, some releases at once.
+
+- **Only a `429` is retried.** After a `5xx`, a timeout or a broken connection
+  the store may already have evaluated the query.
+- **A retry needs time.** It is sent only while the caller's deadline leaves
+  more time than the rejected attempt took plus the pause. With the default
+  `--build-timeout` of 15 s, a query rejected after 10 s is therefore not
+  retried, and the request fails or degrades at once as it would without
+  retries. A query rejected at once is. For a store that queues for 10 s, allow
+  at least 25 s for one retry and 35 s for two.
+- **A read the request can do without gets less.** Its retries take at most a
+  third of the time left when it was first rejected. If they do not succeed by
+  then, the request goes on without that data. For a store that queues for 10 s
+  this means one retry under a 60 s deadline. That time is still taken from the
+  request: a filtered graph reads the service graph only after the topology, so
+  it can time out when that read needs more than about two thirds of the
+  deadline.
+- **Callers that share one query decide separately.** One whose own deadline is
+  too close gets the rejection at once; the others share the next attempt.
+- **The concurrency slot is free during the pause**, and the retry waits for a
+  slot like any other query.
+- The store's `Retry-After` is not followed: VictoriaMetrics always sends 10 s.
+
+Retries help while a store is full for a short time. They do not help a store
+that receives more queries than it can answer. A steadily rising
+`kube_state_graph_upstream_retries_total` means just that: lower
+`--upstream-max-concurrency`, give the store more capacity, or send fewer
+queries.
+
+Each attempt is one upstream request: it records its own duration observation,
+and each rejected one adds one to
+`kube_state_graph_upstream_query_failures_total`, also when a later attempt
+succeeds.
+
+Setting any of the controls above to `0` disables it.
 
 | Metric | Type | Meaning |
 |---|---|---|
 | `kube_state_graph_upstream_inflight{backend}` | gauge | Queries in flight, by the backend name they were routed through |
 | `kube_state_graph_upstream_slot_wait_seconds{backend}` | histogram | Time spent waiting for a slot |
+| `kube_state_graph_upstream_retries_total{backend}` | counter | Queries sent again after a `429` |
 | `kube_state_graph_query_cache_hits_total` / `_misses_total` | counter | Cache lookups |
 | `kube_state_graph_query_cache_coalesced_total` | counter | Misses answered by another caller's identical query instead of their own |
 | `kube_state_graph_query_cache_evictions_total` | counter | Entries evicted to fit the budget |
 | `kube_state_graph_query_cache_oversized_total` | counter | Results not cached because one of them costs more than the whole budget. Such a query reaches the upstream on every build |
 | `kube_state_graph_query_cache_series` | gauge | Series resident in the cache (not budget units) |
 
-A reload that removes a backend removes its `upstream_inflight` and
-`upstream_slot_wait_seconds` series; a query still in flight on it does not
+A reload that removes a backend removes its `upstream_inflight`,
+`upstream_slot_wait_seconds` and `upstream_retries_total` series; a query still in flight on it does not
 bring them back.
 
 A query that waited carries `kube_state_graph.slot_wait_ms` on its
@@ -369,18 +415,24 @@ g, err := engine.Build(ctx, window, end, promql.Selector{AZ: []string{"zone-a"}}
 **The load controls are ON by default for an embedder too**, with the same
 values as the server (exported as `promql.DefaultMaxConcurrency`,
 `promql.DefaultQueryCacheMaxSeries`, `promql.DefaultQueryCacheTTL`,
+`promql.DefaultMaxRetries`,
 `kubegraph.DefaultEndAlign`):
 
 - `promql.NewRouter` with no option guards every store. Pass
-  `promql.WithMaxConcurrency(n)` / `promql.WithQueryCache(maxSeries, ttl)` to
-  change them, `0` to disable. For the cache only the budget does that: a
+  `promql.WithMaxConcurrency(n)` / `promql.WithQueryCache(maxSeries, ttl)` /
+  `promql.WithMaxRetries(n)` to change them, `0` to disable. For the cache only the budget does that: a
   `ttl` of zero or less means the default lifetime.
 - `kubegraph.New` / `NewRouted` align `end` in `BuildResult`, `CacheKey` and
   the three `*FromValues` methods. `kubegraph.New` handed a plain `Querier` (not a
-  Router) wraps it in `promql.Guard` with the default limit and cache. The
-  `Options` fields `EndAlign`, `MaxConcurrency`, `QueryCacheMaxSeries` and
-  `QueryCacheTTL` read **zero as the default, negative as disabled**; the last
-  three are ignored for a Router, which carries its own guard.
+  Router) wraps it in `promql.Guard` with the default limit, cache and retries.
+  The `Options` fields `EndAlign`, `MaxConcurrency`, `QueryCacheMaxSeries`,
+  `QueryCacheTTL` and `MaxRetries` read **zero as the default, negative as
+  disabled**; all but `EndAlign` are ignored for a Router, which carries its own
+  guard.
+- The engine sets no deadline of its own, so the `ctx` you pass decides whether
+  a rejected query has time for a retry. Without a deadline every retry is sent.
+  A `Querier` of your own is retried when its error wraps client_golang's `429`
+  (`promql.IsTooManyRequests`).
 - `pkg/build.New` is the unguarded low-level constructor; nothing is added
   behind it.
 

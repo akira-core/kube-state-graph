@@ -41,6 +41,7 @@ type recordingMetrics struct {
 	inflight                                map[string]int
 	maxInflight                             map[string]int
 	waits                                   map[string]int
+	retries                                 map[string]int
 	durations, failures, seriesObservations int
 	// By query name: which names reached the client, and each series count.
 	durationNames, failureNames map[string]int
@@ -49,7 +50,7 @@ type recordingMetrics struct {
 
 func newRecordingMetrics() *recordingMetrics {
 	return &recordingMetrics{
-		inflight: map[string]int{}, maxInflight: map[string]int{}, waits: map[string]int{},
+		inflight: map[string]int{}, maxInflight: map[string]int{}, waits: map[string]int{}, retries: map[string]int{},
 		durationNames: map[string]int{}, failureNames: map[string]int{}, seriesByName: map[string][]int{},
 	}
 }
@@ -90,6 +91,12 @@ func (m *recordingMetrics) AddInflight(b string, d int) {
 func (m *recordingMetrics) ObserveSlotWait(b string, _ float64) {
 	m.mu.Lock()
 	m.waits[b]++
+	m.mu.Unlock()
+}
+
+func (m *recordingMetrics) IncUpstreamRetry(b string) {
+	m.mu.Lock()
+	m.retries[b]++
 	m.mu.Unlock()
 }
 
