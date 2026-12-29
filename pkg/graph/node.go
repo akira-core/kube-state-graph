@@ -40,12 +40,12 @@ type GraphNode interface {
 	// owning Deployment (see build/topology). All other node kinds, and pods
 	// with no controller owner, return nil.
 	Owner() *Owner
-	// Application is the node's ArgoCD Application name. Services and PVCs read
-	// it from kube_service_annotations / kube_persistentvolumeclaim_annotations,
-	// as the segment before the first ":" of the tracking-id. A pod reads it off
+	// Application is the node's ArgoCD Application name. It is read from
+	// one source, chosen by build.ApplicationSource: the
+	// app.kubernetes.io/instance label verbatim, or the tracking-id annotation up
+	// to its first ":". Services and PVCs carry it themselves. A pod reads it off
 	// its CONTROLLER, since ArgoCD marks the managed workload object and never
-	// the pods it spawns: the app.kubernetes.io/instance label verbatim where
-	// there is one, else the controller's tracking-id. Surfaced as a top-level
+	// the pods it spawns. Surfaced as a top-level
 	// attribute, never inside Labels. Only pods, services, and PVCs carry one;
 	// K8s nodes, externals, NetApp types, and any pod/service/PVC with no ArgoCD
 	// Application, return "".

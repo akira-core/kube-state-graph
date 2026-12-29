@@ -42,16 +42,13 @@ type PodApplicationsRequest struct {
 
 // ResolvePodApplications resolves the ArgoCD Application of every requested pod
 // with the rules the graph build applies to every pod — controller owner
-// (ReplicaSet collapsed to its Deployment), that controller's instance label or,
-// failing that, its tracking-id annotation (the annotation alone under
-// ApplicationSourceAnnotation), and the Job → CronJob hop when the Job carries
-// none of its own — in one to three rounds of routed ksm instant queries whatever the pod count.
+// (ReplicaSet collapsed to its Deployment), that controller's Application in the
+// selected source, and the Job → CronJob hop when the Job has none of its own — in one to three rounds of routed ksm instant queries whatever the pod count.
 //
 // The result maps each requested pod that resolves a non-empty Application to
 // it; a pod resolving none is absent. It is never nil on success. Any upstream
 // error fails the call with no partial result: a skipped read could otherwise
-// substitute an annotation for a label, or the CronJob's Application for a
-// Job's.
+// substitute the CronJob's Application for a Job's.
 //
 // When q is a promql.QuerierSource the zone is bound ONCE, so every round
 // reaches the same routing snapshot and only the request zone's ksm backends;
@@ -194,10 +191,10 @@ func validateLabelKeyBinding(lk promql.LabelKeys, reserved ...string) error {
 // Round 1 reads kube_pod_owner by (namespace, pod) pair and drops cross pairs
 // before anything else is scoped from it, so an unrequested pod never widens a
 // controller read. Round 2 is the controller first stage, which also reads the
-// Deployment and CronJob annotations and labels the ReplicaSet and Job names
+// Deployment and CronJob families for the names the ReplicaSet and Job ones
 // imply; round
 // 3, the second stage, runs only for what that guess missed. The scoped engine
-// fails closed, so the index resolvers run with the Job annotations never
+// fails closed, so the index resolvers run with the Job family never
 // degraded.
 func resolveApplicationsByPair(
 	ctx context.Context,
@@ -212,7 +209,7 @@ func resolveApplicationsByPair(
 	var (
 		v    topologyVectors
 		mu   sync.Mutex
-		ctrl = controllerReads{readLabels: opts.ApplicationSource.readsLabels()}
+		ctrl = controllerReads{source: opts.ApplicationSource}
 	)
 	owners := []pairRead{{query: promql.QPodOwner, label: promql.PodLabel, pairs: pairs, chunks: chunks}}
 	if err := issuePairReads(ctx, q, window, end, opts, sel, &v, &mu, owners); err != nil {
@@ -245,7 +242,7 @@ func resolveApplicationsByPair(
 	mc := newClusterResolver(opts.LabelKeys)
 	apps := resolvePodApplications(
 		resolvePodOwners(v.PodOwner, v.ReplicaSetOwner, mc),
-		resolveControllerApplications(v, mc),
+		resolveControllerApplications(opts.ApplicationSource, v, mc),
 		resolveJobCronJobOwners(v.JobOwner, mc),
 		false,
 	)

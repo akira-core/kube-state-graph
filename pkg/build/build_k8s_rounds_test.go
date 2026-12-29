@@ -49,6 +49,10 @@ func TestBuildK8s_PodRootCompletesInTwoRounds(t *testing.T) {
 // round carries. This pins that list on the smallest estate, so the documented
 // order cannot drift from the order the build issues its reads in.
 func TestBuildK8s_RoundsCarryTheDocumentedReads(t *testing.T) {
+	forEachSource(t, testBuildK8s_RoundsCarryTheDocumentedReads)
+}
+
+func testBuildK8s_RoundsCarryTheDocumentedReads(t *testing.T, source ApplicationSource) {
 	const (
 		podInfo  = string(promql.QPodInfo)
 		podOwner = string(promql.QPodOwner)
@@ -57,21 +61,21 @@ func TestBuildK8s_RoundsCarryTheDocumentedReads(t *testing.T) {
 	)
 	claimFamilies := []string{
 		string(promql.QPVCBindings), // mounter completion
-		string(promql.QPVCInfo), string(promql.QPVCAnnotations),
+		string(promql.QPVCInfo), string(appQuery(source, "PersistentVolumeClaim")),
 		string(promql.QKubeletVolumeUsedBytes), string(promql.QKubeletVolumeCapacityBytes),
 	}
 	nodeFamilies := []string{
 		string(promql.QNodeInfo), string(promql.QNodeAddresses),
 		string(promql.QNodeLabels), string(promql.QNodeStatusCondition),
 	}
-	statefulSetFamilies := []string{string(promql.QStatefulSetAnnotations), string(promql.QStatefulSetLabels)}
+	statefulSetFamilies := []string{string(appQuery(source, "StatefulSet"))}
 	// What r3 of a node root, and r2 of a pod root, carries: everything that
 	// depends on the root pods alone.
 	fanOut := slices.Concat(claimFamilies, nodeFamilies, statefulSetFamilies)
 	slices.Sort(fanOut)
 
 	t.Run("node root", func(t *testing.T) {
-		b := runLockstep(t, lockstepEstate(ownedByStatefulSet), Options{}, k8sRootsOf(t, graph.StorageRootNode, "worker-1"))
+		b := runLockstep(t, lockstepEstate(ownedByStatefulSet), Options{ApplicationSource: source}, k8sRootsOf(t, graph.StorageRootNode, "worker-1"))
 		require.Len(t, b.Rounds, 3)
 		assert.Equal(t, []string{alerts, podInfo}, b.Rounds[0], "r1: the seed beside ALERTS")
 		assert.Equal(t, []string{podInfo, podOwner, bindings}, b.Rounds[1],
@@ -84,7 +88,7 @@ func TestBuildK8s_RoundsCarryTheDocumentedReads(t *testing.T) {
 		for _, q := range promql.ClaimScopedQueries {
 			delete(fx, q)
 		}
-		b := runLockstep(t, fx, Options{}, k8sRootsOf(t, graph.StorageRootPod, "shop/app-0"))
+		b := runLockstep(t, fx, Options{ApplicationSource: source}, k8sRootsOf(t, graph.StorageRootPod, "shop/app-0"))
 		require.Len(t, b.Rounds, 2, "rounds: %v", b.Rounds)
 		assert.Equal(t, []string{alerts, podInfo, podOwner, bindings}, b.Rounds[0],
 			"r1: the seed still reads the bindings, and finds none")
@@ -94,7 +98,7 @@ func TestBuildK8s_RoundsCarryTheDocumentedReads(t *testing.T) {
 	})
 
 	t.Run("pod root", func(t *testing.T) {
-		b := runLockstep(t, lockstepEstate(ownedByStatefulSet), Options{}, k8sRootsOf(t, graph.StorageRootPod, "shop/app-0"))
+		b := runLockstep(t, lockstepEstate(ownedByStatefulSet), Options{ApplicationSource: source}, k8sRootsOf(t, graph.StorageRootPod, "shop/app-0"))
 		require.Len(t, b.Rounds, 2)
 		assert.Equal(t, []string{alerts, podInfo, podOwner, bindings}, b.Rounds[0],
 			"r1: the claim-binding seed with the roots' kube_pod_info and kube_pod_owner")

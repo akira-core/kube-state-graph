@@ -102,7 +102,7 @@ const (
 	// absence degrades gracefully to no `ready_status`.
 	QNodeStatusCondition Query = "kube_node_status_condition"
 
-	// Service / PVC ArgoCD Application resolution.
+	// Service / PVC ArgoCD Application resolution under the annotation source.
 	// kube_service_annotations / kube_persistentvolumeclaim_annotations
 	// carry the `annotation_argocd_argoproj_io_tracking_id` label — KSM's sanitised
 	// form of the argocd.argoproj.io/tracking-id annotation — whose value uses the
@@ -115,11 +115,11 @@ const (
 	QServiceAnnotations Query = "kube_service_annotations"
 	QPVCAnnotations     Query = "kube_persistentvolumeclaim_annotations"
 
-	// Pod ArgoCD Application resolution — the controller-annotation families.
+	// Pod ArgoCD Application resolution under the annotation source — the
+	// controller-annotation families.
 	// ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
 	// applies, never on the pods a controller spawns, so a pod's Application is
-	// read from its CONTROLLER's series: the annotation families here, and the
-	// label families below them, which take precedence. Each annotation family carries the same
+	// read from its CONTROLLER's series. Each family carries the same
 	// sanitised `annotation_argocd_argoproj_io_tracking_id` label and the same
 	// <app>:<group>/<kind>:<ns>/<name> grammar as the service / PVC families
 	// above, and each is keyed by its own resource-identity label:
@@ -161,14 +161,24 @@ const (
 	QJobAnnotations         Query = "kube_job_annotations"
 	QCronJobAnnotations     Query = "kube_cronjob_annotations"
 
-	// The controller-label families feeding the pod ArgoCD Application. A
-	// controller's app.kubernetes.io/instance label decides before its
-	// tracking-id annotation. Only these three kinds have a family here; the
-	// others resolve from their annotation. The label requires the operator's
-	// --metric-labels-allowlist, and without it nothing changes.
+	// ArgoCD Application resolution under the label source, the default: the
+	// app.kubernetes.io/instance label of the same eight kinds, whose value is
+	// the Application verbatim. A build reads these or the annotation families
+	// above, never both. Each family is keyed by the same identity label as its
+	// annotation counterpart (the Job one by `job_name`), and requires the
+	// operator's --metric-labels-allowlist=<plural-resource>=[app.kubernetes.io/instance];
+	// without it the family is empty and the kind has no `application`.
+	//
+	// All eight carry the fixed instanceLabelPresentSelector and split on the
+	// QUERY-ERROR axis as their annotation counterparts do.
 	QDeploymentLabels  Query = "kube_deployment_labels"
 	QStatefulSetLabels Query = "kube_statefulset_labels"
+	QDaemonSetLabels   Query = "kube_daemonset_labels"
+	QReplicaSetLabels  Query = "kube_replicaset_labels"
+	QJobLabels         Query = "kube_job_labels"
 	QCronJobLabels     Query = "kube_cronjob_labels"
+	QServiceLabels     Query = "kube_service_labels"
+	QPVCLabels         Query = "kube_persistentvolumeclaim_labels"
 
 	// NetApp Harvest volume label series — the SOLE source of the storage
 	// topology (hop A of the storage join): the pvc-to-netapp-aggr edge, the
@@ -361,10 +371,15 @@ var queryDims = map[Query]dims{
 	QJobAnnotations:         dimsNamespaced,
 	QCronJobAnnotations:     dimsNamespaced,
 
-	// The controller-label families, narrowed like the annotation families.
+	// The instance-label families, narrowed like the annotation families.
 	QDeploymentLabels:  dimsNamespaced,
 	QStatefulSetLabels: dimsNamespaced,
+	QDaemonSetLabels:   dimsNamespaced,
+	QReplicaSetLabels:  dimsNamespaced,
+	QJobLabels:         dimsNamespaced,
 	QCronJobLabels:     dimsNamespaced,
+	QServiceLabels:     dimsNamespaced,
+	QPVCLabels:         dimsNamespaced,
 
 	// kubelet — namespaced.
 	QKubeletVolumeUsedBytes:     dimsNamespaced,
@@ -465,7 +480,7 @@ const jobOwnerCronJobSelector = `owner_kind="CronJob",owner_is_controller="true"
 // nothing there to drop.
 const argoTrackingIDPresentSelector = `annotation_argocd_argoproj_io_tracking_id!=""`
 
-// instanceLabelPresentSelector keeps each controller-label family at series
+// instanceLabelPresentSelector keeps each instance-label family at series
 // that carry the instance label. The reader discards an empty value before it
 // keys or tallies a series, so selecting upstream is output-preserving.
 const instanceLabelPresentSelector = InstanceLabel + `!=""`
@@ -604,7 +619,12 @@ var fixedSelector = map[Query]string{
 	QCronJobAnnotations:              argoTrackingIDPresentSelector,
 	QDeploymentLabels:                instanceLabelPresentSelector,
 	QStatefulSetLabels:               instanceLabelPresentSelector,
+	QDaemonSetLabels:                 instanceLabelPresentSelector,
+	QReplicaSetLabels:                instanceLabelPresentSelector,
+	QJobLabels:                       instanceLabelPresentSelector,
 	QCronJobLabels:                   instanceLabelPresentSelector,
+	QServiceLabels:                   instanceLabelPresentSelector,
+	QPVCLabels:                       instanceLabelPresentSelector,
 	QAlerts:                          alertsFiringSelector,
 	QServiceGraphTotal:               serviceGraphSentinelSelector,
 	QServiceGraphFailedTotal:         serviceGraphFailedSelector,
@@ -682,10 +702,12 @@ func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string 
 		return fmt.Sprintf(`last_over_time(kube_persistentvolumeclaim_annotations%s[%s])`, fx, w)
 	case QDeploymentAnnotations, QStatefulSetAnnotations, QDaemonSetAnnotations,
 		QReplicaSetAnnotations, QJobAnnotations, QCronJobAnnotations,
-		QDeploymentLabels, QStatefulSetLabels, QCronJobLabels:
-		// One grouped arm for the controller annotation and label families (same
-		// shape as the QQoS* arm below): each Query constant IS its bare
-		// metric name, so `q` renders it and a seventh family costs one
+		QDeploymentLabels, QStatefulSetLabels, QDaemonSetLabels,
+		QReplicaSetLabels, QJobLabels, QCronJobLabels,
+		QServiceLabels, QPVCLabels:
+		// One grouped arm for the controller annotation and the label families
+		// (same shape as the QQoS* arm below): each Query constant IS its bare
+		// metric name, so `q` renders it and a further family costs one
 		// constant in the case list rather than a copy-pasted Sprintf whose
 		// hand-typed metric name only render-baseline.txt would catch.
 		return fmt.Sprintf(`last_over_time(%s%s[%s])`, q, fx, w)

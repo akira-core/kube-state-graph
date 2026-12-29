@@ -835,7 +835,7 @@ func TestReadTopology_AlertsLegFailureDoesNotFailBuild(t *testing.T) {
 		"cluster": "c", "namespace": "shop", "pod": "orders-0", "uid": "u1", "node": "w0",
 	}}), nil}
 
-	tp, err := readTopologyDefaults(t.Context(), legQuerier(t, legs))
+	tp, err := readTopologyDefaults(t.Context(), ApplicationSourceLabel, legQuerier(t, legs))
 	require.NoError(t, err, "the alert overlay must never fail a build")
 	assert.Empty(t, tp.Alerts)
 	require.Contains(t, tp.RawSeriesCount, string(promql.QAlerts))
@@ -852,7 +852,7 @@ func TestReadTopology_AlertsVectorCarriedRaw(t *testing.T) {
 	}))
 	legs := map[promql.Query]legFixture{promql.QAlerts: {vec, nil}}
 
-	tp, err := readTopologyDefaults(t.Context(), legQuerier(t, legs))
+	tp, err := readTopologyDefaults(t.Context(), ApplicationSourceLabel, legQuerier(t, legs))
 	require.NoError(t, err)
 	assert.Equal(t, vec, tp.Alerts)
 	assert.Equal(t, 1, tp.RawSeriesCount[string(promql.QAlerts)])

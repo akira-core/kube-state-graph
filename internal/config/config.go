@@ -75,8 +75,8 @@ type Config struct {
 	EnvLabel string
 	// ApplicationSource chooses what a pod's ArgoCD Application is read from
 	// (KSG_APPLICATION_SOURCE, --application-source): "label" (the default:
-	// the controller's app.kubernetes.io/instance label, then its tracking-id
-	// annotation) or "annotation" (the annotation alone).
+	// the app.kubernetes.io/instance label) or "annotation" (the tracking-id
+	// annotation). Only the chosen one is read; neither falls back to the other.
 	ApplicationSource string
 	// NetAppVolumeKeyRewrite is the ordered list of `<pattern>=<replacement>`
 	// rewrite rules deriving the Harvest match token from a PVC's bound
@@ -219,7 +219,7 @@ func Parse(args []string, lookup LookupEnvFunc) (Config, error) {
 	fs.DurationVar(&cfg.BackendsReloadInterval, "backends-reload-interval", cfg.BackendsReloadInterval, "How often to re-read --backends-file. Set to 0 to disable hot reload.")
 	fs.StringVar(&cfg.AZLabel, "az-label", cfg.AZLabel, "Upstream label the ?az= request parameter is matched against on every topology query.")
 	fs.StringVar(&cfg.EnvLabel, "env-label", cfg.EnvLabel, "Upstream label the ?env= request parameter is matched against on every topology query.")
-	fs.StringVar(&cfg.ApplicationSource, "application-source", cfg.ApplicationSource, "What a pod's ArgoCD Application is read from: label (the controller's app.kubernetes.io/instance label, then its tracking-id annotation) or annotation (the annotation alone).")
+	fs.StringVar(&cfg.ApplicationSource, "application-source", cfg.ApplicationSource, "What an ArgoCD Application is read from: label (the app.kubernetes.io/instance label) or annotation (the argocd.argoproj.io/tracking-id annotation). Only the chosen one is read; neither falls back to the other.")
 	fs.Var(&volumeKeyRewriteFlag{dst: &cfg.NetAppVolumeKeyRewrite}, "netapp-volume-key-rewrite", "Ordered `<regex>=<replacement>` rule deriving the Harvest match token from a PVC's bound PV name. Repeat for several rules, applied in order. Unset uses `-=_`. Splits on the first `=`; write \\x3d for a literal one.")
 	fs.IntVar(&cfg.NetAppQoSScopeBatchBytes, "netapp-qos-scope-batch-bytes", cfg.NetAppQoSScopeBatchBytes, "Byte budget for one data-derived alternation: a scoped QoS query's `volume`, a storage-graph pod/node/controller-name read's scope, an application recovery's tracking-id or owner-name alternation, or a storage-rooted volume_labels read's aggregate / cluster / token set. A larger set is split across several queries; a literal alternation is also split at 100 values, independently of this budget.")
 	fs.IntVar(&cfg.UpstreamMaxConcurrency, "upstream-max-concurrency", cfg.UpstreamMaxConcurrency, "Maximum upstream queries in flight to each backend store, shared by every request. Excess queries wait until their build deadline. 0 disables the bound.")

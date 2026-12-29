@@ -23,7 +23,7 @@ import (
 //	phase-1 volume_labels rows
 //	  → PV candidates                   (pvCandidates, pure)
 //	  → kube_persistentvolumeclaim_info {volumename=~candidates}
-//	  → bindings / claim annotations / kubelet ×2 {persistentvolumeclaim=~claims}
+//	  → bindings / claim Applications / kubelet ×2 {persistentvolumeclaim=~claims}
 //	  → pods → Kubernetes nodes and controllers (the existing by-reference waves)
 //
 // Candidate extraction is a GENERATOR, never a judge. A candidate that names no
@@ -34,14 +34,15 @@ import (
 // regexps and are not invertible, so extraction ignores them: a custom rule set
 // can only make the hub find fewer claims, never attach a wrong one.
 
-// claimTargets are the five claim-keyed families a hub-mode build reads by
+// claimTargets are the claim-keyed families a hub-mode build can read by
 // reference, with the slot each lands in. They are exactly
-// promql.ClaimScopedQueries.
+// promql.ClaimScopedQueries; one build issues one source's claim family.
 func claimTargets(v *topologyVectors) []scopedTarget {
 	return []scopedTarget{
 		{promql.QPVCInfo, &v.PVCInfo},
 		{promql.QPVCBindings, &v.PVC},
 		{promql.QPVCAnnotations, &v.PVCAnnotations},
+		{promql.QPVCLabels, &v.PVCLabels},
 		{promql.QKubeletVolumeUsedBytes, &v.KubeletVolumeUsed},
 		{promql.QKubeletVolumeCapacityBytes, &v.KubeletVolumeCapacity},
 	}
@@ -259,8 +260,8 @@ func claimKeyOf(m model.Metric, keys promql.LabelKeys, claim string) claimKey {
 	}
 }
 
-// readHubClaimFamilies reads the claim-binding family,
-// kube_persistentvolumeclaim_annotations and the two kubelet volume-stats
+// readHubClaimFamilies reads the claim-binding family, the Application
+// source's claim family and the two kubelet volume-stats
 // families restricted to the claims the claim-info read returned — their
 // (namespace, persistentvolumeclaim) pairs, grouped across namespaces
 // (issueClaimFamiliesByPair) — and keeps only the rows whose claim IS one of
@@ -313,7 +314,9 @@ func readHubClaimFamilies(
 			"claims", len(claims),
 			"bindings", len(v.PVC))
 	}()
-	return issueClaimFamiliesByPair(ctx, q, window, end, opts, sel, v, scopeMu, claimTargets(v)[1:], claims)
+	unselected := opts.ApplicationSource.other().families().claim.query
+	targets := slices.DeleteFunc(claimTargets(v)[1:], func(t scopedTarget) bool { return t.query == unselected })
+	return issueClaimFamiliesByPair(ctx, q, window, end, opts, sel, v, scopeMu, targets, claims)
 }
 
 // issueClaimFamiliesByPair reads every target family restricted to the

@@ -36,7 +36,7 @@ const appNode = "lbl-worker"
 // appWant is each pod's Application under one source; "" is none.
 var appWant = map[build.ApplicationSource]map[string]string{
 	build.ApplicationSourceLabel: {
-		"web-7d9-x": "web-label", "db-0": "db-label", "nightly-29-x": "nightly-label", "agent-x": "agent-ann",
+		"web-7d9-x": "web-label", "db-0": "db-label", "nightly-29-x": "nightly-label", "agent-x": "agent-label",
 	},
 	build.ApplicationSourceAnnotation: {
 		"web-7d9-x": "web-ann", "db-0": "", "nightly-29-x": "", "agent-x": "agent-ann",
@@ -81,13 +81,18 @@ func (s *applicationSourceSuite) SetupSuite() {
 		gauge("kube_statefulset_labels", `namespace="lbl",statefulset="db",label_app_kubernetes_io_instance="db-label"`)
 		gauge("kube_cronjob_labels", `namespace="lbl",cronjob="nightly",label_app_kubernetes_io_instance="nightly-label"`)
 		gauge("kube_daemonset_annotations", `namespace="lbl",daemonset="agent",annotation_argocd_argoproj_io_tracking_id="agent-ann:apps/DaemonSet:lbl/agent"`)
-		// DaemonSets have no label source, whatever the store holds.
+		gauge("kube_pod_spec_volumes_persistentvolumeclaims_info", `namespace="lbl",pod="db-0",persistentvolumeclaim="data",volume="data"`)
+		gauge("kube_persistentvolumeclaim_info", `namespace="lbl",persistentvolumeclaim="data",volumename="pvc-lbl"`)
+		gauge("kube_persistentvolumeclaim_labels", `namespace="lbl",persistentvolumeclaim="data",label_app_kubernetes_io_instance="data-label"`)
+		gauge("kube_persistentvolumeclaim_annotations", `namespace="lbl",persistentvolumeclaim="data",annotation_argocd_argoproj_io_tracking_id="data-ann:/PersistentVolumeClaim:lbl/data"`)
 		gauge("kube_daemonset_labels", `namespace="lbl",daemonset="agent",label_app_kubernetes_io_instance="agent-label"`)
 	}
 	s.IngestExpFmt(out.String())
 	for _, q := range []string{
 		`kube_pod_info{pod="agent-x"}`,
 		`kube_cronjob_labels{cronjob="nightly"}`,
+		`kube_daemonset_labels{daemonset="agent"}`,
+		`kube_persistentvolumeclaim_annotations{persistentvolumeclaim="data"}`,
 		`container_cpu_usage_seconds_total{pod="agent-x"}`,
 		`container_memory_working_set_bytes{id="/",node="` + appNode + `"}`,
 	} {
@@ -112,11 +117,16 @@ func (s *applicationSourceSuite) body(target string, into any) {
 // pods maps each pod of a graph body to its Application.
 func (s *applicationSourceSuite) pods(target string) map[string]string {
 	s.T().Helper()
+	return s.applications(target, "pod")
+}
+
+func (s *applicationSourceSuite) applications(target, nodeType string) map[string]string {
+	s.T().Helper()
 	var body cytoscape.Body
 	s.body(target, &body)
 	out := map[string]string{}
 	for _, n := range body.Elements.Nodes {
-		if n.Data.Type == "pod" {
+		if n.Data.Type == nodeType {
 			out[n.Data.Name] = n.Data.Application
 		}
 	}
@@ -153,16 +163,31 @@ func (s *applicationSourceSuite) TestEveryEndpoint() {
 	}
 }
 
+// A claim's own label or annotation decides before its pod's Application, and
+// only the selected source's is read.
+func (s *applicationSourceSuite) TestClaimApplication() {
+	for source, app := range map[build.ApplicationSource]string{
+		build.ApplicationSourceLabel: "data-label", build.ApplicationSourceAnnotation: "data-ann",
+	} {
+		s.Run(string(source), func() {
+			api := s.server(source)
+			want := map[string]string{"data": app}
+			s.Equal(want, s.applications(s.graphURL(api.URL, func(q url.Values) { q.Set("prune", "false") }), "pvc"), "graph")
+			s.Equal(want, s.applications(s.k8sGraphURL(api.URL, func(q url.Values) { q.Set("node", appNode) }), "pvc"), "k8s-graph")
+		})
+	}
+}
+
 // An application= root finds its controllers by whichever source decides them,
 // and keeps no pod whose Application is another.
 func (s *applicationSourceSuite) TestStorageGraphApplicationRoot() {
 	for source, roots := range map[build.ApplicationSource]map[string][]string{
 		build.ApplicationSourceLabel: {
 			"web-label": {"web-7d9-x"}, "db-label": {"db-0"}, "nightly-label": {"nightly-29-x"},
-			"agent-ann": {"agent-x"}, "web-ann": nil, "agent-label": nil,
+			"agent-label": {"agent-x"}, "web-ann": nil, "agent-ann": nil,
 		},
 		build.ApplicationSourceAnnotation: {
-			"web-ann": {"web-7d9-x"}, "agent-ann": {"agent-x"}, "web-label": nil, "db-label": nil,
+			"web-ann": {"web-7d9-x"}, "agent-ann": {"agent-x"}, "web-label": nil, "db-label": nil, "agent-label": nil,
 		},
 	} {
 		s.Run(string(source), func() {

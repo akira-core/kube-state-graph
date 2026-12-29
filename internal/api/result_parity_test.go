@@ -59,8 +59,8 @@ func TestNodeDetail_MatchesTheHTTPBody(t *testing.T) {
 		app     string
 	}{
 		// Twelve reads of figures and pods, and the controller reads by name:
-		// six of owners and annotations, two of labels.
-		{build.ApplicationSourceLabel, 20, "batch-jobs"},
+		// two of owners and four of the selected source.
+		{build.ApplicationSourceLabel, 18, "batch-jobs"},
 		{build.ApplicationSourceAnnotation, 18, "batch"},
 	} {
 		t.Run(string(tc.source), func(t *testing.T) {

@@ -105,40 +105,44 @@ func indexOfIssuedQuery(issued []promqlfake.Issued, name promql.Query) int {
 
 // Spec: "Controller read is restricted to the loaded pods' owners".
 func TestReadScopedControllers_RestrictedToLoadedOwners(t *testing.T) {
+	forEachSource(t, testReadScopedControllers_RestrictedToLoadedOwners)
+}
+
+func testReadScopedControllers_RestrictedToLoadedOwners(t *testing.T, source ApplicationSource) {
 	bind := func(pod string) *model.Sample {
 		return planKSM("namespace", "shop", "pod", pod, "persistentvolumeclaim", "data-"+pod)
 	}
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QPVCBindings: {bind("sts-0"), bind("web-0")},
 		promql.QPodOwner:    {ownerRow("sts-0", "StatefulSet", "orders"), ownerRow("web-0", "ReplicaSet", "web-7d9")},
 		promql.QReplicaSetOwner: {
 			planKSM("namespace", "shop", "replicaset", "web-7d9", "owner_kind", "Deployment", "owner_name", "web"),
 		},
-	})
-	_, err := New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
+	}))
+	_, err := New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
 	require.NoError(t, err)
 
-	const tracking = `annotation_argocd_argoproj_io_tracking_id!=""`
+	fixed := presence(source)
 	assert.Equal(t,
-		[]string{`last_over_time(kube_statefulset_annotations{` + tracking + `,az="zone-a",env="prod",statefulset="orders"}[1m])`},
-		f.QueriesFor(promql.QStatefulSetAnnotations))
+		[]string{`last_over_time(` + familyName(source, "statefulset") + `{` + fixed + `,az="zone-a",env="prod",statefulset="orders"}[1m])`},
+		f.QueriesFor(appQuery(source, "StatefulSet")))
 	assert.Equal(t,
 		[]string{`last_over_time(kube_replicaset_owner{az="zone-a",env="prod",replicaset="web-7d9"}[1m])`},
 		f.QueriesFor(promql.QReplicaSetOwner))
 	assert.Equal(t,
-		[]string{`last_over_time(kube_replicaset_annotations{` + tracking + `,az="zone-a",env="prod",replicaset="web-7d9"}[1m])`},
-		f.QueriesFor(promql.QReplicaSetAnnotations))
+		[]string{`last_over_time(` + familyName(source, "replicaset") + `{` + fixed + `,az="zone-a",env="prod",replicaset="web-7d9"}[1m])`},
+		f.QueriesFor(appQuery(source, "ReplicaSet")))
 	assert.Equal(t,
-		[]string{`last_over_time(kube_deployment_annotations{` + tracking + `,az="zone-a",env="prod",deployment="web"}[1m])`},
-		f.QueriesFor(promql.QDeploymentAnnotations))
+		[]string{`last_over_time(` + familyName(source, "deployment") + `{` + fixed + `,az="zone-a",env="prod",deployment="web"}[1m])`},
+		f.QueriesFor(appQuery(source, "Deployment")))
 
-	for _, q := range []promql.Query{promql.QJobOwner, promql.QJobAnnotations, promql.QDaemonSetAnnotations, promql.QCronJobAnnotations} {
+	for _, q := range []promql.Query{promql.QJobOwner, appQuery(source, "Job"), appQuery(source, "DaemonSet"), appQuery(source, "CronJob")} {
 		assert.Empty(t, f.QueriesFor(q), "%s", q)
 	}
 
 	issued := f.Issued()
 	rsAt := indexOfIssuedQuery(issued, promql.QReplicaSetOwner)
-	depAt := indexOfIssuedQuery(issued, promql.QDeploymentAnnotations)
+	depAt := indexOfIssuedQuery(issued, appQuery(source, "Deployment"))
 	require.GreaterOrEqual(t, rsAt, 0)
 	assert.Greater(t, depAt, rsAt, "kube_deployment_annotations waits for kube_replicaset_owner (stage B waits for stage A)")
 }
@@ -146,8 +150,13 @@ func TestReadScopedControllers_RestrictedToLoadedOwners(t *testing.T) {
 // Spec: "Job-owned mounting pod resolves its CronJob Application through two
 // stages".
 func TestReadScopedControllers_JobResolvesThroughCronJobInTwoStages(t *testing.T) {
+	forEachSource(t, testReadScopedControllers_JobResolvesThroughCronJobInTwoStages)
+}
+
+func testReadScopedControllers_JobResolvesThroughCronJobInTwoStages(t *testing.T, source ApplicationSource) {
+	fixed := presence(source)
 	const tracking = "annotation_argocd_argoproj_io_tracking_id"
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QPVCBindings: {planKSM("namespace", "shop", "pod", "job-0", "persistentvolumeclaim", "data-job-0")},
 		promql.QPodInfo:     {planKSM("namespace", "shop", "pod", "job-0", "uid", "uid-job0")},
 		promql.QPodOwner:    {ownerRow("job-0", "Job", "nightly-28901")},
@@ -157,23 +166,23 @@ func TestReadScopedControllers_JobResolvesThroughCronJobInTwoStages(t *testing.T
 		promql.QCronJobAnnotations: {
 			planKSM("namespace", "shop", "cronjob", "nightly", tracking, "reports:batch/CronJob:shop/nightly"),
 		},
-	})
-	g, err := New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
+	}))
+	g, err := New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
 	require.NoError(t, err)
 
 	assert.Equal(t,
 		[]string{`last_over_time(kube_job_owner{owner_kind="CronJob",owner_is_controller="true",az="zone-a",env="prod",job_name="nightly-28901"}[1m])`},
 		f.QueriesFor(promql.QJobOwner))
 	assert.Equal(t,
-		[]string{`last_over_time(kube_job_annotations{` + tracking + `!="",az="zone-a",env="prod",job_name="nightly-28901"}[1m])`},
-		f.QueriesFor(promql.QJobAnnotations))
+		[]string{`last_over_time(` + familyName(source, "job") + `{` + fixed + `,az="zone-a",env="prod",job_name="nightly-28901"}[1m])`},
+		f.QueriesFor(appQuery(source, "Job")))
 	assert.Equal(t,
-		[]string{`last_over_time(kube_cronjob_annotations{` + tracking + `!="",az="zone-a",env="prod",cronjob="nightly"}[1m])`},
-		f.QueriesFor(promql.QCronJobAnnotations))
+		[]string{`last_over_time(` + familyName(source, "cronjob") + `{` + fixed + `,az="zone-a",env="prod",cronjob="nightly"}[1m])`},
+		f.QueriesFor(appQuery(source, "CronJob")))
 
 	issued := f.Issued()
 	jobAt := indexOfIssuedQuery(issued, promql.QJobOwner)
-	cronAt := indexOfIssuedQuery(issued, promql.QCronJobAnnotations)
+	cronAt := indexOfIssuedQuery(issued, appQuery(source, "CronJob"))
 	require.GreaterOrEqual(t, jobAt, 0)
 	assert.Greater(t, cronAt, jobAt, "kube_cronjob_annotations waits for kube_job_owner")
 
@@ -185,47 +194,59 @@ func TestReadScopedControllers_JobResolvesThroughCronJobInTwoStages(t *testing.T
 
 // Spec: "A kind no loaded pod is owned by issues no query".
 func TestReadScopedControllers_KindWithNoOwnersIssuesNothing(t *testing.T) {
+	forEachSource(t, testReadScopedControllers_KindWithNoOwnersIssuesNothing)
+}
+
+func testReadScopedControllers_KindWithNoOwnersIssuesNothing(t *testing.T, source ApplicationSource) {
 	bind := func(pod string) *model.Sample {
 		return planKSM("namespace", "shop", "pod", pod, "persistentvolumeclaim", "data-"+pod)
 	}
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QPVCBindings: {bind("a"), bind("b")},
 		promql.QPodOwner:    {ownerRow("a", "StatefulSet", "orders"), ownerRow("b", "StatefulSet", "orders")},
-	})
-	tp, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(), Options{}, storageSel, storagePlan(graph.StorageRoots{}))
+	}))
+	tp, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(), Options{ApplicationSource: source}, storageSel, storagePlan(graph.StorageRoots{}))
 	require.NoError(t, err)
 
 	for _, q := range []promql.Query{
-		promql.QReplicaSetOwner, promql.QReplicaSetAnnotations, promql.QJobOwner, promql.QJobAnnotations,
-		promql.QDaemonSetAnnotations, promql.QDeploymentAnnotations, promql.QCronJobAnnotations,
+		promql.QReplicaSetOwner, appQuery(source, "ReplicaSet"), promql.QJobOwner, appQuery(source, "Job"),
+		appQuery(source, "DaemonSet"), appQuery(source, "Deployment"), appQuery(source, "CronJob"),
 	} {
 		assert.Empty(t, f.QueriesFor(q), "%s", q)
 		assert.NotContains(t, tp.RawSeriesCount, string(q), "%s", q)
 	}
-	assert.NotEmpty(t, f.QueriesFor(promql.QStatefulSetAnnotations))
+	assert.NotEmpty(t, f.QueriesFor(appQuery(source, "StatefulSet")))
 }
 
 // Spec: "A required controller chunk failure fails the build".
 func TestReadScopedControllers_RequiredChunkFailsBuild(t *testing.T) {
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	forEachSource(t, testReadScopedControllers_RequiredChunkFailsBuild)
+}
+
+func testReadScopedControllers_RequiredChunkFailsBuild(t *testing.T, source ApplicationSource) {
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QPVCBindings: {planKSM("namespace", "shop", "pod", "a", "persistentvolumeclaim", "data-a")},
 		promql.QPodOwner:    {ownerRow("a", "DaemonSet", "logger")},
-	})
+	}))
 	f.Fail = func(name, _ string) error {
-		if name == string(promql.QDaemonSetAnnotations) {
+		if name == string(appQuery(source, "DaemonSet")) {
 			return errors.New("upstream 5xx")
 		}
 		return nil
 	}
-	_, err := New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
+	_, err := New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
 	require.Error(t, err, "kube_daemonset_annotations is required, exactly as its unscoped read is")
 }
 
 // Spec: "An annotation chunk failure fails the build" — the storage build
 // fails closed on kube_job_annotations, which /v1/graph degrades.
-func TestReadScopedControllers_JobAnnotationsChunkFailureFailsBuild(t *testing.T) {
+func TestReadScopedControllers_JobFamilyChunkFailureFailsBuild(t *testing.T) {
+	forEachSource(t, testReadScopedControllers_JobFamilyChunkFailureFailsBuild)
+}
+
+func testReadScopedControllers_JobFamilyChunkFailureFailsBuild(t *testing.T, source ApplicationSource) {
 	const tracking = "annotation_argocd_argoproj_io_tracking_id"
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QPVCBindings: {planKSM("namespace", "shop", "pod", "job-0", "persistentvolumeclaim", "data-job-0")},
 		promql.QPodInfo:     {planKSM("namespace", "shop", "pod", "job-0", "uid", "uid-job0")},
 		promql.QPodOwner:    {ownerRow("job-0", "Job", "nightly-28901")},
@@ -235,19 +256,19 @@ func TestReadScopedControllers_JobAnnotationsChunkFailureFailsBuild(t *testing.T
 		promql.QCronJobAnnotations: {
 			planKSM("namespace", "shop", "cronjob", "nightly", tracking, "reports:batch/CronJob:shop/nightly"),
 		},
-	})
+	}))
 	f.Fail = func(name, _ string) error {
-		if name == string(promql.QJobAnnotations) {
+		if name == string(appQuery(source, "Job")) {
 			return errors.New("upstream 5xx")
 		}
 		return nil
 	}
-	_, err := New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
+	_, err := New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
 	require.Error(t, err)
 	be, ok := errors.AsType[*Error](err)
 	require.True(t, ok)
 	assert.Equal(t, ReasonUpstream, be.Reason)
-	assert.Equal(t, string(promql.QJobAnnotations), be.Query)
+	assert.Equal(t, string(appQuery(source, "Job")), be.Query)
 }
 
 // Spec: "Accumulated Job history does not reach the storage build".
@@ -277,8 +298,12 @@ func TestReadScopedControllers_AccumulatedJobHistoryNotRead(t *testing.T) {
 
 // Spec: "Controller scope cross-namespace collision is harmless".
 func TestReadScopedControllers_CrossNamespaceCollisionIsHarmless(t *testing.T) {
+	forEachSource(t, testReadScopedControllers_CrossNamespaceCollisionIsHarmless)
+}
+
+func testReadScopedControllers_CrossNamespaceCollisionIsHarmless(t *testing.T, source ApplicationSource) {
 	const tracking = "annotation_argocd_argoproj_io_tracking_id"
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QPVCBindings: {planKSM("namespace", "shop", "pod", "db-0", "persistentvolumeclaim", "data-db-0")},
 		promql.QPodInfo:     {planKSM("namespace", "shop", "pod", "db-0", "uid", "uid-db0")},
 		promql.QPodOwner:    {ownerRow("db-0", "StatefulSet", "db")},
@@ -286,8 +311,8 @@ func TestReadScopedControllers_CrossNamespaceCollisionIsHarmless(t *testing.T) {
 			planKSM("namespace", "shop", "statefulset", "db", tracking, "shop-db:apps/StatefulSet:shop/db"),
 			planKSM("namespace", "platform", "statefulset", "db", tracking, "platform-db:apps/StatefulSet:platform/db"),
 		},
-	})
-	g, err := New(f, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
+	}))
+	g, err := New(f, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, time.Unix(1, 0).UTC(), storageSel, graph.StorageRoots{})
 	require.NoError(t, err)
 
 	pod, ok := g.NodesByID["zone-a-prod-c1/uid-db0"].(*graph.PodNode)

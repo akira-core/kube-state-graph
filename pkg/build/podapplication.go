@@ -12,10 +12,6 @@ import (
 	"github.com/akira-core/kube-state-graph/pkg/promql"
 )
 
-// argoTrackingIDLabel is kube-state-metrics' sanitised form of the
-// argocd.argoproj.io/tracking-id annotation.
-const argoTrackingIDLabel = "annotation_argocd_argoproj_io_tracking_id"
-
 // LabelQuerier is the upstream seam ResolvePodApplication reads through.
 // *promql.Router satisfies it.
 type LabelQuerier interface {
@@ -49,13 +45,11 @@ var ErrAmbiguousPod = errors.New("pod application lookup: pod matches more than 
 
 // ResolvePodApplication resolves one pod's ArgoCD Application on demand with
 // the same rules the topology build applies to every pod: controller owner
-// (ReplicaSet collapsed to its Deployment), that controller's instance label or,
-// failing that, its tracking-id annotation (the annotation alone under
-// ApplicationSourceAnnotation), and the Job → CronJob hop when the Job carries
-// none of its own. It returns "" and a nil error when the pod resolves no
+// (ReplicaSet collapsed to its Deployment), that controller's Application in the
+// selected source, and the Job → CronJob hop when the Job has none of its own. It returns "" and a nil error when the pod resolves no
 // Application, an ownerless pod included. Any upstream error fails the lookup —
-// unlike the build, nothing degrades, because a skipped read could substitute an
-// annotation for a label, or the CronJob's Application for a Job's.
+// unlike the build, nothing degrades, because a skipped read could substitute the
+// CronJob's Application for a Job's.
 //
 // The pod-owner query runs first. Its rows alone pin az / env for every later
 // query.
@@ -211,22 +205,11 @@ func (l *podAppLookup) controllerOwner(ctx context.Context, owners []map[string]
 	return kind, name, ok, nil
 }
 
-// controllerApp reads one controller's Application: its instance label where
-// the kind has a label family and the source reads it, else its tracking-id.
-// The lookup is sequential, so a label that answers spares the annotation
-// query. ok is false for a kind with no family and for a controller carrying
-// neither.
+// controllerApp reads one controller's Application from the selected source. ok
+// is false for a kind with no family and for a controller that has none.
 func (l *podAppLookup) controllerApp(ctx context.Context, kind, name string) (string, bool, error) {
-	if f, found := familyOf(controllerLabelFamilies, kind); found && l.req.ApplicationSource.readsLabels() {
-		sets, err := l.query(ctx, f.query, map[string]string{string(f.nameLabel): name})
-		if err != nil {
-			return "", false, err
-		}
-		if app, ok := minLabel(sets, promql.InstanceLabel); ok {
-			return app, true, nil
-		}
-	}
-	f, found := familyOf(controllerAnnotationFamilies, kind)
+	fams := l.req.ApplicationSource.families()
+	f, found := fams.controller(kind)
 	if !found {
 		return "", false, nil
 	}
@@ -236,22 +219,12 @@ func (l *podAppLookup) controllerApp(ctx context.Context, kind, name string) (st
 	}
 	best := ""
 	for _, s := range sets {
-		if raw := s[argoTrackingIDLabel]; betterTrackingID(best, raw) {
+		if raw := s[string(fams.valueLabel)]; fams.better(best, raw) {
 			best = raw
 		}
 	}
-	if best == "" {
-		return "", false, nil
-	}
-	return argoAppName(best), true, nil
-}
-
-func familyOf(families []controllerFamily, kind string) (controllerFamily, bool) {
-	i := slices.IndexFunc(families, func(f controllerFamily) bool { return f.kind == kind })
-	if i < 0 {
-		return controllerFamily{}, false
-	}
-	return families[i], true
+	app := fams.parse(best)
+	return app, app != "", nil
 }
 
 // cronJobOf reads the CronJob controlling a Job from kube_job_owner.

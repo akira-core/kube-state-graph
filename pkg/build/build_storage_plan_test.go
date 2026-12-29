@@ -113,7 +113,7 @@ func planEstate() map[promql.Query]model.Vector {
 			"container", "app", "image", "reg/"+p.name+":1"), 100))
 	}
 	const tracking = "annotation_argocd_argoproj_io_tracking_id"
-	return map[promql.Query]model.Vector{
+	return bothApps(map[promql.Query]model.Vector{
 		promql.QPodInfo:          podInfo,
 		promql.QPodOwner:         podOwner,
 		promql.QPodContainerInfo: containers,
@@ -247,7 +247,7 @@ func planEstate() map[promql.Query]model.Vector {
 			planHarvest("alertname", "AggrFilling", "alertstate", "firing", "severity", "warning",
 				"cluster", "ontap-prod", "aggr", "aggr1", "az", "zone-a", "env", "prod"),
 		},
-	}
+	})
 }
 
 func planBodyJSON(t *testing.T, body cytoscape.Body) string {
@@ -394,17 +394,21 @@ func TestBuildStorage_CrossNamespaceNameCollisionIsHarmless(t *testing.T) {
 	assert.False(t, drawn[collider], "the collider lies on no path and is not a root")
 }
 
-// An over-admitted pod — stage 1 matched a tracking-id the forward resolver
+// An over-admitted pod — stage 1 matched a value the forward resolver
 // does not pick — is loaded and then dropped. The body matches an estate
-// whose controller carries only the winning tracking-id.
+// whose controller carries only the winning value.
 func TestBuildStorage_OverAdmittedPodIsDropped(t *testing.T) {
+	forEachSource(t, testBuildStorage_OverAdmittedPodIsDropped)
+}
+
+func testBuildStorage_OverAdmittedPodIsDropped(t *testing.T, source ApplicationSource) {
 	scope, err := graph.NewStorageScope(nil, nil, graph.StorageRootApplication, []string{"beta"})
 	require.NoError(t, err)
 	sel := promql.Selector{AZ: []string{"zone-a"}, Env: []string{"prod"}}
 	end := time.Unix(1, 0).UTC()
 
 	over := promqlfake.New(planEstate())
-	overG, err := New(over, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, end, sel, scope.Roots)
+	overG, err := New(over, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, end, sel, scope.Roots)
 	require.NoError(t, err)
 
 	loaded := false
@@ -415,16 +419,15 @@ func TestBuildStorage_OverAdmittedPodIsDropped(t *testing.T) {
 	}
 	assert.True(t, loaded, "kube_pod_info is restricted to the over-admitted pod's name")
 
-	onlyAlpha := maps.Clone(planEstate())
-	var kept model.Vector
-	for _, s := range onlyAlpha[promql.QStatefulSetAnnotations] {
-		if s.Metric["statefulset"] == "two-id" && strings.HasPrefix(string(s.Metric[trackingLabel]), "beta:") {
-			continue
-		}
-		kept = append(kept, s)
-	}
-	onlyAlpha[promql.QStatefulSetAnnotations] = kept
-	alphaG, err := New(promqlfake.New(onlyAlpha), Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, end, sel, scope.Roots)
+	onlyAlpha := planEstate()
+	fams := source.families()
+	statefulSets := appQuery(source, "StatefulSet")
+	kept := slices.DeleteFunc(slices.Clone(onlyAlpha[statefulSets]), func(s *model.Sample) bool {
+		return s.Metric["statefulset"] == "two-id" && fams.application(s.Metric) == "beta"
+	})
+	require.Len(t, kept, len(onlyAlpha[statefulSets])-1)
+	onlyAlpha[statefulSets] = kept
+	alphaG, err := New(promqlfake.New(bothApps(onlyAlpha)), Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, end, sel, scope.Roots)
 	require.NoError(t, err)
 
 	overBody := cytoscape.Serialise(overG, graph.ProjectStorage(overG, scope))
@@ -435,11 +438,58 @@ func TestBuildStorage_OverAdmittedPodIsDropped(t *testing.T) {
 	}
 }
 
+// An over-admitted claim — recovered by a value that is not the one it resolves
+// to — is read again by name, resolves its smallest value, and is not drawn.
+func TestBuildStorage_OverAdmittedClaimIsDropped(t *testing.T) {
+	forEachSource(t, testBuildStorage_OverAdmittedClaimIsDropped)
+}
+
+func testBuildStorage_OverAdmittedClaimIsDropped(t *testing.T, source ApplicationSource) {
+	claimQuery := appQuery(source, "PersistentVolumeClaim")
+	fx := map[promql.Query]model.Vector{
+		promql.QPVCBindings: {planKSM("namespace", "shop", "pod", "led-0", "persistentvolumeclaim", "data", "volume", "data")},
+		promql.QPVCInfo:     {planKSM("namespace", "shop", "persistentvolumeclaim", "data", "volumename", "pvc-data")},
+		promql.QPodInfo:     {planKSM("namespace", "shop", "pod", "led-0", "uid", "uid-led", "node", "worker-1")},
+		promql.QPodOwner: {planKSM("namespace", "shop", "pod", "led-0",
+			"owner_kind", "StatefulSet", "owner_name", "led", "owner_is_controller", "true")},
+		appQuery(source, "StatefulSet"): {ctrlAppKSM(source, "statefulset", "led", "ledger")},
+		claimQuery: {
+			ctrlAppKSM(source, "persistentvolumeclaim", "data", "alpha"),
+			ctrlAppKSM(source, "persistentvolumeclaim", "data", "beta"),
+		},
+		promql.QVolumeLabels: {
+			planHarvest("cluster", "ontap-prod", "node", "ontap-prod-01", "aggr", "aggr1", "svm", "svm_shop", "volume", "trident_pvc_data"),
+		},
+	}
+	body := func(app string) (*graph.Graph, cytoscape.Body, *promqlfake.Querier) {
+		scope := vlrScope(t, graph.StorageRootApplication, []string{app})
+		q := promqlfake.New(fx)
+		g, err := New(q, Options{ApplicationSource: source}, nil, nil).
+			BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+		require.NoError(t, err)
+		return g, cytoscape.Serialise(g, graph.ProjectStorage(g, scope)), q
+	}
+
+	g, dropped, q := body("beta")
+	claim, ok := g.NodesByID["zone-a-prod-c1/shop/data"]
+	require.True(t, ok, "the claim is tracked")
+	assert.Equal(t, "alpha", claim.Application())
+	assert.Contains(t, q.ScopeValues(claimQuery, promql.ClaimLabel), []string{"data"}, "read by name")
+	assert.Empty(t, dropped.Elements.Nodes)
+
+	_, drawn, _ := body("alpha")
+	assert.NotEmpty(t, drawn.Elements.Nodes, "positive control")
+}
+
 // Stage 1's series and the by-reference read of the same family add under one
 // tally key. A family only the recovery issued is present even at zero.
 func TestBuildStorage_RecoveryTalliedUnderFamilyName(t *testing.T) {
+	forEachSource(t, testBuildStorage_RecoveryTalliedUnderFamilyName)
+}
+
+func testBuildStorage_RecoveryTalliedUnderFamilyName(t *testing.T, source ApplicationSource) {
 	const tracking = trackingLabel
-	f := promqlfake.New(map[promql.Query]model.Vector{
+	f := promqlfake.New(bothApps(map[promql.Query]model.Vector{
 		promql.QDeploymentAnnotations: {
 			planKSM("namespace", "shop", "deployment", "web", tracking, "checkout:b"),
 			planKSM("namespace", "shop", "deployment", "web", tracking, "checkout:a"),
@@ -454,25 +504,25 @@ func TestBuildStorage_RecoveryTalliedUnderFamilyName(t *testing.T) {
 		promql.QPodInfo: {
 			planKSM("namespace", "shop", "pod", "web-7d9f-abc", "uid", "uid-web", "node", "n1"),
 		},
-	})
+	}))
 	roots := graph.StorageRoots{Kind: graph.StorageRootApplication, Names: []string{"checkout"}}
-	tp, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(), Options{}, promql.Selector{}, storagePlan(roots))
+	tp, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(), Options{ApplicationSource: source}, promql.Selector{}, storagePlan(roots))
 	require.NoError(t, err)
-	assert.Equal(t, 5, tp.RawSeriesCount["kube_deployment_annotations"], "stage-1 2 + by-reference 3")
-	n, ok := tp.RawSeriesCount["kube_daemonset_annotations"]
+	assert.Equal(t, 5, tp.RawSeriesCount[string(appQuery(source, "Deployment"))], "stage-1 2 + by-reference 3")
+	n, ok := tp.RawSeriesCount[string(appQuery(source, "DaemonSet"))]
 	assert.True(t, ok, "a family only the recovery issued is present")
 	assert.Zero(t, n)
 }
 
-// storageUnrestrictedLegs are the eighteen families the storage plan's first
-// wave issues under EVERY shape: the claim families (the
+// storageUnrestrictedLegs are the families the storage plan's first wave issues
+// under EVERY shape, eighteen under one Application source: the claim families (the
 // scope root plus the three that co-move with it), the Harvest inventory, and
 // ALERTS. Every other first-wave family the fullPlan issues (kube_pod_info,
-// kube_pod_owner, the four kube_node_* families, the eleven controller-owner /
-// controller-annotation / controller-label families) moved to a by-reference wave and is present
+// kube_pod_owner, the four kube_node_* families, the controller-owner and
+// controller Application families) moved to a by-reference wave and is present
 // here iff this build's pods, nodes or controllers named it.
 var storageUnrestrictedLegs = []promql.Query{
-	promql.QPVCBindings, promql.QPVCInfo, promql.QVolumeLabels, promql.QPVCAnnotations,
+	promql.QPVCBindings, promql.QPVCInfo, promql.QVolumeLabels, promql.QPVCAnnotations, promql.QPVCLabels,
 	promql.QQoSPolicyFixedMaxIOPS, promql.QQoSPolicyFixedMaxMBps,
 	promql.QAggrStatus, promql.QAggrSpaceUsed, promql.QAggrSpaceTotal,
 	promql.QNetAppNodeStatus, promql.QNetAppNodeLabels, promql.QNetAppNodeCPUBusy,
@@ -485,8 +535,10 @@ var storageUnrestrictedLegs = []promql.Query{
 // Every case pins the EXACT set of families issued, not just
 // a count, so a family added to the wrong wave — or omitted from one it
 // belongs in — fails here even when the total happens to match.
-func TestBuildStorage_FanOutLegCount(t *testing.T) {
-	require.Len(t, storageUnrestrictedLegs, 18, "the fixed first wave")
+func TestBuildStorage_FanOutLegCount(t *testing.T) { forEachSource(t, testBuildStorage_FanOutLegCount) }
+
+func testBuildStorage_FanOutLegCount(t *testing.T, source ApplicationSource) {
+	require.Len(t, readUnder(source, storageUnrestrictedLegs), 18, "the fixed first wave")
 
 	binding := func(ns, pod string) model.Vector {
 		return sampleVec(model.Sample{Metric: model.Metric{
@@ -541,8 +593,8 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 			promql.QPodInfo:     podInfo("db", "db-0", "n1"),
 			promql.QPodOwner:    owner("db", "db-0", "StatefulSet", "orders"),
 		}, graph.StorageRoots{},
-			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries, []promql.Query{promql.QStatefulSetAnnotations, promql.QStatefulSetLabels}),
-			nil, false, 26, false},
+			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries, []promql.Query{appQuery(source, "StatefulSet")}),
+			nil, false, 25, false},
 		{"one deployment-owned pod via replicaset", map[promql.Query]model.Vector{
 			promql.QPVCBindings: binding("db", "db-0"),
 			promql.QPodInfo:     podInfo("db", "db-0", "n1"),
@@ -552,8 +604,8 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 			}}),
 		}, graph.StorageRoots{},
 			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries,
-				[]promql.Query{promql.QReplicaSetOwner, promql.QReplicaSetAnnotations, promql.QDeploymentAnnotations, promql.QDeploymentLabels}),
-			nil, false, 28, false},
+				[]promql.Query{promql.QReplicaSetOwner, appQuery(source, "ReplicaSet"), appQuery(source, "Deployment")}),
+			nil, false, 27, false},
 		{"one cronjob-owned pod via job", map[promql.Query]model.Vector{
 			promql.QPVCBindings: binding("db", "db-0"),
 			promql.QPodInfo:     podInfo("db", "db-0", "n1"),
@@ -564,8 +616,8 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 			}}),
 		}, graph.StorageRoots{},
 			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries,
-				[]promql.Query{promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations, promql.QCronJobLabels}),
-			nil, false, 28, false},
+				[]promql.Query{promql.QJobOwner, appQuery(source, "Job"), appQuery(source, "CronJob")}),
+			nil, false, 27, false},
 		{"every controller kind present", map[promql.Query]model.Vector{
 			promql.QPVCBindings: merge(binding("db", "sts-0"), binding("db", "ds-0"), binding("db", "dep-0"),
 				binding("db", "rs-0"), binding("db", "job-0"), binding("db", "cj-0")),
@@ -588,10 +640,10 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 			}}),
 		}, graph.StorageRoots{},
 			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries, promql.ControllerScopedQueries),
-			nil, false, 35, false},
+			nil, false, 32, false},
 		{"every controller kind present, and a matched volume", nil /* filled below */, graph.StorageRoots{},
 			slices.Concat(promql.PodScopedQueries, promql.NodeScopedQueries, promql.ControllerScopedQueries),
-			nil, true, 41, false},
+			nil, true, 38, false},
 	}
 	// The last case reuses the richest fixture with the volume join added.
 	cases[len(cases)-1].fixtures = merge2(cases[5].fixtures, map[promql.Query]model.Vector{
@@ -609,7 +661,7 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 				name += " (io_delta)"
 			}
 			t.Run(name, func(t *testing.T) {
-				fanOutLegCount(t, tc.fixtures, tc.roots, tc.byReference, tc.skip, tc.matchVolume, tc.want, tc.tracked, delta)
+				fanOutLegCount(t, source, tc.fixtures, tc.roots, tc.byReference, tc.skip, tc.matchVolume, tc.want, tc.tracked, delta)
 			})
 		}
 	}
@@ -617,14 +669,14 @@ func TestBuildStorage_FanOutLegCount(t *testing.T) {
 
 // fanOutLegCount runs one TestBuildStorage_FanOutLegCount row, with the scoped
 // QoS delta read on or off.
-func fanOutLegCount(t *testing.T, fixtures map[promql.Query]model.Vector, roots graph.StorageRoots,
+func fanOutLegCount(t *testing.T, source ApplicationSource, fixtures map[promql.Query]model.Vector, roots graph.StorageRoots,
 	byReference, skip []promql.Query, matchVolume bool, wantFamilies int, tracked, delta bool) {
 	t.Helper()
 	f := promqlfake.New(fixtures)
 	plan := storagePlan(roots)
 	plan.ioDelta = delta
 	tp, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(),
-		Options{}, promql.Selector{}, plan)
+		Options{ApplicationSource: source}, promql.Selector{}, plan)
 	require.NoError(t, err)
 
 	seen := map[string]int{}
@@ -646,13 +698,13 @@ func fanOutLegCount(t *testing.T, fixtures map[promql.Query]model.Vector, roots 
 	if tracked {
 		base = []promql.Query{promql.QAlerts}
 	}
-	for _, q := range base {
+	for _, q := range readUnder(source, base) {
 		if slices.Contains(skip, q) {
 			continue
 		}
 		want[string(q)] = true
 	}
-	for _, q := range byReference {
+	for _, q := range readUnder(source, byReference) {
 		want[string(q)] = true
 	}
 	if matchVolume {
@@ -697,19 +749,21 @@ func merge2(a, b map[promql.Query]model.Vector) map[promql.Query]model.Vector {
 // stay in TestBuildStorage_FanOutLegCount. A recovered family is read again
 // by the forward wave, so the pin is a per-family query count.
 func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
+	forEachSource(t, testBuildStorage_FanOutLegCount_Application)
+}
+
+func testBuildStorage_FanOutLegCount_Application(t *testing.T, source ApplicationSource) {
 	const tracking = trackingLabel
 	ann := []promql.Query{
-		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
-		promql.QCronJobAnnotations, promql.QReplicaSetAnnotations, promql.QJobAnnotations,
+		appQuery(source, "Deployment"), appQuery(source, "StatefulSet"), appQuery(source, "DaemonSet"),
+		appQuery(source, "CronJob"), appQuery(source, "ReplicaSet"), appQuery(source, "Job"),
 	}
 	// An application root issues ALERTS plus the recovery, never the zone-wide
 	// Harvest inventory. base is that floor: ALERTS and one query per
-	// controller-annotation and controller-label family plus the
-	// claim-annotation recovery.
-	labelled := []promql.Query{promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels}
+	// controller family of the source plus the claim recovery.
 	base := func(extra ...promql.Query) map[string]int {
-		m := map[string]int{string(promql.QAlerts): 1, string(promql.QPVCAnnotations): 1}
-		for _, q := range slices.Concat(ann, labelled) {
+		m := map[string]int{string(promql.QAlerts): 1, string(appQuery(source, "PersistentVolumeClaim")): 1}
+		for _, q := range ann {
 			m[string(q)] = 1
 		}
 		for _, q := range extra {
@@ -732,8 +786,8 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 		promql.QPodOwner, promql.QPodOwner, promql.QPodOwner,
 		promql.QNodeInfo, promql.QNodeAddresses, promql.QNodeLabels, promql.QNodeStatusCondition,
 		promql.QReplicaSetOwner, promql.QReplicaSetOwner,
-		promql.QReplicaSetAnnotations,
-		promql.QDeploymentAnnotations, promql.QDeploymentLabels,
+		appQuery(source, "ReplicaSet"),
+		appQuery(source, "Deployment"),
 		promql.QPVCBindings,
 	)
 	cronPod := base(
@@ -741,17 +795,17 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 		promql.QPodOwner, promql.QPodOwner, promql.QPodOwner,
 		promql.QNodeInfo, promql.QNodeAddresses, promql.QNodeLabels, promql.QNodeStatusCondition,
 		promql.QJobOwner, promql.QJobOwner,
-		promql.QJobAnnotations,
-		promql.QCronJobAnnotations, promql.QCronJobLabels,
+		appQuery(source, "Job"),
+		appQuery(source, "CronJob"),
 		promql.QPVCBindings,
 	)
 
-	everyForward := slices.Concat(storageUnrestrictedLegs, promql.PodScopedQueries, promql.NodeScopedQueries, promql.ControllerScopedQueries, promql.QoSWorkloadQueries)
+	everyForward := readUnder(source, slices.Concat(storageUnrestrictedLegs, promql.PodScopedQueries, promql.NodeScopedQueries, promql.ControllerScopedQueries, promql.QoSWorkloadQueries))
 	every := map[string]int{}
 	for _, q := range everyForward {
 		every[string(q)]++
 	}
-	for _, q := range slices.Concat(ann, labelled) {
+	for _, q := range ann {
 		every[string(q)]++
 	}
 	every[string(promql.QReplicaSetOwner)]++
@@ -817,7 +871,7 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 		},
 	}
 
-	// Every controller kind, plus a matched volume: the 41-leg forward maximum
+	// Every controller kind, plus a matched volume: the 38-leg forward maximum
 	// plus stage 1 (6), stage 2 (2) and stage 3 (6, including the direct
 	// Deployment and CronJob arms).
 	everyFix := map[promql.Query]model.Vector{
@@ -883,14 +937,14 @@ func TestBuildStorage_FanOutLegCount_Application(t *testing.T) {
 	// then by claim for the other mounters.
 	delete(cases[0].want, string(promql.QPVCBindings))
 	every[string(promql.QPVCBindings)] = 2
-	// Tracking-id recovery plus the claim-name read; token scope plus owner completion.
-	every[string(promql.QPVCAnnotations)] = 2
+	// Recovery by root plus the claim-name read; token scope plus owner completion.
+	every[string(appQuery(source, "PersistentVolumeClaim"))] = 2
 	every[string(promql.QVolumeLabels)] = 2
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := promqlfake.New(tc.fixtures)
-			_, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(), Options{}, promql.Selector{}, storagePlan(tc.roots))
+			f := promqlfake.New(bothApps(tc.fixtures))
+			_, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(), Options{ApplicationSource: source}, promql.Selector{}, storagePlan(tc.roots))
 			require.NoError(t, err)
 			seen := map[string]int{}
 			for _, is := range f.Issued() {
@@ -924,6 +978,10 @@ var hubFirstWave = slices.DeleteFunc(slices.Clone(storageUnrestrictedLegs), func
 // read up to three times (phase 1, owner completion, phase 2). The counts are
 // the ones docs/upstream-metrics.md documents.
 func TestBuildStorage_FanOutLegCount_Hub(t *testing.T) {
+	forEachSource(t, testBuildStorage_FanOutLegCount_Hub)
+}
+
+func testBuildStorage_FanOutLegCount_Hub(t *testing.T, source ApplicationSource) {
 	require.Len(t, hubFirstWave, 13, "the hub's first wave")
 
 	vol := func(name, svm string) *model.Sample {
@@ -961,8 +1019,8 @@ func TestBuildStorage_FanOutLegCount_Hub(t *testing.T) {
 		return m
 	}
 	fullPath := slices.Concat(
-		promql.ClaimScopedQueries, promql.PodScopedQueries, promql.NodeScopedQueries,
-		[]promql.Query{promql.QStatefulSetAnnotations, promql.QStatefulSetLabels}, promql.QoSWorkloadQueries,
+		readUnder(source, promql.ClaimScopedQueries), promql.PodScopedQueries, promql.NodeScopedQueries,
+		[]promql.Query{appQuery(source, "StatefulSet")}, promql.QoSWorkloadQueries,
 	)
 
 	// A claim root's first wave is ALERTS alone: the seed is the claim-info
@@ -983,7 +1041,7 @@ func TestBuildStorage_FanOutLegCount_Hub(t *testing.T) {
 	unmounted := map[promql.Query]model.Vector{
 		promql.QPVCInfo: path[promql.QPVCInfo],
 	}
-	unmountedCount := claimCount(slices.Concat(promql.ClaimScopedQueries, []promql.Query{promql.QVolumeLabels})...)
+	unmountedCount := claimCount(slices.Concat(readUnder(source, promql.ClaimScopedQueries), []promql.Query{promql.QVolumeLabels})...)
 	// The same claim on a matched volume: owner completion adds a second
 	// volume_labels query, and the six QoS legs and the Harvest components the
 	// volume reaches follow — with no pod, node or controller wave, because
@@ -993,15 +1051,15 @@ func TestBuildStorage_FanOutLegCount_Hub(t *testing.T) {
 		promql.QVolumeLabels: path[promql.QVolumeLabels],
 	}
 	unmountedOnVolumeCount := claimCount(slices.Concat(
-		promql.ClaimScopedQueries, []promql.Query{promql.QVolumeLabels, promql.QVolumeLabels},
+		readUnder(source, promql.ClaimScopedQueries), []promql.Query{promql.QVolumeLabels, promql.QVolumeLabels},
 		promql.QoSWorkloadQueries, promql.PolicyPairQueries, promql.AggrPairQueries, promql.NetAppNodePairQueries,
 	)...)
 	// The mounted claim on a matched volume: everything above, plus the pod,
 	// node and controller waves, owner completion (a second volume_labels
 	// query), the six QoS legs, and the Harvest components the volume reaches.
 	mountedCount := claimCount(slices.Concat(
-		promql.ClaimScopedQueries, promql.PodScopedQueries, promql.NodeScopedQueries,
-		[]promql.Query{promql.QStatefulSetAnnotations, promql.QStatefulSetLabels, promql.QVolumeLabels, promql.QVolumeLabels},
+		readUnder(source, promql.ClaimScopedQueries), promql.PodScopedQueries, promql.NodeScopedQueries,
+		[]promql.Query{appQuery(source, "StatefulSet"), promql.QVolumeLabels, promql.QVolumeLabels},
 		promql.QoSWorkloadQueries, promql.PolicyPairQueries, promql.AggrPairQueries, promql.NetAppNodePairQueries,
 	)...)
 
@@ -1037,8 +1095,8 @@ func TestBuildStorage_FanOutLegCount_Hub(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := promqlfake.New(tc.fixtures)
-			tp, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(), Options{}, promql.Selector{}, storagePlan(tc.roots))
+			f := promqlfake.New(bothApps(tc.fixtures))
+			tp, err := readTopology(t.Context(), f, time.Minute, time.Unix(1, 0).UTC(), Options{ApplicationSource: source}, promql.Selector{}, storagePlan(tc.roots))
 			require.NoError(t, err)
 			seen := map[string]int{}
 			for _, is := range f.Issued() {
@@ -1056,7 +1114,7 @@ func TestBuildStorage_FanOutLegCount_Hub(t *testing.T) {
 				}
 				assert.Contains(t, tp.RawSeriesCount, name, "%s tallied", name)
 			}
-			for _, q := range promql.ClaimScopedQueries {
+			for _, q := range readUnder(source, promql.ClaimScopedQueries) {
 				if _, issued := tc.want[string(q)]; !issued {
 					assert.NotContains(t, tp.RawSeriesCount, string(q), "%s: not issued, so absent, never 0", q)
 				}

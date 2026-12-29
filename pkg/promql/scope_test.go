@@ -168,6 +168,9 @@ func TestQueryDims_ReferenceScopedLegsUnchanged(t *testing.T) {
 		QCronJobAnnotations:     dimsNamespaced,
 		QDeploymentLabels:       dimsNamespaced,
 		QStatefulSetLabels:      dimsNamespaced,
+		QDaemonSetLabels:        dimsNamespaced,
+		QReplicaSetLabels:       dimsNamespaced,
+		QJobLabels:              dimsNamespaced,
 		QCronJobLabels:          dimsNamespaced,
 	}
 	assert.Len(t, want, len(ReferenceScopedQueries), "the pin must cover every scoped query")
@@ -176,10 +179,10 @@ func TestQueryDims_ReferenceScopedLegsUnchanged(t *testing.T) {
 	}
 }
 
-// The five claim-keyed families a hub-mode storage build reads by reference:
-// each renders its fixed selector (none of the five has one), then the request
+// The six claim-keyed families a hub-mode storage build reads by reference:
+// each renders its fixed selector (only the claim-label family has one), then the request
 // matchers, then the scope — on `volumename` for the claim-info family and on
-// `persistentvolumeclaim` for the other four.
+// `persistentvolumeclaim` for the others.
 func TestRenderScoped_ClaimScopedQueries(t *testing.T) {
 	t.Parallel()
 	sel := Selector{Cluster: []string{"c1"}, Namespace: []string{"shop"}}
@@ -187,12 +190,12 @@ func TestRenderScoped_ClaimScopedQueries(t *testing.T) {
 		QPVCInfo:                    `last_over_time(kube_persistentvolumeclaim_info{cluster="c1",namespace="shop",volumename=~"pvc-a|pvc-b"}[1m])`,
 		QPVCBindings:                `last_over_time(kube_pod_spec_volumes_persistentvolumeclaims_info{cluster="c1",namespace="shop",persistentvolumeclaim=~"pvc-a|pvc-b"}[1m])`,
 		QPVCAnnotations:             `last_over_time(kube_persistentvolumeclaim_annotations{cluster="c1",namespace="shop",persistentvolumeclaim=~"pvc-a|pvc-b"}[1m])`,
+		QPVCLabels:                  `last_over_time(kube_persistentvolumeclaim_labels{label_app_kubernetes_io_instance!="",cluster="c1",namespace="shop",persistentvolumeclaim=~"pvc-a|pvc-b"}[1m])`,
 		QKubeletVolumeUsedBytes:     `last_over_time(kubelet_volume_stats_used_bytes{cluster="c1",namespace="shop",persistentvolumeclaim=~"pvc-a|pvc-b"}[1m])`,
 		QKubeletVolumeCapacityBytes: `last_over_time(kubelet_volume_stats_capacity_bytes{cluster="c1",namespace="shop",persistentvolumeclaim=~"pvc-a|pvc-b"}[1m])`,
 	}
 	require.Len(t, want, len(ClaimScopedQueries), "the pin must cover every claim-scoped query")
 	for _, q := range ClaimScopedQueries {
-		assert.Empty(t, fixedSelector[q], "%s carries no fixed selector today; a new one must precede the request matchers", q)
 		got, ok := RenderScoped(q, time.Minute, LabelKeys{}, sel, []string{"pvc-b", "pvc-a", "pvc-b"})
 		require.True(t, ok, string(q))
 		assert.Equal(t, want[q], got, string(q))

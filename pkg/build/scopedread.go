@@ -22,8 +22,8 @@ import (
 // There is no per-family error class here. Only a by-reference plan — the
 // /v1/storage-graph and /v1/k8s-graph reads — issues these waves, and both
 // endpoints fail closed on every query error but ALERTS, so a chunk error of
-// any family issued through this engine fails the build — including
-// kube_replicaset_annotations and kube_job_annotations, which /v1/graph's
+// any family issued through this engine fails the build — including the
+// ReplicaSet and Job families of the Application source, which /v1/graph's
 // first wave reads as degrading families.
 //
 // render, when non-nil, replaces promql.RenderScoped for this family's

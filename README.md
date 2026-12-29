@@ -59,8 +59,8 @@ cluster N: kube-state-metrics ──┤
   node, and service IPs appear on the top-level `ipaddress` attribute, not in
   `labels`. Pods additionally carry typed `data` attributes — `owner`
   (`{kind, name}`), `application` (the ArgoCD Application, read from the
-  controller's `app.kubernetes.io/instance` label and else its tracking-id
-  annotation; see `--application-source`), and `containers`
+  controller's `app.kubernetes.io/instance` label, or from its tracking-id
+  annotation under `--application-source=annotation`), and `containers`
   (`[{name, image}]`) — all `omitempty` and never inside `labels`.
 - Narrows the build **at the source**: `cluster`, `namespace`, `az` and `env`
   are rendered into the upstream PromQL queries as label matchers, so
@@ -223,16 +223,16 @@ In-process, use `kubegraph.Engine.NodeDetailFromValues`.
 
 ## Upstream metrics consumed
 
-The complete operator catalog — all **50** series, PromQL wrappers, fixed
+The complete operator catalog — all **55** series, PromQL wrappers, fixed
 selectors, query-error vs empty-vector semantics, and the per-request fan-out
 — is [`docs/upstream-metrics.md`](docs/upstream-metrics.md).
 
-Summary: one `/v1/graph` request fans out **40** topology queries in parallel
-(19 kube-state-metrics abort-on-error + 6 kube-state-metrics
-log-and-continue — the 2 accumulating-cardinality annotation families,
-`kube_pod_container_info` and the 3 controller-label families — + 12 Harvest +
-2 kubelet + `ALERTS` log-and-continue; 37 with
-`--application-source=annotation`, which issues no label query), then **3** service-graph queries (skipped when a filtered
+Summary: one `/v1/graph` request fans out **37** topology queries in parallel
+(19 kube-state-metrics abort-on-error + 3 kube-state-metrics
+log-and-continue — the accumulating-cardinality ReplicaSet and Job families of
+the selected Application source, and `kube_pod_container_info` — + 12 Harvest +
+2 kubelet + `ALERTS` log-and-continue; the count is the same under either
+`--application-source`, and the other source's families are not queried), then **3** service-graph queries (skipped when a filtered
 build loaded neither pods nor services), plus `up{}` only for an unfiltered
 empty topology. There is **no metric-name prefix**; every series is queried at
 its bare name. Query results are cached per backend store for a short TTL (see above); built graphs are not cached.
@@ -246,10 +246,10 @@ The **"Required?"** column below is about an **empty vector** (the series is
 absent from the store, or matched nothing in the window). A **query error**
 (timeout / 5xx) on any of the 19 abort-on-error kube-state-metrics legs or on
 `traces_service_graph_request_total` **fails the build**;
-`kube_replicaset_annotations` and `kube_job_annotations` (cardinality
+the ReplicaSet and Job families of the selected Application source
+(`kube_{replicaset,job}_labels` or `kube_{replicaset,job}_annotations`; cardinality
 accumulates with history, not live object count), `kube_pod_container_info`
-(cardinality multiplies with containers, image variants and pod churn), the
-three controller-label families (the annotation then answers), Harvest, kubelet, and the two RED series log-and-continue on `/v1/graph`.
+(cardinality multiplies with containers, image variants and pod churn), Harvest, kubelet, and the two RED series log-and-continue on `/v1/graph`.
 `/v1/storage-graph` fails closed instead: a query error of any family but
 `ALERTS` returns 502 `upstream` with `message: "upstream query failed:
 <family>"`. Details in the catalog. `/v1/storage-graph` reads less: it never issues
@@ -258,8 +258,8 @@ body carries no `data.containers` and no service node), and it reads pods,
 Kubernetes nodes and controllers **by reference**: `kube_pod_info` /
 `kube_pod_owner` only for pods a claim binding names, a `pod=` root names, or — when the request roots at `application=<argo-app>` — the pods that recovery read found for that Application (loaded even when they mount nothing). An `application=` root is workload-side: a path is kept when its pod or its claim carries the Application, and it suppresses the pod-only namespace derivation. The other by-reference reads are unchanged:
 the four `kube_node_*` families only for the Kubernetes nodes those pods are
-scheduled on or a `node=` root names; and the eleven controller-owner /
-controller-label / controller-annotation families only for the owner names those
+scheduled on or a `node=` root names; and the two controller-owner families
+and the selected Application source's six controller families only for the owner names those
 pods' resolved owners carry. A request rooted at `ontap_cluster=`, `aggr=` or `svm=` is read
 through the **volume hub**: the claim families are read FROM the rooted
 `volume_labels` rows (a FlexVol name embedding `pvc_<uid>` names the PV
@@ -284,17 +284,20 @@ reached from a storage root — see
 | `kube_persistentvolumeclaim_info` | PVC `data.storageclass` (the policy name, never a node) + `labels.volumename` (bound PV name; roots the Harvest join) | `cluster`, `namespace`, `persistentvolumeclaim`, `storageclass`, `volumename` | Optional (absent ⇒ no `data.storageclass` / `volumename`; no Harvest join) |
 | `kube_pod_owner` | Pod controller-owner attribute `data.owner` = `{kind, name}` (ReplicaSet skipped to its Deployment; omitted when no controller owner). The resolved owner is also the join key for the pod's ArgoCD Application, and both drive the `application` / `controller` compound groups in the workload hierarchy | `cluster`, `namespace`, `pod`, `owner_kind`, `owner_name`, `owner_is_controller` | Optional (absent ⇒ no `data.owner`, and no `data.application` — the Application is keyed on the controller) |
 | `kube_replicaset_owner` | Resolves a ReplicaSet pod-owner up to its owning Deployment | `cluster`, `namespace`, `replicaset`, `owner_kind`, `owner_name` | Optional (absent ⇒ ReplicaSet kept as owner) |
-| `kube_job_owner{owner_kind="CronJob",owner_is_controller="true"}` | Resolves a Job up to its owning CronJob, **for pod ArgoCD Application resolution only** — the Kubernetes CronJob controller copies only `spec.jobTemplate.metadata` annotations onto the Jobs it creates, so ArgoCD's tracking-id never reaches a Job. Never alters `data.owner` | `cluster`, `namespace`, `job_name`, `owner_kind`, `owner_name`, `owner_is_controller` | Optional (absent ⇒ CronJob-managed pods carry no `data.application`); a KSM default |
-| `kube_{deployment,statefulset,cronjob}_labels{label_app_kubernetes_io_instance!=""}` | Pod ArgoCD Application `data.application`: the controller's `app.kubernetes.io/instance` label value, read before the annotation. Not queried under `--application-source=annotation` | `cluster`, `namespace`, `deployment` / `statefulset` / `cronjob`, `label_app_kubernetes_io_instance` | Optional, per family (absent ⇒ the annotation answers). Each **requires** `--metric-labels-allowlist=<plural-resource>=[app.kubernetes.io/instance]` (NOT a KSM default). A **query error** log-and-continues on `/v1/graph` and fails every other endpoint |
-| `kube_{deployment,statefulset,daemonset,replicaset,job,cronjob}_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Pod ArgoCD Application `data.application` where no label gives one (segment before the first `:` of the tracking-id), joined on `(cluster, namespace, kind, name)` against the pod's resolved controller owner — ArgoCD stamps the annotation on the workload object it applies, never on the pods a controller spawns. Nests the pod under the `application` compound group | `cluster`, `namespace`, the family's identity label (`deployment` / `statefulset` / `daemonset` / `replicaset` / **`job_name`** / `cronjob`), `annotation_argocd_argoproj_io_tracking_id` | Optional, **per family** (absent ⇒ no `data.application` for pods of that controller kind). Each **requires** `--metric-annotations-allowlist=<plural-resource>=[argocd.argoproj.io/tracking-id]` (NOT a KSM default). On a **query error** `replicaset` / `job` log-and-continue (cardinality accumulates with history); the other four fail the build |
+| `kube_job_owner{owner_kind="CronJob",owner_is_controller="true"}` | Resolves a Job up to its owning CronJob, **for pod ArgoCD Application resolution only**, when the Job has no Application of its own — the Kubernetes CronJob controller copies only `spec.jobTemplate.metadata` labels and annotations onto the Jobs it creates, so ArgoCD's tracking-id never reaches a Job, and the instance label does only when the template carries it. Not followed when the query of the selected source's Job family failed. Never alters `data.owner` | `cluster`, `namespace`, `job_name`, `owner_kind`, `owner_name`, `owner_is_controller` | Optional (absent ⇒ CronJob-managed pods whose Job has no Application of its own carry no `data.application`); a KSM default |
+| `kube_{deployment,statefulset,daemonset,replicaset,job,cronjob}_labels{label_app_kubernetes_io_instance!=""}` | Under `--application-source=label` (the default): Pod ArgoCD Application `data.application`, the `app.kubernetes.io/instance` label value of the pod's resolved controller owner, joined on `(cluster, namespace, kind, name)`. Nests the pod under the `application` compound group. Not queried under `annotation` | `cluster`, `namespace`, the family's identity label (`deployment` / `statefulset` / `daemonset` / `replicaset` / **`job_name`** / `cronjob`), `label_app_kubernetes_io_instance` | Optional, **per family** (absent ⇒ no `data.application` for pods of that controller kind). Each **requires** `--metric-labels-allowlist=<plural-resource>=[app.kubernetes.io/instance]` (NOT a KSM default). On a **query error** on `/v1/graph`, `replicaset` / `job` log-and-continue (cardinality accumulates with history); the other four fail the build |
+| `kube_{deployment,statefulset,daemonset,replicaset,job,cronjob}_annotations{annotation_argocd_argoproj_io_tracking_id!=""}` | Under `--application-source=annotation` only: Pod ArgoCD Application `data.application` (segment before the first `:` of the tracking-id), joined on `(cluster, namespace, kind, name)` against the pod's resolved controller owner — ArgoCD stamps the annotation on the workload object it applies, never on the pods a controller spawns. Nests the pod under the `application` compound group | `cluster`, `namespace`, the family's identity label (`deployment` / `statefulset` / `daemonset` / `replicaset` / **`job_name`** / `cronjob`), `annotation_argocd_argoproj_io_tracking_id` | Optional, **per family** (absent ⇒ no `data.application` for pods of that controller kind). Each **requires** `--metric-annotations-allowlist=<plural-resource>=[argocd.argoproj.io/tracking-id]` (NOT a KSM default). On a **query error** on `/v1/graph`, `replicaset` / `job` log-and-continue (cardinality accumulates with history); the other four fail the build |
 | `kube_pod_container_info` | Pod container list `data.containers` = `[{name, image}]`, sorted by `(name, image)`; on a mid-window image change the latest-seen image wins per container | `cluster`, `namespace`, `pod`, `container`, `image` | Optional (absent or a query error ⇒ no `data.containers`); a KSM default. Never read by `/v1/storage-graph` |
 | `kube_service_info` | Service nodes for `://` connection-string resolution; `cluster_ip` (headless `None` ⇒ no `data.ipaddress`) | `cluster`, `namespace`, `service`, `cluster_ip` | Optional (absent ⇒ `://` endpoints fall back to `external`) |
-| `kube_service_annotations` | Service ArgoCD Application `data.application` (segment before the first `:` of the tracking-id), which nests the service under the `application` compound group | `cluster`, `namespace`, `service`, `annotation_argocd_argoproj_io_tracking_id` | Optional (absent ⇒ no `data.application`). **Requires** `--metric-annotations-allowlist=services=[argocd.argoproj.io/tracking-id]` (NOT a KSM default) |
-| `kube_persistentvolumeclaim_annotations` | PVC ArgoCD Application `data.application` (same parse as the service), which nests the PVC under the `application` compound group. An app-less PVC additionally **inherits** the lexically-smallest Application among the pods that mount it | `cluster`, `namespace`, `persistentvolumeclaim`, `annotation_argocd_argoproj_io_tracking_id` | Optional (absent ⇒ no own annotation; inheritance may still fill `data.application`). **Requires** `--metric-annotations-allowlist=persistentvolumeclaims=[argocd.argoproj.io/tracking-id]` (NOT a KSM default) |
+| `kube_service_labels{label_app_kubernetes_io_instance!=""}` | Under `--application-source=label` (the default): Service ArgoCD Application `data.application` (the `app.kubernetes.io/instance` label value), which nests the service under the `application` compound group | `cluster`, `namespace`, `service`, `label_app_kubernetes_io_instance` | Optional (absent ⇒ no `data.application`). **Requires** `--metric-labels-allowlist=services=[app.kubernetes.io/instance]` (NOT a KSM default) |
+| `kube_service_annotations` | Under `--application-source=annotation` only: Service ArgoCD Application `data.application` (segment before the first `:` of the tracking-id), which nests the service under the `application` compound group | `cluster`, `namespace`, `service`, `annotation_argocd_argoproj_io_tracking_id` | Optional (absent ⇒ no `data.application`). **Requires** `--metric-annotations-allowlist=services=[argocd.argoproj.io/tracking-id]` (NOT a KSM default) |
+| `kube_persistentvolumeclaim_labels{label_app_kubernetes_io_instance!=""}` | Under `--application-source=label` (the default): PVC ArgoCD Application `data.application` (the `app.kubernetes.io/instance` label value), which nests the PVC under the `application` compound group. An app-less PVC additionally **inherits** the lexically-smallest Application among the pods that mount it | `cluster`, `namespace`, `persistentvolumeclaim`, `label_app_kubernetes_io_instance` | Optional (absent ⇒ no own label; inheritance may still fill `data.application`). **Requires** `--metric-labels-allowlist=persistentvolumeclaims=[app.kubernetes.io/instance]` (NOT a KSM default) |
+| `kube_persistentvolumeclaim_annotations` | Under `--application-source=annotation` only: PVC ArgoCD Application `data.application` (same parse as the service), with the same nesting and inheritance | `cluster`, `namespace`, `persistentvolumeclaim`, `annotation_argocd_argoproj_io_tracking_id` | Optional (absent ⇒ no own annotation; inheritance may still fill `data.application`). **Requires** `--metric-annotations-allowlist=persistentvolumeclaims=[argocd.argoproj.io/tracking-id]` (NOT a KSM default) |
 | `kube_endpointslice_endpoints` | Service → backing-pod fan-out (`service-selects-pod` edges) | `cluster`, `namespace`, `endpointslice`, `targetref_kind`, `targetref_namespace`, `targetref_name` | Optional |
 | `kube_endpointslice_labels` | Joins an EndpointSlice to its owning Service | `cluster`, `namespace`, `endpointslice`, `label_kubernetes_io_service_name` | Optional — **requires** `--metric-labels-allowlist=endpointslices=[kubernetes.io/service-name]` (NOT a KSM default); absent ⇒ no `service-selects-pod` resolution |
 
-These 25 series come from eleven kube-state-metrics collectors (`pods`, `nodes`,
+These 30 series, of which one request reads at most 22 (the eight Application
+families of one source only), come from eleven kube-state-metrics collectors (`pods`, `nodes`,
 `services`, `persistentvolumeclaims`, `replicasets`, `endpointslices`,
 `deployments`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs`), needing
 `list` + `watch` on those resource kinds and nothing else. The last five exist
@@ -499,7 +502,7 @@ service-graph behaviour.
 | `--api-keys`                    | `KSG_API_KEYS`                   | (empty)              | Comma-separated literal keys. Dev only; ignored when `--api-keys-file` is set. Passing it as a command-line flag logs a startup Warn (the keys are visible in the process listing); the env var does not. A key source that yields zero keys logs a Warn that auth is disabled. |
 | `--api-keys-reload-interval`    | `KSG_API_KEYS_RELOAD_INTERVAL`   | `30s`                | How often `--api-keys-file` is re-read. Set to `0` to disable hot reload. |
 | `--log-level`                   | `KSG_LOG_LEVEL`                  | `info`               | `debug \| info \| warn \| error`. Applies to the OTLP log pipeline too: a record below it reaches neither sink. |
-| `--application-source`          | `KSG_APPLICATION_SOURCE`         | `label`              | What a pod's ArgoCD Application is read from: `label` takes the controller's `app.kubernetes.io/instance` label and falls back to its tracking-id annotation; `annotation` reads the annotation alone and issues no label query. Any other value fails startup. Embedders set `kubegraph.Options.ApplicationSource` and change their cache namespace with it. |
+| `--application-source`          | `KSG_APPLICATION_SOURCE`         | `label`              | What the ArgoCD Application of a pod (through its controller), Service or PVC is read from: `label` reads the `app.kubernetes.io/instance` label, `annotation` the `argocd.argoproj.io/tracking-id` annotation. Only the chosen one is queried; neither falls back to the other. `label` needs `--metric-labels-allowlist` on kube-state-metrics for `deployments`, `statefulsets`, `daemonsets`, `replicasets`, `jobs`, `cronjobs`, `services` and `persistentvolumeclaims`; `annotation` needs `--metric-annotations-allowlist` for the same eight. Any other value fails startup. Embedders set `kubegraph.Options.ApplicationSource` and change their cache namespace with it. |
 | `--az-label`                    | `KSG_AZ_LABEL`                   | `az`                 | Upstream label the `?az=` parameter is matched against. The request parameter name never changes — only the label binding. Must be a valid PromQL label name and differ from `--env-label`. |
 | `--env-label`                   | `KSG_ENV_LABEL`                  | `env`                | Upstream label the `?env=` parameter is matched against. |
 | —                               | `KSG_PROM_USERNAME`              | (empty)              | HTTP Basic Auth username for the upstream VictoriaMetrics endpoint. **Env-only — no flag exists**, because credential-carrying flags leak via `ps` and container specs. Must be set together with `KSG_PROM_PASSWORD`. |
@@ -588,7 +591,7 @@ for the cAdvisor labelling the usage lookup needs.
 
 ## Documentation
 
-- **Upstream metrics catalog (all 50 series):** [`docs/upstream-metrics.md`](docs/upstream-metrics.md)
+- **Upstream metrics catalog (all 55 series):** [`docs/upstream-metrics.md`](docs/upstream-metrics.md)
 - **kube-state-metrics install / RBAC / allowlists:** [`docs/kube-state-metrics-preconditions.md`](docs/kube-state-metrics-preconditions.md)
 - **NetApp Harvest relabel and hops:** [`docs/netapp-harvest-preconditions.md`](docs/netapp-harvest-preconditions.md)
 

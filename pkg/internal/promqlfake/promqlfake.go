@@ -10,7 +10,9 @@ package promqlfake
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -263,4 +265,59 @@ func parseSelector(query string) ([]matcher, error) {
 		}
 		out = append(out, m)
 	}
+}
+
+// instanceLabelTwins pairs each annotation family that can name an ArgoCD
+// Application with the label family describing the same objects.
+var instanceLabelTwins = map[promql.Query]promql.Query{
+	promql.QDeploymentAnnotations:  promql.QDeploymentLabels,
+	promql.QStatefulSetAnnotations: promql.QStatefulSetLabels,
+	promql.QDaemonSetAnnotations:   promql.QDaemonSetLabels,
+	promql.QReplicaSetAnnotations:  promql.QReplicaSetLabels,
+	promql.QJobAnnotations:         promql.QJobLabels,
+	promql.QCronJobAnnotations:     promql.QCronJobLabels,
+	promql.QServiceAnnotations:     promql.QServiceLabels,
+	promql.QPVCAnnotations:         promql.QPVCLabels,
+}
+
+// WithInstanceLabels returns a copy of fx in which every object carrying a
+// tracking-id also carries an app.kubernetes.io/instance label, so one estate
+// serves both Application sources. The label holds rename(app), or app itself
+// when rename is nil. An object fx already gives a label row keeps it alone.
+func WithInstanceLabels(fx map[promql.Query]model.Vector, rename func(app string) string) map[promql.Query]model.Vector {
+	object := func(m model.Metric) model.Fingerprint {
+		id := m.Clone()
+		delete(id, promql.TrackingIDLabel)
+		delete(id, promql.InstanceLabel)
+		return id.Fingerprint()
+	}
+	out := maps.Clone(fx)
+	if out == nil {
+		out = map[promql.Query]model.Vector{}
+	}
+	for annotations, labels := range instanceLabelTwins {
+		labelled := map[model.Fingerprint]bool{}
+		for _, s := range fx[labels] {
+			labelled[object(s.Metric)] = true
+		}
+		rows := slices.Clone(fx[labels])
+		for _, s := range fx[annotations] {
+			tracking, ok := s.Metric[promql.TrackingIDLabel]
+			if !ok || labelled[object(s.Metric)] {
+				continue
+			}
+			app, _, _ := strings.Cut(string(tracking), ":")
+			if rename != nil && app != "" {
+				app = rename(app)
+			}
+			m := s.Metric.Clone()
+			delete(m, promql.TrackingIDLabel)
+			m[promql.InstanceLabel] = model.LabelValue(app)
+			rows = append(rows, &model.Sample{Metric: m, Value: s.Value, Timestamp: s.Timestamp})
+		}
+		if len(rows) > 0 {
+			out[labels] = rows
+		}
+	}
+	return out
 }

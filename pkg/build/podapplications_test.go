@@ -39,12 +39,19 @@ func podOwnerRow(ns, pod, kind, name string) *model.Sample {
 }
 
 func trackingRow(ns, nameLabel, name, trackingID string) *model.Sample {
-	return zoneRow(ns, nameLabel, name, argoTrackingIDLabel, trackingID)
+	return zoneRow(ns, nameLabel, name, promql.TrackingIDLabel, trackingID)
 }
 
-// batchAppEstate covers every resolution path of the controller chain.
+// withLabelTwins gives every annotated object of fx an instance label naming a
+// DIFFERENT Application, labelTwin of the annotation's.
+func withLabelTwins(fx map[promql.Query]model.Vector) map[promql.Query]model.Vector {
+	return promqlfake.WithInstanceLabels(fx, labelTwin)
+}
+
+// batchAppEstate covers every resolution path of the controller chain, in both
+// sources.
 func batchAppEstate() map[promql.Query]model.Vector {
-	return map[promql.Query]model.Vector{
+	return withLabelTwins(map[promql.Query]model.Vector{
 		promql.QPodOwner: {
 			podOwnerRow("shop", "web-abc", "ReplicaSet", "web-7d9"),
 			podOwnerRow("shop", "db-0", "StatefulSet", "db"),
@@ -70,7 +77,7 @@ func batchAppEstate() map[promql.Query]model.Vector {
 			zoneRow("shop", "job_name", "nightly-29000", "owner_kind", "CronJob", "owner_name", "nightly", "owner_is_controller", "true"),
 		},
 		promql.QCronJobAnnotations: {trackingRow("shop", "cronjob", "nightly", "batch-app:batch/CronJob:shop/nightly")},
-	}
+	})
 }
 
 func batchAppPairs(pods ...string) []promql.NamePair {
@@ -83,28 +90,37 @@ func batchAppPairs(pods ...string) []promql.NamePair {
 
 var batchAppEstatePods = []string{"web-abc", "db-0", "agent-x", "bare-1", "own-job-1", "cron-job-1", "rc-1", "absent"}
 
-func resolveBatch(t *testing.T, q promql.Querier, pairs []promql.NamePair) map[promql.NamePair]string {
+func resolveBatch(t *testing.T, source ApplicationSource, q promql.Querier, pairs []promql.NamePair) map[promql.NamePair]string {
 	t.Helper()
-	got, err := resolveApplicationsByPair(t.Context(), q, 5*time.Minute, batchAppAt, Options{}, batchAppSel, pairs, nil)
+	got, err := resolveApplicationsByPair(t.Context(), q, 5*time.Minute, batchAppAt, Options{ApplicationSource: source}, batchAppSel, pairs, nil)
 	require.NoError(t, err)
 	return got
 }
 
 func TestResolveApplicationsByPair_ControllerChain(t *testing.T) {
-	got := resolveBatch(t, promqlfake.New(batchAppEstate()), batchAppPairs(batchAppEstatePods...))
-	assert.Equal(t, map[promql.NamePair]string{
-		{Namespace: "shop", Name: "web-abc"}:    "web-app",
-		{Namespace: "shop", Name: "db-0"}:       "db-app",
-		{Namespace: "shop", Name: "agent-x"}:    "agent-app",
-		{Namespace: "shop", Name: "bare-1"}:     "bare-app",
-		{Namespace: "shop", Name: "own-job-1"}:  "job-app",
-		{Namespace: "shop", Name: "cron-job-1"}: "batch-app",
-	}, got, "rc-1 (no annotation family) and absent (no owner) resolve nothing")
+	want := map[string]string{
+		"web-abc": "web-app", "db-0": "db-app", "agent-x": "agent-app",
+		"bare-1": "bare-app", "own-job-1": "job-app", "cron-job-1": "batch-app",
+	}
+	for _, source := range []ApplicationSource{"", ApplicationSourceLabel, ApplicationSourceAnnotation} {
+		t.Run(string(source), func(t *testing.T) {
+			q := promqlfake.New(batchAppEstate())
+			got := resolveBatch(t, source, q, batchAppPairs(batchAppEstatePods...))
+			wantApps := map[promql.NamePair]string{}
+			for pod, app := range want {
+				wantApps[promql.NamePair{Namespace: "shop", Name: pod}] = bySource(app)[source]
+			}
+			assert.Equal(t, wantApps, got, "rc-1 (no family) and absent (no owner) resolve nothing")
+			for _, f := range source.other().families().all() {
+				assert.Empty(t, q.QueriesFor(f.query), "the other source is not read")
+			}
+		})
+	}
 }
 
 // runBatchLockstep resolves pairs over fx one upstream round at a time and
 // returns the rounds and the result.
-func runBatchLockstep(t *testing.T, fx map[promql.Query]model.Vector, pairs []promql.NamePair) ([][]string, map[promql.NamePair]string, *promqlfake.Querier) {
+func runBatchLockstep(t *testing.T, source ApplicationSource, fx map[promql.Query]model.Vector, pairs []promql.NamePair) ([][]string, map[promql.NamePair]string, *promqlfake.Querier) {
 	t.Helper()
 	var (
 		rounds [][]string
@@ -119,7 +135,7 @@ func runBatchLockstep(t *testing.T, fx map[promql.Query]model.Vector, pairs []pr
 		}
 		done := make(chan result, 1)
 		go func() {
-			apps, err := resolveApplicationsByPair(t.Context(), lq, 5*time.Minute, batchAppAt, Options{}, batchAppSel, pairs, nil)
+			apps, err := resolveApplicationsByPair(t.Context(), lq, 5*time.Minute, batchAppAt, Options{ApplicationSource: source}, batchAppSel, pairs, nil)
 			done <- result{apps, err}
 		}()
 		for len(rounds) <= maxLockstepRounds {
@@ -141,11 +157,19 @@ func runBatchLockstep(t *testing.T, fx map[promql.Query]model.Vector, pairs []pr
 }
 
 func TestResolveApplicationsByPair_Rounds(t *testing.T) {
-	pair := batchAppPairs("api-1")
-	controllerRound := []string{
-		string(promql.QDeploymentAnnotations), string(promql.QDeploymentLabels),
-		string(promql.QReplicaSetAnnotations), string(promql.QReplicaSetOwner),
+	for _, source := range []ApplicationSource{ApplicationSourceLabel, ApplicationSourceAnnotation} {
+		t.Run(string(source), func(t *testing.T) { testBatchRounds(t, source) })
 	}
+}
+
+func testBatchRounds(t *testing.T, source ApplicationSource) {
+	pair := batchAppPairs("api-1")
+	deployment, _ := source.families().controller("Deployment")
+	replicaSet, _ := source.families().controller("ReplicaSet")
+	controllerRound := []string{
+		string(deployment.query), string(replicaSet.query), string(promql.QReplicaSetOwner),
+	}
+	slices.Sort(controllerRound)
 	tests := []struct {
 		name        string
 		fx          map[promql.Query]model.Vector
@@ -168,7 +192,7 @@ func TestResolveApplicationsByPair_Rounds(t *testing.T) {
 			},
 			rounds:      [][]string{{string(promql.QPodOwner)}, controllerRound},
 			deployments: [][]string{{"api"}},
-			want:        map[promql.NamePair]string{pair[0]: "api-app"},
+			want:        map[promql.NamePair]string{pair[0]: bySource("api-app")[source]},
 		},
 		{
 			name: "read-ahead guess misses the Deployment",
@@ -177,19 +201,17 @@ func TestResolveApplicationsByPair_Rounds(t *testing.T) {
 				promql.QReplicaSetOwner:       {zoneRow("shop", "replicaset", "api-5f", "owner_kind", "Deployment", "owner_name", "backend")},
 				promql.QDeploymentAnnotations: {trackingRow("shop", "deployment", "backend", "backend-app")},
 			},
-			rounds:      [][]string{{string(promql.QPodOwner)}, controllerRound, {string(promql.QDeploymentAnnotations), string(promql.QDeploymentLabels)}},
+			rounds:      [][]string{{string(promql.QPodOwner)}, controllerRound, {string(deployment.query)}},
 			deployments: [][]string{{"api"}, {"backend"}},
-			want:        map[promql.NamePair]string{pair[0]: "backend-app"},
+			want:        map[promql.NamePair]string{pair[0]: bySource("backend-app")[source]},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rounds, got, fake := runBatchLockstep(t, tt.fx, pair)
+			rounds, got, fake := runBatchLockstep(t, source, withLabelTwins(tt.fx), pair)
 			assert.Equal(t, tt.rounds, rounds)
-			assert.Equal(t, tt.deployments, fake.ScopeValues(promql.QDeploymentAnnotations, "deployment"),
+			assert.Equal(t, tt.deployments, fake.ScopeValues(deployment.query, "deployment"),
 				"the guess reads the implied Deployment; the next round reads only what it missed")
-			assert.Equal(t, tt.deployments, fake.ScopeValues(promql.QDeploymentLabels, "deployment"),
-				"the labels ride the rounds of the annotations")
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -212,12 +234,12 @@ func TestResolveApplicationsByPair_CrossPairsAreDropped(t *testing.T) {
 			trackingRow("dev", "statefulset", "cross", "cross-app"),
 		},
 	}
-	q := promqlfake.New(fx)
+	q := promqlfake.New(withLabelTwins(fx))
 	pairs := promql.SortedNamePairs([]promql.NamePair{{Namespace: "shop", Name: "a"}, {Namespace: "dev", Name: "b"}})
-	got := resolveBatch(t, q, pairs)
-	assert.Equal(t, map[promql.NamePair]string{pairs[0]: "b-app", pairs[1]: "a-app"}, got)
+	got := resolveBatch(t, ApplicationSourceLabel, q, pairs)
+	assert.Equal(t, map[promql.NamePair]string{pairs[0]: "label-b-app", pairs[1]: "label-a-app"}, got)
 
-	scopes := q.ScopeValues(promql.QStatefulSetAnnotations, "statefulset")
+	scopes := q.ScopeValues(promql.QStatefulSetLabels, "statefulset")
 	require.NotEmpty(t, scopes)
 	for _, scope := range scopes {
 		assert.NotContains(t, scope, "cross", "a cross pair widened the controller read")
@@ -226,30 +248,37 @@ func TestResolveApplicationsByPair_CrossPairsAreDropped(t *testing.T) {
 
 // Any family's failure fails the lookup, named with its family: no partial map.
 func TestResolveApplicationsByPair_FailsClosedPerFamily(t *testing.T) {
-	families := []promql.Query{
-		promql.QPodOwner, promql.QReplicaSetOwner, promql.QReplicaSetAnnotations,
-		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
-		promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations,
-		promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels,
-	}
-	for _, family := range families {
-		t.Run(string(family), func(t *testing.T) {
-			q := promqlfake.New(batchAppEstate())
-			q.Fail = func(name, _ string) error {
-				if name == string(family) {
-					return errors.New("boom")
+	for _, source := range []ApplicationSource{ApplicationSourceLabel, ApplicationSourceAnnotation} {
+		for _, family := range controllerChain(source) {
+			t.Run(string(source)+"/"+string(family), func(t *testing.T) {
+				q := promqlfake.New(batchAppEstate())
+				q.Fail = func(name, _ string) error {
+					if name == string(family) {
+						return errors.New("boom")
+					}
+					return nil
 				}
-				return nil
-			}
-			got, err := resolveApplicationsByPair(t.Context(), q, 5*time.Minute, batchAppAt, Options{}, batchAppSel,
-				batchAppPairs(batchAppEstatePods...), nil)
-			require.Error(t, err)
-			assert.Nil(t, got)
-			var qe *QueryError
-			require.ErrorAs(t, err, &qe)
-			assert.Equal(t, string(family), qe.Query)
-		})
+				got, err := resolveApplicationsByPair(t.Context(), q, 5*time.Minute, batchAppAt, Options{ApplicationSource: source},
+					batchAppSel, batchAppPairs(batchAppEstatePods...), nil)
+				require.Error(t, err)
+				assert.Nil(t, got)
+				var qe *QueryError
+				require.ErrorAs(t, err, &qe)
+				assert.Equal(t, string(family), qe.Query)
+			})
+		}
 	}
+}
+
+// controllerChain is every query the controller chain can issue under source.
+func controllerChain(source ApplicationSource) []promql.Query {
+	controllers := source.families().controllers
+	chain := make([]promql.Query, 0, 3+len(controllers))
+	chain = append(chain, promql.QPodOwner, promql.QReplicaSetOwner, promql.QJobOwner)
+	for _, f := range controllers {
+		chain = append(chain, f.query)
+	}
+	return chain
 }
 
 // manyPods is p0001 … pN in namespace shop, each owned by its own StatefulSet.
@@ -284,7 +313,7 @@ func TestResolveApplicationsByPair_SecondPodOwnerChunkFailure(t *testing.T) {
 	require.ErrorAs(t, err, &qe)
 	assert.Equal(t, string(promql.QPodOwner), qe.Query)
 	assert.Len(t, q.QueriesFor(promql.QPodOwner), len(chunks), "every chunk was issued in the one round")
-	assert.Empty(t, q.QueriesFor(promql.QStatefulSetAnnotations), "no controller round after a failed pod-owner read")
+	assert.Empty(t, q.QueriesFor(promql.QStatefulSetLabels), "no controller round after a failed pod-owner read")
 }
 
 // ctxQuerier answers like inner but refuses a done context, as a real client does.
@@ -338,7 +367,7 @@ func TestResolveApplicationsByPair_RowOrderIsIrrelevant(t *testing.T) {
 		slices.Reverse(reversed[k])
 	}
 	pairs := batchAppPairs(batchAppEstatePods...)
-	assert.Equal(t, resolveBatch(t, promqlfake.New(forward), pairs), resolveBatch(t, promqlfake.New(reversed), pairs))
+	assert.Equal(t, resolveBatch(t, ApplicationSourceLabel, promqlfake.New(forward), pairs), resolveBatch(t, ApplicationSourceLabel, promqlfake.New(reversed), pairs))
 }
 
 // Over a window, one controller may report several tracking-ids; the
@@ -357,7 +386,10 @@ func TestResolveApplicationsByPair_SmallestTrackingIDWins(t *testing.T) {
 				},
 			}
 			pairs := batchAppPairs("web-1")
-			assert.Equal(t, map[promql.NamePair]string{pairs[0]: "a-app"}, resolveBatch(t, promqlfake.New(fx), pairs))
+			for _, source := range []ApplicationSource{ApplicationSourceLabel, ApplicationSourceAnnotation} {
+				assert.Equal(t, map[promql.NamePair]string{pairs[0]: bySource("a-app")[source]},
+					resolveBatch(t, source, promqlfake.New(withLabelTwins(fx)), pairs))
+			}
 		})
 	}
 }
@@ -366,7 +398,7 @@ func TestResolveApplicationsByPair_SmallestTrackingIDWins(t *testing.T) {
 // lookup must not write through one.
 func TestResolveApplicationsByPair_DoesNotMutateSamples(t *testing.T) {
 	sq := &snapshottingQuerier{inner: promqlfake.New(batchAppEstate()), seen: map[*model.Sample]sampleSnap{}}
-	resolveBatch(t, sq, batchAppPairs(batchAppEstatePods...))
+	resolveBatch(t, ApplicationSourceLabel, sq, batchAppPairs(batchAppEstatePods...))
 	sq.assertUnchanged(t)
 }
 
@@ -568,12 +600,7 @@ func TestResolvePodApplications_FixedKSMNamesThroughARouter(t *testing.T) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	chain := []promql.Query{
-		promql.QPodOwner, promql.QReplicaSetOwner, promql.QReplicaSetAnnotations,
-		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
-		promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations,
-		promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels,
-	}
+	chain := controllerChain(ApplicationSourceLabel)
 	want := make([]string, 0, len(chain))
 	for _, q := range chain {
 		want = append(want, string(q))
@@ -610,45 +637,48 @@ func TestResolvePodApplications_ThreeWayParity(t *testing.T) {
 	for name, fixture := range map[string]func() *labelStore{
 		"controller chain":                      podAppFixture,
 		"ReplicaSet with two Deployment owners": twoDeploymentOwnersFixture,
-		"labels that disagree with annotations": labelledFixture,
 	} {
-		t.Run(name, func(t *testing.T) {
-			s := fixture()
-			index := assertLookupMatchesBatch(t, s)
+		for _, source := range []ApplicationSource{ApplicationSourceLabel, ApplicationSourceAnnotation} {
+			t.Run(name+"/"+string(source), func(t *testing.T) {
+				s := fixture()
+				index := assertLookupMatchesBatch(t, source, s)
 
-			var pods []string
-			for _, labels := range s.series["kube_pod_owner"] {
-				if labels["cluster"] == "c1" {
-					pods = append(pods, labels["pod"])
+				var pods []string
+				for _, labels := range s.series["kube_pod_owner"] {
+					if labels["cluster"] == "c1" {
+						pods = append(pods, labels["pod"])
+					}
 				}
-			}
-			pods = append(pods, "no-owner-at-all")
-			req := PodApplicationsRequest{
-				Cluster: "c1", AZ: "zone-a", Env: "prod",
-				Pods: batchAppPairs(pods...), At: podAppAt, Window: 5 * time.Minute,
-			}
-			batch, err := ResolvePodApplications(t.Context(), promqlfake.New(fakeEstate(s)), req)
-			require.NoError(t, err)
-
-			mc := newClusterResolver(promql.LabelKeys{})
-			identity := mc.bucket(promql.QPodOwner, model.Metric{"az": "zone-a", "env": "prod", "cluster": "c1"})
-			resolved := 0
-			for _, pair := range req.Pods {
-				want := index[podNameKey{identity, pair.Namespace, pair.Name}]
-				assert.Equal(t, want, batch[pair], "pod %s: batch against index", pair.Name)
-
-				one := podAppRequest(pair.Name)
-				one.Env = req.Env
-				single, err := ResolvePodApplication(t.Context(), &labelStore{series: s.series}, one)
+				pods = append(pods, "no-owner-at-all")
+				req := PodApplicationsRequest{
+					Cluster: "c1", AZ: "zone-a", Env: "prod",
+					Pods: batchAppPairs(pods...), At: podAppAt, Window: 5 * time.Minute,
+					ApplicationSource: source,
+				}
+				batch, err := ResolvePodApplications(t.Context(), promqlfake.New(fakeEstate(s)), req)
 				require.NoError(t, err)
-				assert.Equal(t, single, batch[pair], "pod %s: batch against single-pod lookup", pair.Name)
-				if want != "" {
-					resolved++
+
+				mc := newClusterResolver(promql.LabelKeys{})
+				identity := mc.bucket(promql.QPodOwner, model.Metric{"az": "zone-a", "env": "prod", "cluster": "c1"})
+				resolved := 0
+				for _, pair := range req.Pods {
+					want := index[podNameKey{identity, pair.Namespace, pair.Name}]
+					assert.Equal(t, want, batch[pair], "pod %s: batch against index", pair.Name)
+
+					one := podAppRequest(pair.Name)
+					one.Env = req.Env
+					one.ApplicationSource = source
+					single, err := ResolvePodApplication(t.Context(), &labelStore{series: s.series}, one)
+					require.NoError(t, err)
+					assert.Equal(t, single, batch[pair], "pod %s: batch against single-pod lookup", pair.Name)
+					if want != "" {
+						resolved++
+					}
 				}
-			}
-			assert.Len(t, batch, resolved, "the batch holds only resolved pods")
-			assert.NotZero(t, resolved)
-		})
+				assert.Len(t, batch, resolved, "the batch holds only resolved pods")
+				assert.NotZero(t, resolved)
+			})
+		}
 	}
 }
 
@@ -703,11 +733,11 @@ func TestResolvePodApplications_IdenticalRequestsRenderIdenticalQueries(t *testi
 	assert.Equal(t, first, issued())
 }
 
-func TestResolvePodApplications_AnnotationSourceReadsNoLabel(t *testing.T) {
-	fx := fakeEstate(labelledFixture())
+func TestResolvePodApplications_SourceReachesTheReads(t *testing.T) {
+	fx := fakeEstate(podAppFixture())
 	for source, want := range map[ApplicationSource]string{
-		"":                          "web-label",
-		ApplicationSourceLabel:      "web-label",
+		"":                          "label-shop-app",
+		ApplicationSourceLabel:      "label-shop-app",
 		ApplicationSourceAnnotation: "shop-app",
 	} {
 		q := promqlfake.New(fx)
@@ -718,7 +748,7 @@ func TestResolvePodApplications_AnnotationSourceReadsNoLabel(t *testing.T) {
 		got, err := ResolvePodApplications(t.Context(), q, req)
 		require.NoError(t, err)
 		assert.Equal(t, want, got[req.Pods[0]], "source %q", source)
-		asked := len(q.QueriesFor(promql.QDeploymentLabels))
-		assert.Equal(t, source != ApplicationSourceAnnotation, asked > 0, "source %q", source)
+		assert.NotEmpty(t, q.QueriesFor(promql.Query(familyName(source, "deployment"))), "source %q", source)
+		assert.Empty(t, q.QueriesFor(promql.Query(familyName(source.other(), "deployment"))), "source %q", source)
 	}
 }

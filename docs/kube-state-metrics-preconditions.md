@@ -1,8 +1,10 @@
 # Deployment preconditions — kube-state-metrics
 
-The graph reads **25** `kube_*` series. They come from **eleven**
-kube-state-metrics collectors, which need `list` + `watch` on **eleven** resource
-kinds and nothing else — no `get`, no `secrets`, no `configmaps`, no write verb.
+The graph can read **30** `kube_*` series, and one deployment reads **22** of
+them: the ArgoCD Application comes from eight `kube_*_labels` families (the
+default) or from eight `kube_*_annotations` families, never from both. They come
+from **eleven** kube-state-metrics collectors, which need `list` + `watch` on
+**eleven** resource kinds and nothing else — no `get`, no `secrets`, no `configmaps`, no write verb.
 
 Six collectors carry the graph itself. The other five
 (`deployments`, `statefulsets`, `daemonsets`, `jobs`, `cronjobs`) exist **solely
@@ -13,7 +15,7 @@ no `data.application`.
 This document is the install-side companion to the *Topology metrics* table in
 `README.md` and the complete catalog in
 [`upstream-metrics.md`](upstream-metrics.md), which lists every name the
-builder queries — 49 graph-input series (kube-state-metrics, Harvest, kubelet,
+builder queries — 54 graph-input series (kube-state-metrics, Harvest, kubelet,
 service-graph) plus the `up` diagnostic probe.
 
 ## Series → collector → RBAC
@@ -22,15 +24,18 @@ service-graph) plus the `up` diagnostic probe.
 |---|---|---|
 | `pods` | `""` / `pods` | `kube_pod_info`, `kube_pod_owner`, `kube_pod_container_info`, `kube_pod_spec_volumes_persistentvolumeclaims_info` |
 | `nodes` | `""` / `nodes` | `kube_node_info`, `kube_node_labels`, `kube_node_status_addresses`, `kube_node_status_condition`. `GET /v1/node-detail` also reads `kube_node_status_capacity` |
-| `services` | `""` / `services` | `kube_service_info`, `kube_service_annotations` |
-| `persistentvolumeclaims` | `""` / `persistentvolumeclaims` | `kube_persistentvolumeclaim_info`, `kube_persistentvolumeclaim_annotations` |
-| `replicasets` | `apps` / `replicasets` | `kube_replicaset_owner`, `kube_replicaset_annotations` |
+| `services` | `""` / `services` | `kube_service_info`, `kube_service_labels` or `kube_service_annotations` |
+| `persistentvolumeclaims` | `""` / `persistentvolumeclaims` | `kube_persistentvolumeclaim_info`, `kube_persistentvolumeclaim_labels` or `kube_persistentvolumeclaim_annotations` |
+| `replicasets` | `apps` / `replicasets` | `kube_replicaset_owner`, `kube_replicaset_labels` or `kube_replicaset_annotations` |
 | `endpointslices` | `discovery.k8s.io` / `endpointslices` | `kube_endpointslice_endpoints`, `kube_endpointslice_labels` |
-| `deployments` | `apps` / `deployments` | `kube_deployment_labels`, `kube_deployment_annotations` |
-| `statefulsets` | `apps` / `statefulsets` | `kube_statefulset_labels`, `kube_statefulset_annotations` |
-| `daemonsets` | `apps` / `daemonsets` | `kube_daemonset_annotations` |
-| `jobs` | `batch` / `jobs` | `kube_job_owner`, `kube_job_annotations` |
-| `cronjobs` | `batch` / `cronjobs` | `kube_cronjob_labels`, `kube_cronjob_annotations` |
+| `deployments` | `apps` / `deployments` | `kube_deployment_labels` or `kube_deployment_annotations` |
+| `statefulsets` | `apps` / `statefulsets` | `kube_statefulset_labels` or `kube_statefulset_annotations` |
+| `daemonsets` | `apps` / `daemonsets` | `kube_daemonset_labels` or `kube_daemonset_annotations` |
+| `jobs` | `batch` / `jobs` | `kube_job_owner`, `kube_job_labels` or `kube_job_annotations` |
+| `cronjobs` | `batch` / `cronjobs` | `kube_cronjob_labels` or `kube_cronjob_annotations` |
+
+Of each "or" pair, `--application-source=label` (the default) reads the first
+and `annotation` the second.
 
 Everything else KSM can collect — secrets, configmaps, ingresses, storageclasses,
 horizontalpodautoscalers, resourcequotas, certificatesigningrequests, … — is
@@ -50,10 +55,11 @@ allowlists inconsistently — `metricLabelsAllowlist` (lowercase `l`) vs
 `metricAnnotationsAllowList` (capital `L`) — that is not a typo here.
 
 ```yaml
-# ksm-values.yaml — minimal kube-state-metrics for kube-state-graph.
+# ksm-values.yaml — minimal kube-state-metrics for kube-state-graph, with the
+# default --application-source=label.
 
 # The chart's ClusterRole template is generated FROM this list, so trimming the
-# collectors is what trims the RBAC. Eleven collectors cover all 25 series;
+# collectors is what trims the RBAC. Eleven collectors cover all 30 series;
 # the last five serve pod ArgoCD Applications only and can be dropped
 # individually (see "Pod ArgoCD Application" below).
 collectors:
@@ -83,23 +89,21 @@ metricAllowlist:
   - kube_node_status_addresses
   - kube_node_status_condition
   - kube_service_info
-  - kube_service_annotations
   - kube_persistentvolumeclaim_info
-  - kube_persistentvolumeclaim_annotations
   - kube_replicaset_owner
   - kube_endpointslice_endpoints
   - kube_endpointslice_labels
-  # Pod ArgoCD Application.
+  # ArgoCD Application. Under --application-source=annotation, list the eight
+  # kube_*_annotations names instead of the eight kube_*_labels ones.
   - kube_job_owner
   - kube_deployment_labels
   - kube_statefulset_labels
+  - kube_daemonset_labels
+  - kube_replicaset_labels
+  - kube_job_labels
   - kube_cronjob_labels
-  - kube_deployment_annotations
-  - kube_statefulset_annotations
-  - kube_daemonset_annotations
-  - kube_replicaset_annotations
-  - kube_job_annotations
-  - kube_cronjob_annotations
+  - kube_service_labels
+  - kube_persistentvolumeclaim_labels
   # GET /v1/node-detail only; no graph build reads it.
   - kube_node_status_capacity
 
@@ -109,29 +113,34 @@ metricLabelsAllowlist:
   # Without it kube_endpointslice_labels carries no label_kubernetes_io_service_name
   # and every "://" connection string degrades to an `external` node.
   - endpointslices=[kubernetes.io/service-name]
-  # Pod ArgoCD Application from the controller's label, which is read before the
-  # annotation (see "Pod ArgoCD Application" below). Without these entries the
-  # label families carry no such label and the annotation answers.
+  # ArgoCD Application (data.application) under the default
+  # --application-source=label: on service / PVC nodes and — through the pod's
+  # controller — on pod nodes. The flag is per-resource, so each line can be
+  # dropped on its own; without it objects of that kind have no Application. See
+  # "Pod ArgoCD Application" below for which families are worth their cardinality.
+  - services=[app.kubernetes.io/instance]
+  - persistentvolumeclaims=[app.kubernetes.io/instance]
   - deployments=[app.kubernetes.io/instance]
   - statefulsets=[app.kubernetes.io/instance]
+  - daemonsets=[app.kubernetes.io/instance]
+  - replicasets=[app.kubernetes.io/instance]
+  - jobs=[app.kubernetes.io/instance]
   - cronjobs=[app.kubernetes.io/instance]
   # Optional: propagates node labels into a node entry's data.labels.
   # - nodes=[topology.kubernetes.io/zone,topology.kubernetes.io/region]
 
-# Optional: ArgoCD Application (data.application) on service / PVC nodes and —
-# through the pod's controller — on pod nodes. The flag is per-resource, so each
-# line can be dropped on its own; see "Pod ArgoCD Application" below for which
-# families are worth their cardinality.
-metricAnnotationsAllowList:
-  - services=[argocd.argoproj.io/tracking-id]
-  - persistentvolumeclaims=[argocd.argoproj.io/tracking-id]
-  # Pod ArgoCD Application — one entry per controller kind you run.
-  - deployments=[argocd.argoproj.io/tracking-id]
-  - statefulsets=[argocd.argoproj.io/tracking-id]
-  - daemonsets=[argocd.argoproj.io/tracking-id]
-  - replicasets=[argocd.argoproj.io/tracking-id]
-  - jobs=[argocd.argoproj.io/tracking-id]
-  - cronjobs=[argocd.argoproj.io/tracking-id]
+# Only for --application-source=annotation, which reads these entries instead of
+# the eight app.kubernetes.io/instance ones above. The default source reads none
+# of them.
+# metricAnnotationsAllowList:
+#   - services=[argocd.argoproj.io/tracking-id]
+#   - persistentvolumeclaims=[argocd.argoproj.io/tracking-id]
+#   - deployments=[argocd.argoproj.io/tracking-id]
+#   - statefulsets=[argocd.argoproj.io/tracking-id]
+#   - daemonsets=[argocd.argoproj.io/tracking-id]
+#   - replicasets=[argocd.argoproj.io/tracking-id]
+#   - jobs=[argocd.argoproj.io/tracking-id]
+#   - cronjobs=[argocd.argoproj.io/tracking-id]
 
 # Generate RBAC from `collectors` above.
 rbac:
@@ -236,8 +245,8 @@ across zones and environments and keying on it alone merges two estates into
 one id space. The identity is composed from the four families that mint
 cluster-labelled entities — `kube_pod_info`, `kube_node_info`,
 `kube_service_info`, `kube_pod_spec_volumes_persistentvolumeclaims_info` — and
-every other family (kubelet, owner, annotation, and the service-graph trace
-label) resolves against that table:
+every other family (kubelet, owner, label, annotation, and the service-graph
+trace label) resolves against that table:
 
 - carries both labels → composes its own identity;
 - carries neither, and its raw name maps to exactly one identity → adopts it;
@@ -259,72 +268,78 @@ count by (cluster, az, env) (kube_pod_info)
 
 ## Pod ArgoCD Application comes from the pod's controller
 
-ArgoCD stamps `argocd.argoproj.io/tracking-id` on the resources it **applies** —
-the Deployment, StatefulSet, DaemonSet, CronJob — and **not** on the pods a
-controller spawns. Services and PVCs are therefore straightforward: they are
-ArgoCD-managed objects themselves, so `kube_service_annotations` /
-`kube_persistentvolumeclaim_annotations` carry the annotation directly.
+ArgoCD marks the resources it **applies** — the Deployment, StatefulSet,
+DaemonSet, CronJob — and **not** the pods a controller spawns. Services and PVCs
+are therefore straightforward: they are ArgoCD-managed objects themselves, so
+`kube_service_labels` / `kube_persistentvolumeclaim_labels`, or the
+`_annotations` families of the same names, carry the value directly.
 
 For pods the value is joined from the pod's **controller**. The reader keys on
 `(cluster, namespace, owner_kind, owner_name)` — the controller owner it has
 already resolved for `data.owner`, with the ReplicaSet skipped to its
-Deployment — against the controller's label family, where the kind has one, and
-its annotation family:
+Deployment — against the controller's family in the selected source:
 
-| Pod's resolved owner kind | Label series (read first) | Annotation series | Identity label |
+| Pod's resolved owner kind | `label` source (default) | `annotation` source | Identity label |
 |---|---|---|---|
 | `Deployment` | `kube_deployment_labels` | `kube_deployment_annotations` | `deployment` |
 | `StatefulSet` | `kube_statefulset_labels` | `kube_statefulset_annotations` | `statefulset` |
-| `DaemonSet` | — | `kube_daemonset_annotations` | `daemonset` |
-| `ReplicaSet` (bare, no owning Deployment) | — | `kube_replicaset_annotations` | `replicaset` |
-| `Job` | — | `kube_job_annotations` | `job_name` |
+| `DaemonSet` | `kube_daemonset_labels` | `kube_daemonset_annotations` | `daemonset` |
+| `ReplicaSet` (bare, no owning Deployment) | `kube_replicaset_labels` | `kube_replicaset_annotations` | `replicaset` |
+| `Job` | `kube_job_labels` | `kube_job_annotations` | `job_name` |
 | `CronJob` (via the hop below) | `kube_cronjob_labels` | `kube_cronjob_annotations` | `cronjob` |
 
-**Label first, annotation second.** A controller's
-`label_app_kubernetes_io_instance` value is its Application, taken verbatim.
-Where the label gives nothing (no series, no allowlist entry, an empty value),
-the annotation answers. The choice is made per controller, before the Job →
-CronJob hop, so a Job's own annotation still wins over its CronJob's label. The
-label sources concern pods only: a Service or a claim is read from its own
-annotation, so where the two names differ a pod can show the label's name and
-its Service or claim the annotation's.
+**One source, no fallback.** `--application-source` / `KSG_APPLICATION_SOURCE`
+is `label` (default) or `annotation`, for pods, Services and claims alike. Under
+`label` the `label_app_kubernetes_io_instance` value is the Application, taken
+verbatim. Under `annotation` it is the segment of the tracking-id before its
+first `:`. The other source is neither queried nor used: where the selected one
+gives nothing (no series, no allowlist entry, an empty value), the object has no
+Application of its own.
 
-**Choosing the source.** `--application-source` / `KSG_APPLICATION_SOURCE` is
-`label` (default) or `annotation`, which reads the annotation alone and issues no
-label query. Set `annotation` where ArgoCD tracks resources by annotation
+**Choosing the source.** `label` needs the eight `app.kubernetes.io/instance`
+entries of `--metric-labels-allowlist` above, and `annotation` the eight
+tracking-id entries of `--metric-annotations-allowlist`. A `metricAllowlist` must
+let the series of the selected source through as well. Set `annotation` where
+ArgoCD tracks resources by annotation
 (`application.resourceTrackingMethod` in `argocd-cm`, the default since ArgoCD
 3.0) and the label holds something else: Helm charts commonly set
 `app.kubernetes.io/instance` to the release name. A label value also ends at 63
 characters, so a longer Application name is cut there; `annotation` avoids it.
 
-**`az` / `env` on the label series.** The label families are matched by `az` /
-`env` like every other `kube_*` series. A label series that lacks those external
-labels matches no filtered request, which then falls back to the annotation,
-while an unfiltered `/v1/graph` reads the label: stamp them on these families
-too.
+**`az` / `env` on these series.** The Application families are matched by `az` /
+`env` like every other `kube_*` series. A series that lacks those external
+labels matches no filtered request, which then shows no Application for that
+object, while an unfiltered `/v1/graph` can still read it: stamp them on these
+families too.
 
-The Job family's identity label is **`job_name`**, not `job` —
+The Job families' identity label is **`job_name`**, not `job` —
 kube-state-metrics avoids Prometheus' reserved `job` target label.
 
 **The Job → CronJob hop.** The Kubernetes CronJob controller copies only
 `spec.jobTemplate.metadata` annotations onto the Jobs it creates, never the
 CronJob object's own annotations, so ArgoCD's tracking-id never reaches a Job.
-When a Job carries no annotation of its own, `kube_job_owner` resolves it to its
-owning CronJob and the CronJob's Application is used (its label, else its
-annotation). A Job ArgoCD manages
+When a Job has no Application of its own in the selected source,
+`kube_job_owner` resolves it to its owning CronJob and the CronJob's Application
+is used. A Job ArgoCD manages
 directly keeps its own Application — the hop runs only on a miss. The hop is
 **resolution-only**: a CronJob-managed pod's `data.owner` still names the Job.
 
-The hop is **suppressed for a build in which the `kube_job_annotations` query
-itself errored** (that family degrades rather than failing the request — see
-`docs/upstream-metrics.md`). A miss is only evidence that a Job carries no
-annotation when the family was actually read, so while the leg is degraded
-CronJob-managed pods carry no `data.application` instead of being attributed to
+Under `label`, a Job more often has a value of its own: labels in
+`spec.jobTemplate.metadata` reach the Jobs, and Helm charts commonly set
+`app.kubernetes.io/instance` there. That value decides before the CronJob's. In
+the same way a claim created from a StatefulSet's volume claim template can carry
+the label, which decides before the Application of its pods.
+
+The hop is **suppressed for a build in which the selected source's Job query
+(`kube_job_labels` or `kube_job_annotations`) itself errored** (that family
+degrades on `/v1/graph` rather than failing the request — see
+`docs/upstream-metrics.md`). A miss is only evidence that a Job has no
+Application of its own when the family was actually read, so while the leg is
+degraded, CronJob-managed pods carry no `data.application` instead of being attributed to
 their CronJob.
 
 **Kinds that cannot be covered.** `ReplicationController` has no
-`kube_replicationcontroller_annotations` family in kube-state-metrics (and no
-label family is read for it); `Node`
+label or annotation family in kube-state-metrics; `Node`
 (static / mirror pods) and third-party CRD controllers (argo-rollouts
 `Rollout`, OpenKruise `CloneSet`, …) have none either. Pods owned by those kinds
 keep their `owner` and carry no `application`.
@@ -337,16 +352,18 @@ absent. A pod with no Application carries no `data.application` and no
 (an app-less PVC borrows the lexically-smallest Application among its mounting
 pods), which then has nothing to borrow.
 
-**Cardinality.** `kube_replicaset_annotations` and `kube_job_annotations` are the
-two expensive families — old ReplicaSets are retained under a Deployment's
+**Cardinality.** The ReplicaSet and Job families of the selected source are the
+two expensive ones — old ReplicaSets are retained under a Deployment's
 `revisionHistoryLimit`, and Jobs accumulate under a CronJob's history limits —
 and the ReplicaSet family is only ever consulted for a **bare** ReplicaSet, since
-the normal case is already collapsed to its Deployment. If you run no
+the normal case is already collapsed to its Deployment. Under `label` they cost
+more: a ReplicaSet copies its Deployment's pod template labels, so every retained
+one can carry the instance label. If you run no
 ArgoCD-managed bare ReplicaSets or Jobs, omit those two entries from
-`metricAnnotationsAllowList` (and, if you also run `metricAllowlist`, drop
-`kube_replicaset_annotations` / `kube_job_annotations` from it) and pay nothing —
-kube-state-metrics emits an empty `_annotations` family when nothing is
-allowlisted for that resource. No label family is read for those two kinds. Do **not** drop the `replicasets` or `jobs`
+`metricLabelsAllowlist` or `metricAnnotationsAllowList` (and, if you also run
+`metricAllowlist`, drop the two series from it) and pay nothing —
+kube-state-metrics emits an empty family when nothing is
+allowlisted for that resource. Do **not** drop the `replicasets` or `jobs`
 *collectors* to achieve this: `replicasets` also carries `kube_replicaset_owner`,
 without which the ReplicaSet → Deployment owner skip stops and every
 Deployment-managed pod loses both its `data.owner` collapse and its Application,
@@ -363,10 +380,8 @@ own metric family (`--metric-labels-allowlist` adds `label_*` to
 `kube_<resource>_labels`, `--metric-annotations-allowlist` adds `annotation_*` to
 `kube_<resource>_annotations`) and neither can enrich `kube_pod_owner`, while
 scrape-time `metric_relabel_configs` rewrites one series in isolation and cannot
-join a value in from another. Configure the controller-label or
-controller-annotation families above instead. With the annotation the values are
-real ArgoCD tracking-ids, so a pod, its Service and its PVC agree on one
-Application.
+join a value in from another. Configure the families of one Application source
+above instead.
 
 ## HA and duplicate series
 
@@ -382,7 +397,8 @@ deduplication rule is required for correctness.
 Against the centralised VictoriaMetrics, per source cluster:
 
 ```promql
-# 1. All 25 series present, and the `cluster` external label is stamped.
+# 1. All 22 series the selected Application source leaves in use are present, and
+#    the `cluster` external label is stamped.
 count by (__name__, cluster) (
   {__name__=~"kube_(pod|node|service|endpointslice|persistentvolumeclaim|replicaset|deployment|statefulset|daemonset|job|cronjob)_.+"}
 )
@@ -391,25 +407,30 @@ count by (__name__, cluster) (
 #    service-selects-pod edges and every "://" endpoint falls to `external`.
 count(kube_endpointslice_labels{label_kubernetes_io_service_name!=""})
 
-# 3. Optional ArgoCD annotations — service / PVC nodes.
+# 3. Optional instance labels, read under the default --application-source=label:
+#    service / PVC nodes, then one probe per controller kind for pod nodes. An
+#    empty result for a family is not an error: objects of that kind have no
+#    Application of their own. Grouped by az / env: a row without them is
+#    invisible to a filtered request.
+count by (az, env) (kube_service_labels{label_app_kubernetes_io_instance!=""})
+count by (az, env) (kube_persistentvolumeclaim_labels{label_app_kubernetes_io_instance!=""})
+count by (az, env) (kube_deployment_labels{label_app_kubernetes_io_instance!=""})
+count by (az, env) (kube_statefulset_labels{label_app_kubernetes_io_instance!=""})
+count by (az, env) (kube_daemonset_labels{label_app_kubernetes_io_instance!=""})
+count by (az, env) (kube_replicaset_labels{label_app_kubernetes_io_instance!=""})
+count by (az, env) (kube_job_labels{label_app_kubernetes_io_instance!=""})
+count by (az, env) (kube_cronjob_labels{label_app_kubernetes_io_instance!=""})
+
+# 4. Optional ArgoCD annotations, read under --application-source=annotation
+#    instead of the labels of probe 3.
 count(kube_service_annotations{annotation_argocd_argoproj_io_tracking_id!=""})
 count(kube_persistentvolumeclaim_annotations{annotation_argocd_argoproj_io_tracking_id!=""})
-
-# 4. Optional ArgoCD annotations — pod nodes, one probe per controller kind.
-#    An empty result for a family is not an error: pods of that controller kind
-#    carry no data.application, unless an instance label (probe 4b) gives one.
 count(kube_deployment_annotations{annotation_argocd_argoproj_io_tracking_id!=""})
 count(kube_statefulset_annotations{annotation_argocd_argoproj_io_tracking_id!=""})
 count(kube_daemonset_annotations{annotation_argocd_argoproj_io_tracking_id!=""})
 count(kube_replicaset_annotations{annotation_argocd_argoproj_io_tracking_id!=""})
 count(kube_job_annotations{annotation_argocd_argoproj_io_tracking_id!=""})
 count(kube_cronjob_annotations{annotation_argocd_argoproj_io_tracking_id!=""})
-
-# 4b. Optional instance labels, which are read before the annotations. Grouped by
-#     az / env: a row without them is invisible to a filtered request.
-count by (az, env) (kube_deployment_labels{label_app_kubernetes_io_instance!=""})
-count by (az, env) (kube_statefulset_labels{label_app_kubernetes_io_instance!=""})
-count by (az, env) (kube_cronjob_labels{label_app_kubernetes_io_instance!=""})
 
 # 5. The Job → CronJob hop that CronJob-managed pods depend on.
 count(kube_job_owner{owner_kind="CronJob",owner_is_controller="true"})
@@ -418,32 +439,31 @@ count(kube_job_owner{owner_kind="CronJob",owner_is_controller="true"})
 count by (az, env) (kube_pod_info)
 ```
 
-The six probes in step 4 — and the one in step 5 — are the shape the builder
-itself now issues: each query carries the same fixed matcher, so the
-`raw_series_counts` debug map counts **annotated** objects for the six
-annotation families (and **labelled** objects for the three label families) and
+The probes in step 3, the six controller probes in step 4 and the one in step 5
+carry the fixed matcher the builder itself issues, so the
+`raw_series_counts` debug map counts **labelled** objects for the eight label
+families, **annotated** objects for the six controller-annotation families and
 **CronJob-controlled** Jobs for `kube_job_owner`,
 not every object of that kind. Once a resource IS allowlisted,
 kube-state-metrics emits one series per object of that kind whether or not
-the object holds the annotation; the fixed matcher drops that un-annotated
-majority before it is counted. (It saves nothing on an **un**-allowlisted
-resource — as noted above, KSM already emits an empty `_annotations` family
+the object holds the label or annotation; the fixed matcher drops the rest
+before it is counted. (It saves nothing on an **un**-allowlisted
+resource — as noted above, KSM already emits an empty family
 for one.)
 
-The cost is that `0` is now **ambiguous** and can no longer, on its own,
+The cost is that `0` is **ambiguous** and cannot, on its own,
 tell an install fault from an ordinary state. A `0` means any of:
 
 - the collector is off / not scraped / RBAC-blocked (the install fault),
-- the per-resource `--metric-annotations-allowlist` (or, for a label family,
-  `--metric-labels-allowlist`) entry is missing,
+- the per-resource `--metric-labels-allowlist` (or, for an annotation family,
+  `--metric-annotations-allowlist`) entry is missing,
 - there simply are no ArgoCD-managed workloads of that kind (no CronJob-owned
   Jobs, for step 5),
 - the request's own `?az=` / `?env=` / `?cluster=` / `?namespace=` narrowed
   the family to nothing, **or**
-- for `kube_replicaset_annotations`, `kube_job_annotations` and the three label
-  families only, the query errored on a `/v1/graph` build and the leg degraded
-  to an empty vector — look for the
+- for the ReplicaSet and Job families of the selected source only, the query
+  errored on a `/v1/graph` build and the leg degraded to an empty vector — look for the
   `optional topology query failed; continuing with empty vector` Warn.
 
-Probe 1 (all 25 series present) is what still separates "the collector is
+Probe 1 (all 22 series present) is what still separates "the collector is
 off" from the rest: it queries the bare family names with no matcher.

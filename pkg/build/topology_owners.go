@@ -163,17 +163,6 @@ func resolvePodContainers(vec model.Vector, mc *clusterResolver) map[podNameKey]
 // already produces per pod, so the pod → Application join is a single lookup.
 type controllerKey struct{ cluster, namespace, kind, name string }
 
-// controllerFamily binds one owner kind to a kube-state-metrics family that
-// describes it and to that family's resource-identity label. The Job family's
-// identity label is `job_name`, NOT `job` — kube-state-metrics avoids
-// Prometheus' reserved `job` target label.
-type controllerFamily struct {
-	kind      string
-	query     promql.Query
-	nameLabel model.LabelName
-	vec       func(topologyVectors) model.Vector
-}
-
 // keyOf reads the controller a series of this family describes, tallying a
 // missing cluster label under the family's own query.
 func (f controllerFamily) keyOf(mc *clusterResolver) func(model.Metric) (controllerKey, bool) {
@@ -191,73 +180,20 @@ func (f controllerFamily) keyOf(mc *clusterResolver) func(model.Metric) (control
 	}
 }
 
-// controllerAnnotationFamilies is the complete set of pod controller kinds a
-// stock kube-state-metrics can describe. A resolved owner kind absent from this
-// table — ReplicationController (KSM exposes no annotations family for it),
-// Node (static / mirror pods), or any CRD controller such as argo-rollouts
-// Rollout or OpenKruise CloneSet — resolves no Application, keeps the pod's
-// owner attribute, and never fails the build.
-var controllerAnnotationFamilies = []controllerFamily{
-	{"Deployment", promql.QDeploymentAnnotations, "deployment", func(v topologyVectors) model.Vector { return v.DeploymentAnnotations }},
-	{"StatefulSet", promql.QStatefulSetAnnotations, "statefulset", func(v topologyVectors) model.Vector { return v.StatefulSetAnnotations }},
-	{"DaemonSet", promql.QDaemonSetAnnotations, "daemonset", func(v topologyVectors) model.Vector { return v.DaemonSetAnnotations }},
-	{"ReplicaSet", promql.QReplicaSetAnnotations, "replicaset", func(v topologyVectors) model.Vector { return v.ReplicaSetAnnotations }},
-	{"Job", promql.QJobAnnotations, "job_name", func(v topologyVectors) model.Vector { return v.JobAnnotations }},
-	{"CronJob", promql.QCronJobAnnotations, "cronjob", func(v topologyVectors) model.Vector { return v.CronJobAnnotations }},
-}
-
-// controllerLabelFamilies are the kinds whose app.kubernetes.io/instance label
-// is read. It takes precedence over the same controller's annotation.
-var controllerLabelFamilies = []controllerFamily{
-	{"Deployment", promql.QDeploymentLabels, "deployment", func(v topologyVectors) model.Vector { return v.DeploymentLabels }},
-	{"StatefulSet", promql.QStatefulSetLabels, "statefulset", func(v topologyVectors) model.Vector { return v.StatefulSetLabels }},
-	{"CronJob", promql.QCronJobLabels, "cronjob", func(v topologyVectors) model.Vector { return v.CronJobLabels }},
-}
-
 // resolveControllerApplications builds the (cluster, namespace, kind, name) →
-// ArgoCD Application index. For each controller the instance label decides,
-// else the tracking-id annotation; the two are resolved apart, never pooled
-// into one lexical pick.
+// ArgoCD Application index from the selected source alone.
 //
-// The annotation families go through the SAME generic resolveApplications the
-// service and PVC resolvers use — same tracking-id label, same
-// segment-before-":" parse, same lexically-smallest-raw tie-break, same
-// drop-when-the-Application-would-be-empty rule. Key spaces of different kinds
-// are disjoint, so the order within one source does not matter.
+// Key spaces of different kinds are disjoint, so the family order does not
+// matter.
 //
 // OPTIONAL: every family is empty unless the operator allowlisted the
 // annotation or label, which is the stock kube-state-metrics state. An empty
 // input yields an empty index and no pod resolves an Application.
-func resolveControllerApplications(v topologyVectors, mc *clusterResolver) map[controllerKey]string {
+func resolveControllerApplications(src ApplicationSource, v topologyVectors, mc *clusterResolver) map[controllerKey]string {
+	fams := src.families()
 	out := map[controllerKey]string{}
-	for _, f := range controllerAnnotationFamilies {
-		maps.Copy(out, resolveApplications(f.vec(v), argoTrackingIDLabel, f.keyOf(mc)))
-	}
-	// Labels are copied last so they replace the annotation's answer.
-	for _, f := range controllerLabelFamilies {
-		maps.Copy(out, resolveInstanceLabels(f.vec(v), f.keyOf(mc)))
-	}
-	return out
-}
-
-// resolveInstanceLabels builds a key → Application index from the instance
-// label. The value is the Application as it stands, so it is not parsed; among
-// several the lexically-smallest wins.
-func resolveInstanceLabels[K comparable](vec model.Vector, keyOf func(model.Metric) (K, bool)) map[K]string {
-	out := make(map[K]string, len(vec))
-	for _, s := range vec {
-		app := string(s.Metric[promql.InstanceLabel])
-		// Filter before keyOf, which tallies missing-cluster samples.
-		if app == "" {
-			continue
-		}
-		key, ok := keyOf(s.Metric)
-		if !ok {
-			continue
-		}
-		if best := out[key]; best == "" || app < best {
-			out[key] = app
-		}
+	for _, f := range fams.controllers {
+		maps.Copy(out, resolveApplications(fams, *f.slot(&v), f.keyOf(mc)))
 	}
 	return out
 }
@@ -271,9 +207,9 @@ type jobKey struct{ cluster, namespace, job string }
 // resolveJobCronJobOwners builds the (cluster, namespace, job) → owning CronJob
 // name index from kube_job_owner. It exists only for ArgoCD Application
 // resolution: the Kubernetes CronJob controller copies only
-// spec.jobTemplate.metadata annotations onto the Jobs it creates — never the
-// CronJob object's own annotations — so ArgoCD's tracking-id never reaches a
-// Job and a CronJob-managed pod can only resolve its Application one level up.
+// spec.jobTemplate.metadata labels and annotations onto the Jobs it creates —
+// never the CronJob object's own — so what ArgoCD puts on the CronJob does not
+// reach a Job, and its pods resolve their Application one level up.
 //
 // Only controller rows naming a CronJob are retained. Unlike the pre-existing
 // rsToDeployment pass in resolvePodOwners, this one DOES filter
@@ -305,40 +241,40 @@ func resolveJobCronJobOwners(vec model.Vector, mc *clusterResolver) map[jobKey]s
 
 // resolvePodApplications builds the (cluster, namespace, pod) → ArgoCD
 // Application index by joining each pod's already-resolved controller owner to
-// the controller index. ArgoCD stamps `argocd.argoproj.io/tracking-id` on the workload objects it
-// applies, never on the pods a controller spawns, so the controller is the
-// only source — no pod-level label is read.
+// the controller index. ArgoCD marks the workload objects it applies, never the
+// pods a controller spawns, so the controller is the only source — no pod-level
+// label is read.
 //
 // Because the controller-owner ReplicaSet skip has already collapsed a
 // ReplicaSet owner to its Deployment, the Deployment case needs no extra hop.
 // The ONE fallback is Job → CronJob: when the owner is a Job that carries no
-// annotation of its own, the owning CronJob is consulted. The Job's own
-// annotation is tried FIRST, so a Job that ArgoCD manages directly keeps its
+// Application of its own in the selected source, the owning CronJob is
+// consulted. The Job's own is tried FIRST, so a Job that ArgoCD manages directly keeps its
 // own Application — the same "nearest managed ancestor wins" rule the
 // ReplicaSet collapse implies.
 //
 // A pod with no controller owner, or an owner of a kind outside
-// controllerAnnotationFamilies, is absent from the returned map so the caller
+// applicationFamilies.controllers, is absent from the returned map so the caller
 // omits data.application entirely rather than emitting "".
 //
-// jobAnnotationsDegraded suppresses the hop wholesale. The hop's precondition
-// is "the Job carries no annotation of its OWN", and a degraded
-// kube_job_annotations cannot establish it: every Job misses, the annotated
-// ones included. Taking the hop then would attribute a directly-managed Job's
+// jobFamilyDegraded suppresses the hop wholesale. The hop's precondition is
+// "the Job has no Application of its OWN", and a lost Job family of the
+// selected source (applicationFamilies.jobQuery) cannot establish it: every Job
+// misses, the ones that have one included. Taking the hop then would attribute a directly-managed Job's
 // pod to its CronJob's Application — the one degrade that SUBSTITUTES a wrong
 // value instead of omitting a right one, which no other optional leg does. The
-// cost of suppressing is that a genuinely annotation-less Job under an
-// annotated CronJob also loses its Application for that build; losing a string
+// cost of suppressing is that a Job with nothing of its own under a CronJob
+// that has an Application also loses its Application for that build; losing a string
 // is strictly better than reporting the wrong one, and it keeps every degrade
-// in this package subtractive.
+// of a pod's Application subtractive.
 func resolvePodApplications(
 	owners map[podNameKey]ownerRef,
 	ctrlApps map[controllerKey]string,
 	jobCronJobs map[jobKey]string,
-	jobAnnotationsDegraded bool,
+	jobFamilyDegraded bool,
 ) map[podNameKey]string {
 	out := make(map[podNameKey]string, len(owners))
-	src := indexedOwnerApps{ctrlApps: ctrlApps, jobCronJobs: jobCronJobs, jobAnnotationsDegraded: jobAnnotationsDegraded}
+	src := indexedOwnerApps{ctrlApps: ctrlApps, jobCronJobs: jobCronJobs, jobFamilyDegraded: jobFamilyDegraded}
 	for pod, owner := range owners {
 		src.cluster, src.namespace = pod.cluster, pod.namespace
 		// The index source never errors.
@@ -354,7 +290,7 @@ func resolvePodApplications(
 // indexes; ResolvePodApplication answers them with one upstream query each.
 type ownerAppSource interface {
 	// controllerApp returns the controller's Application; ok is false when the
-	// controller carries no usable tracking-id or its kind has no family.
+	// controller has none in the selected source or its kind has no family.
 	controllerApp(ctx context.Context, kind, name string) (app string, ok bool, err error)
 	// cronJobOf returns the CronJob controlling a Job; ok is false when none
 	// does or when the answer cannot be established.
@@ -380,10 +316,10 @@ func resolveOwnerApplication[S ownerAppSource](ctx context.Context, src S, kind,
 // indexedOwnerApps is the build's ownerAppSource over the resolved indexes,
 // scoped to one (cluster, namespace).
 type indexedOwnerApps struct {
-	ctrlApps               map[controllerKey]string
-	jobCronJobs            map[jobKey]string
-	jobAnnotationsDegraded bool
-	cluster, namespace     string
+	ctrlApps           map[controllerKey]string
+	jobCronJobs        map[jobKey]string
+	jobFamilyDegraded  bool
+	cluster, namespace string
 }
 
 var _ ownerAppSource = indexedOwnerApps{}
@@ -395,10 +331,10 @@ func (s indexedOwnerApps) controllerApp(_ context.Context, kind, name string) (s
 	return app, ok, nil
 }
 
-// cronJobOf reports no CronJob when kube_job_annotations degraded: the hop
-// needs that family to establish the Job has no annotation of its own.
+// cronJobOf reports no CronJob when the source's Job family is lost: the hop
+// needs that family to establish the Job has no Application of its own.
 func (s indexedOwnerApps) cronJobOf(_ context.Context, job string) (string, bool, error) {
-	if s.jobAnnotationsDegraded {
+	if s.jobFamilyDegraded {
 		return "", false, nil
 	}
 	cronJob, ok := s.jobCronJobs[jobKey{s.cluster, s.namespace, job}]
@@ -406,32 +342,33 @@ func (s indexedOwnerApps) cronJobOf(_ context.Context, job string) (string, bool
 }
 
 // resolveServiceApplications builds the (cluster, namespace, service) → ArgoCD
-// Application index from kube_service_annotations'
-// annotation_argocd_argoproj_io_tracking_id label (KSM's sanitised form of the
-// argocd.argoproj.io/tracking-id annotation). OPTIONAL: an absent/empty vector
-// yields an empty map (services carry no Application). Deterministic per
-// "absent when empty" (lexically-smallest raw tracking-id wins on collision).
-func resolveServiceApplications(vec model.Vector, mc *clusterResolver) map[serviceKey]string {
-	return resolveApplications(vec, argoTrackingIDLabel, func(m model.Metric) (serviceKey, bool) {
-		svc := string(m["service"])
+// Application index from the selected source's Service family. OPTIONAL: an
+// absent/empty vector yields an empty map (services carry no Application).
+func resolveServiceApplications(src ApplicationSource, v topologyVectors, mc *clusterResolver) map[serviceKey]string {
+	fams := src.families()
+	f := fams.service
+	return resolveApplications(fams, *f.slot(&v), func(m model.Metric) (serviceKey, bool) {
+		svc := string(m[f.nameLabel])
 		if svc == "" {
 			return serviceKey{}, false
 		}
-		return serviceKey{mc.bucket(promql.QServiceAnnotations, m), string(m["namespace"]), svc}, true
+		return serviceKey{mc.bucket(f.query, m), string(m["namespace"]), svc}, true
 	})
 }
 
 // resolvePVCApplications builds the (cluster, namespace, claim) → ArgoCD
-// Application index from kube_persistentvolumeclaim_annotations' tracking-id
-// label, keyed identically to resolvePVCInfo so the per-PVC assembly
-// can join it. OPTIONAL/graceful and deterministic like the service variant.
-func resolvePVCApplications(vec model.Vector, mc *clusterResolver) map[pvcKey]string {
-	return resolveApplications(vec, argoTrackingIDLabel, func(m model.Metric) (pvcKey, bool) {
-		claim := string(m["persistentvolumeclaim"])
+// Application index from the selected source's claim family, keyed identically
+// to resolvePVCInfo so the per-PVC assembly can join it. OPTIONAL/graceful and
+// deterministic like the service variant.
+func resolvePVCApplications(src ApplicationSource, v topologyVectors, mc *clusterResolver) map[pvcKey]string {
+	fams := src.families()
+	f := fams.claim
+	return resolveApplications(fams, *f.slot(&v), func(m model.Metric) (pvcKey, bool) {
+		claim := string(m[f.nameLabel])
 		if claim == "" {
 			return pvcKey{}, false
 		}
-		return pvcKey{mc.bucket(promql.QPVCAnnotations, m), string(m["namespace"]), claim}, true
+		return pvcKey{mc.bucket(f.query, m), string(m["namespace"]), claim}, true
 	})
 }
 
@@ -442,7 +379,9 @@ func resolvePVCApplications(vec model.Vector, mc *clusterResolver) map[pvcKey]st
 // whose mounting pods all carry no Application is absent from the result. The
 // accumulation is a pure min over the binding set, so it is independent of
 // binding order (determinism). The caller applies this only to PVCs that have
-// no Application of their own, so an own annotation always wins.
+// no Application of their own, so its own always wins. An
+// Application a pod lost to a degraded ReplicaSet or Job family is not a
+// candidate, so the claim can inherit another mounter's.
 func pvcInheritedApps(bindings []PodPVCBinding, podApp map[string]string) map[string]string {
 	out := make(map[string]string)
 	for _, b := range bindings {
@@ -467,49 +406,31 @@ func argoAppName(raw string) string {
 	return raw
 }
 
-// usableTrackingID reports whether raw yields a non-empty Application. Every
-// tracking-id pick applies it BEFORE the lexically-smallest comparison: ':'
-// sorts below every letter and digit, so a malformed ":apps/..." sibling would
-// otherwise win and suppress a valid Application.
-func usableTrackingID(raw string) bool {
-	return raw != "" && argoAppName(raw) != ""
-}
-
-// betterTrackingID reports whether raw should replace best ("" when nothing is
-// picked yet): among usable tracking-ids the lexically-smallest raw value wins.
-// Every tracking-id pick goes through it.
-func betterTrackingID(best, raw string) bool {
-	return usableTrackingID(raw) && (best == "" || raw < best)
-}
-
-// resolveApplications builds a key → ArgoCD Application index from a vector
-// carrying a tracking-id under `label`. For each key it keeps the
-// lexically-smallest non-empty raw tracking-id (the tie-break is on the raw
-// value, so one map suffices — deterministic), then derives the Application in
-// place (argoAppName), dropping keys whose Application is empty so the map stays
-// "absent when empty" (never present-but-""). keyOf returns (key, false) to skip
-// a series (e.g. missing name label). Shared by the pod / service / PVC
-// resolvers, which differ only in their key type, name label, and tracking
-// label.
-func resolveApplications[K comparable](vec model.Vector, label string, keyOf func(model.Metric) (K, bool)) map[K]string {
+// resolveApplications builds a key → ArgoCD Application index from a vector of
+// one of the source's families. For each key it keeps the best raw value
+// (applicationFamilies.better, so one map suffices and the pick is
+// deterministic), then derives the Application in place; a value that names
+// none is dropped, so the map stays "absent when empty" (never present-but-"").
+// keyOf returns (key, false) to skip a series (e.g. missing name label). Shared
+// by the pod / service / PVC resolvers, which differ only in key and family.
+func resolveApplications[K comparable](fams *applicationFamilies, vec model.Vector, keyOf func(model.Metric) (K, bool)) map[K]string {
 	out := make(map[K]string, len(vec))
 	for _, s := range vec {
-		raw := string(s.Metric[model.LabelName(label)])
 		// Filter before keyOf, which tallies missing-cluster samples.
-		if !usableTrackingID(raw) {
+		if fams.application(s.Metric) == "" {
 			continue
 		}
 		key, ok := keyOf(s.Metric)
 		if !ok {
 			continue
 		}
-		if betterTrackingID(out[key], raw) {
+		if raw := string(s.Metric[fams.valueLabel]); fams.better(out[key], raw) {
 			out[key] = raw
 		}
 	}
-	// Every surviving raw has a non-empty Application; derive it in place.
+	// Every surviving raw names an Application; derive it in place.
 	for key, raw := range out {
-		out[key] = argoAppName(raw)
+		out[key] = fams.parse(raw)
 	}
 	return out
 }

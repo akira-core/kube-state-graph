@@ -128,16 +128,20 @@ func hubBuild(t *testing.T, fx map[promql.Query]model.Vector, scope graph.Storag
 
 // Spec: "Rooted volumes name their claims".
 func TestVolumeHub_RootedVolumesNameTheirClaims(t *testing.T) {
+	forEachSource(t, testVolumeHub_RootedVolumesNameTheirClaims)
+}
+
+func testVolumeHub_RootedVolumesNameTheirClaims(t *testing.T, source ApplicationSource) {
 	vols, claims := hubBase()
 	scope := vlrScope(t, graph.StorageRootAggr, []string{"aggr1"})
-	g, q, err := hubBuild(t, hubEstate(vols, claims), scope, Options{})
+	g, q, err := hubBuild(t, hubEstate(vols, claims), scope, Options{ApplicationSource: source})
 	require.NoError(t, err)
 
 	assert.Equal(t,
 		[]string{`last_over_time(kube_persistentvolumeclaim_info{az="zone-a",env="prod",volumename="pvc-ab12-cd34"}[1m])`},
 		q.QueriesFor(promql.QPVCInfo),
 		"one query, restricted to the one candidate the rooted rows yield, under the request's az / env")
-	for _, fam := range promql.ClaimScopedQueries[1:] {
+	for _, fam := range readUnder(source, promql.ClaimScopedQueries)[1:] {
 		assert.Equal(t, [][]string{{"orders-data"}}, q.ScopeValues(fam, promql.ClaimLabel),
 			"%s is restricted to the claim the claim-info read returned", fam)
 	}
@@ -183,12 +187,16 @@ func TestVolumeHub_SameNamedClaimInAnotherNamespaceIsFiltered(t *testing.T) {
 // Each claim family is read in ONE query grouping the namespaces the
 // claim-info read returned — never by claim name across the estate.
 func TestVolumeHub_ClaimFamiliesAreGroupedAcrossNamespaces(t *testing.T) {
+	forEachSource(t, testVolumeHub_ClaimFamiliesAreGroupedAcrossNamespaces)
+}
+
+func testVolumeHub_ClaimFamiliesAreGroupedAcrossNamespaces(t *testing.T, source ApplicationSource) {
 	vols, claims := hubBase()
 	scope := vlrScope(t, graph.StorageRootAggr, []string{"aggr1", "aggr2"})
-	g, q, err := hubBuild(t, hubEstate(vols, claims), scope, Options{})
+	g, q, err := hubBuild(t, hubEstate(vols, claims), scope, Options{ApplicationSource: source})
 	require.NoError(t, err)
 
-	for _, fam := range promql.ClaimScopedQueries[1:] {
+	for _, fam := range readUnder(source, promql.ClaimScopedQueries)[1:] {
 		got := q.QueriesFor(fam)
 		require.Len(t, got, 1, "%s: one grouped query", fam)
 		assert.Contains(t, got[0], `namespace=~"platform|shop",persistentvolumeclaim=~"orders-data|redis-data"`, fam)
@@ -298,19 +306,23 @@ func claimMisses(recs []map[string]any) []map[string]any {
 // kubelet families, which /v1/graph degrades — and a failed claim-info read
 // neither blocks the waves downstream of it nor loses its family name.
 func TestVolumeHub_ClaimReadFailuresFailTheBuild(t *testing.T) {
+	forEachSource(t, testVolumeHub_ClaimReadFailuresFailTheBuild)
+}
+
+func testVolumeHub_ClaimReadFailuresFailTheBuild(t *testing.T, source ApplicationSource) {
 	vols, claims := hubBase()
 	scope := vlrScope(t, graph.StorageRootAggr, []string{"aggr1"})
 	boom := errors.New("upstream said no")
-	for _, fam := range promql.ClaimScopedQueries {
+	for _, fam := range readUnder(source, promql.ClaimScopedQueries) {
 		t.Run(string(fam), func(t *testing.T) {
-			q := promqlfake.New(hubEstate(vols, claims))
+			q := promqlfake.New(bothApps(hubEstate(vols, claims)))
 			q.Fail = func(name, _ string) error {
 				if name == string(fam) {
 					return boom
 				}
 				return nil
 			}
-			_, err := New(q, Options{}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
+			_, err := New(q, Options{ApplicationSource: source}, nil, nil).BuildStorage(t.Context(), time.Minute, vlrEnd, vlrSel, scope.Roots)
 			require.Error(t, err)
 			be, ok := errors.AsType[*Error](err)
 			require.True(t, ok)
@@ -326,6 +338,10 @@ func TestVolumeHub_ClaimReadFailuresFailTheBuild(t *testing.T) {
 // query with only the request's az / env — and the body matches the
 // single-chunk build.
 func TestVolumeHub_LargeClaimScopeIsChunked(t *testing.T) {
+	forEachSource(t, testVolumeHub_LargeClaimScopeIsChunked)
+}
+
+func testVolumeHub_LargeClaimScopeIsChunked(t *testing.T, source ApplicationSource) {
 	const n = 20
 	vols := make([]vlrVol, 0, n+1)
 	claims := make([]hubClaim, 0, n+1)
@@ -343,12 +359,12 @@ func TestVolumeHub_LargeClaimScopeIsChunked(t *testing.T) {
 		return promql.Render(fam, time.Minute, promql.LabelKeys{}, vlrSel)
 	}
 
-	chunkedG, chunkedQ, err := hubBuild(t, fx, scope, Options{QoSScopeBatchBytes: 6})
+	chunkedG, chunkedQ, err := hubBuild(t, fx, scope, Options{ApplicationSource: source, QoSScopeBatchBytes: 6})
 	require.NoError(t, err)
-	roomyG, roomyQ, err := hubBuild(t, fx, scope, Options{})
+	roomyG, roomyQ, err := hubBuild(t, fx, scope, Options{ApplicationSource: source})
 	require.NoError(t, err)
 
-	for _, fam := range promql.ClaimScopedQueries {
+	for _, fam := range readUnder(source, promql.ClaimScopedQueries) {
 		got := chunkedQ.QueriesFor(fam)
 		assert.Greater(t, len(got), 1, "%s: the tight budget splits the scope", fam)
 		assert.NotContains(t, got, bare(fam), "%s: no query without a restriction", fam)
@@ -357,15 +373,15 @@ func TestVolumeHub_LargeClaimScopeIsChunked(t *testing.T) {
 	assert.NotContains(t, chunkedG.NodesByID, "zone-a-prod-c1/shop/data-off")
 	assert.JSONEq(t, planBodyJSON(t, vlrBody(t, roomyG, scope)), planBodyJSON(t, vlrBody(t, chunkedG, scope)))
 
-	chunkedTopo, err := readTopology(t.Context(), promqlfake.New(fx), time.Minute, vlrEnd,
-		Options{QoSScopeBatchBytes: 6}, promql.Selector{}, storagePlan(scope.Roots))
+	chunkedTopo, err := readTopology(t.Context(), promqlfake.New(bothApps(fx)), time.Minute, vlrEnd,
+		Options{ApplicationSource: source, QoSScopeBatchBytes: 6}, promql.Selector{}, storagePlan(scope.Roots))
 	require.NoError(t, err)
-	roomyTopo, err := readTopology(t.Context(), promqlfake.New(fx), time.Minute, vlrEnd,
-		Options{}, promql.Selector{}, storagePlan(scope.Roots))
+	roomyTopo, err := readTopology(t.Context(), promqlfake.New(bothApps(fx)), time.Minute, vlrEnd,
+		Options{ApplicationSource: source}, promql.Selector{}, storagePlan(scope.Roots))
 	require.NoError(t, err)
-	for _, fam := range promql.ClaimScopedQueries {
+	for _, fam := range readUnder(source, promql.ClaimScopedQueries) {
 		want := n
-		if fam == promql.QPVCAnnotations {
+		if fam == appQuery(source, "PersistentVolumeClaim") {
 			want = 0 // issued, and the estate annotates no claim
 		}
 		got, ok := chunkedTopo.RawSeriesCount[string(fam)]

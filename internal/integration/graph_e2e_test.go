@@ -323,9 +323,9 @@ kube_replicaset_owner{cluster="cluster-alpha",namespace="shop",replicaset="check
 
 // TestPodApplicationAndContainersAttributes — ingest kube_pod_container_info
 // (two containers), a kube_pod_owner naming a DaemonSet, and a
-// kube_daemonset_annotations series carrying that DaemonSet's
-// annotation_argocd_argoproj_io_tracking_id; assert /v1/graph sets the pod
-// node's typed data.application (segment before the first ":") and ordered
+// kube_daemonset_labels series carrying that DaemonSet's
+// label_app_kubernetes_io_instance; assert /v1/graph sets the pod
+// node's typed data.application (the label, verbatim) and ordered
 // data.containers, neither leaking into labels, while a sibling pod with no such
 // series omits both. The Application is joined from the CONTROLLER — ArgoCD
 // annotates the managed workload object, never the pods it spawns. The pods
@@ -351,7 +351,7 @@ func (s *GraphSuite) TestPodApplicationAndContainersAttributes() {
 kube_pod_info{cluster="cluster-alpha",namespace="appcat",pod="ksg-enriched",uid="alpha-app-1",node="worker-0",test=%q} 1 %d
 kube_pod_info{cluster="cluster-alpha",namespace="appcat",pod="ksg-bare",uid="alpha-app-2",node="worker-0",test=%q} 1 %d
 kube_pod_owner{cluster="cluster-alpha",namespace="appcat",pod="ksg-enriched",owner_kind="DaemonSet",owner_name="ksg-ds",owner_is_controller="true",test=%q} 1 %d
-kube_daemonset_annotations{cluster="cluster-alpha",namespace="appcat",daemonset="ksg-ds",annotation_argocd_argoproj_io_tracking_id="storefront:apps/DaemonSet:appcat/ksg-ds",test=%q} 1 %d
+kube_daemonset_labels{cluster="cluster-alpha",namespace="appcat",daemonset="ksg-ds",label_app_kubernetes_io_instance="storefront",test=%q} 1 %d
 kube_pod_container_info{cluster="cluster-alpha",namespace="appcat",pod="ksg-enriched",container="app",image="reg/ksg:1.4",test=%q} 1 %d
 kube_pod_container_info{cluster="cluster-alpha",namespace="appcat",pod="ksg-enriched",container="istio-proxy",image="reg/proxy:0.9",test=%q} 1 %d
 traces_service_graph_request_total{client="ksg-enriched",server="ksg-bare",cluster="cluster-alpha",client_k8s_pod_uid="alpha-app-1",server_k8s_pod_uid="alpha-app-2",client_k8s_namespace_name="appcat",server_k8s_namespace_name="appcat",connection_type="virtual_node",test=%q} 0 %d
@@ -398,24 +398,24 @@ traces_service_graph_request_total{client="ksg-enriched",server="ksg-bare",clust
 
 	enriched, ok := podByName("ksg-enriched")
 	s.Require().True(ok, "enriched pod node must be present")
-	s.Equal("storefront", enriched.Application, "data.application = segment before the first ':'")
+	s.Equal("storefront", enriched.Application, "data.application = the instance label, verbatim")
 	s.Equal([]container{
 		{Name: "app", Image: "reg/ksg:1.4"},
 		{Name: "istio-proxy", Image: "reg/proxy:0.9"},
 	}, enriched.Containers, "data.containers ordered by (name, image)")
 	_, appInLabels := enriched.Labels["application"]
-	_, trackInLabels := enriched.Labels["annotation_argocd_argoproj_io_tracking_id"]
+	_, trackInLabels := enriched.Labels["label_app_kubernetes_io_instance"]
 	s.False(appInLabels || trackInLabels, "application must NOT appear inside labels")
 
 	bare, ok := podByName("ksg-bare")
 	s.Require().True(ok, "bare pod node must be present")
-	s.Empty(bare.Application, "pod with no controller annotation omits data.application")
+	s.Empty(bare.Application, "pod with no controller label omits data.application")
 	s.Nil(bare.Containers, "pod with no container series omits data.containers")
 }
 
-// TestServiceAndPVCApplicationNesting — ingest kube_persistentvolumeclaim_annotations
-// (a PVC) and kube_service_annotations (a connection-string-resolved service),
-// each carrying annotation_argocd_argoproj_io_tracking_id, and assert /v1/graph
+// TestServiceAndPVCApplicationNesting — ingest kube_persistentvolumeclaim_labels
+// (a PVC) and kube_service_labels (a connection-string-resolved service),
+// each carrying label_app_kubernetes_io_instance, and assert /v1/graph
 // (1) sets the typed data.application on the service AND PVC nodes (segment before
 // the first ":", never in labels) and (2) nests both under the synthesised
 // application compound group cluster > namespace > application > {service, pvc}.
@@ -435,16 +435,16 @@ func (s *GraphSuite) TestServiceAndPVCApplicationNesting() {
 	s.IngestExpFmt(fmt.Sprintf(`# HELP kube_pod_info dummy
 kube_pod_info{cluster="cluster-alpha",namespace="argons",pod="argo-pod",uid="argo-1",node="worker-0",test=%q} 1 %d
 kube_pod_spec_volumes_persistentvolumeclaims_info{cluster="cluster-alpha",namespace="argons",pod="argo-pod",claim_name="argo-data",test=%q} 1 %d
-kube_persistentvolumeclaim_annotations{cluster="cluster-alpha",namespace="argons",persistentvolumeclaim="argo-data",annotation_argocd_argoproj_io_tracking_id="argowf:apps/StatefulSet:argons/argowf",test=%q} 1 %d
+kube_persistentvolumeclaim_labels{cluster="cluster-alpha",namespace="argons",persistentvolumeclaim="argo-data",label_app_kubernetes_io_instance="argowf",test=%q} 1 %d
 kube_service_info{cluster="cluster-alpha",namespace="argons",service="argo-svc",cluster_ip="10.96.0.50",test=%q} 1 %d
-kube_service_annotations{cluster="cluster-alpha",namespace="argons",service="argo-svc",annotation_argocd_argoproj_io_tracking_id="argowf:apps/StatefulSet:argons/argowf",test=%q} 1 %d
+kube_service_labels{cluster="cluster-alpha",namespace="argons",service="argo-svc",label_app_kubernetes_io_instance="argowf",test=%q} 1 %d
 traces_service_graph_request_total{client="argo-pod",server="https://argo-svc.argons.svc.cluster.local/api",cluster="cluster-alpha",client_k8s_pod_uid="argo-1",server_k8s_pod_uid="",client_k8s_namespace_name="argons",server_k8s_namespace_name="",connection_type="virtual_node",test=%q} 0 %d
 traces_service_graph_request_total{client="argo-pod",server="https://argo-svc.argons.svc.cluster.local/api",cluster="cluster-alpha",client_k8s_pod_uid="argo-1",server_k8s_pod_uid="",client_k8s_namespace_name="argons",server_k8s_namespace_name="",connection_type="virtual_node",test=%q} 120 %d
 `, disc, t1, disc, t1, disc, t1, disc, t1, disc, t1, disc, t0, disc, t1))
-	s.Require().True(s.WaitForSeries(`kube_service_annotations{test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
-		"VM did not observe ingested kube_service_annotations")
-	s.Require().True(s.WaitForSeries(`kube_persistentvolumeclaim_annotations{test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
-		"VM did not observe ingested kube_persistentvolumeclaim_annotations")
+	s.Require().True(s.WaitForSeries(`kube_service_labels{test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
+		"VM did not observe ingested kube_service_labels")
+	s.Require().True(s.WaitForSeries(`kube_persistentvolumeclaim_labels{test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
+		"VM did not observe ingested kube_persistentvolumeclaim_labels")
 	s.Require().True(s.WaitForSeries(`rate(traces_service_graph_request_total{server=~"https://argo-svc.*",test=`+strconv.Quote(disc)+`}[5m]) > 0`, fixedNow, 30*time.Second),
 		"VM did not observe the argo-svc connection-string trace")
 
@@ -464,16 +464,16 @@ traces_service_graph_request_total{client="argo-pod",server="https://argo-svc.ar
 
 	pvc, ok := byID["cluster-alpha/argons/argo-data"]
 	s.Require().True(ok, "PVC node must be present")
-	s.Equal("argowf", pvc.Application, "PVC data.application = segment before the first ':'")
+	s.Equal("argowf", pvc.Application, "PVC data.application = the instance label, verbatim")
 	s.Equal(appGroup, pvc.Parent, "PVC nests under its application group")
 	_, pvcAppLabel := pvc.Labels["application"]
-	_, pvcTrackLabel := pvc.Labels["annotation_argocd_argoproj_io_tracking_id"]
+	_, pvcTrackLabel := pvc.Labels["label_app_kubernetes_io_instance"]
 	s.False(pvcAppLabel || pvcTrackLabel, "PVC application must NOT appear inside labels")
 
 	svc, ok := byID["cluster-alpha/argons/argo-svc"]
 	s.Require().True(ok, "service node must be present (resolved from the connection string)")
 	s.Equal("service", svc.Type)
-	s.Equal("argowf", svc.Application, "service data.application = segment before the first ':'")
+	s.Equal("argowf", svc.Application, "service data.application = the instance label, verbatim")
 	s.Equal(appGroup, svc.Parent, "service nests under its application group")
 
 	grp, ok := byID[appGroup]
@@ -483,12 +483,12 @@ traces_service_graph_request_total{client="argo-pod",server="https://argo-svc.ar
 }
 
 // TestPVCInheritsApplicationFromMountingPod — PVC Application inheritance: a
-// PVC with NO tracking-id annotation of its own inherits the ArgoCD
+// PVC with NO instance label of its own inherits the ArgoCD
 // Application of the pod that mounts it (via the pod-mounts-pvc binding), surfacing data.application and nesting
-// under the inherited application group — indistinguishable from an
-// annotation-sourced value. A PVC carrying its OWN annotation keeps it (own
+// under the inherited application group — indistinguishable from a
+// label-sourced value. A PVC carrying its OWN label keeps it (own
 // wins over inheritance). Each mounting pod's own Application comes from its
-// Deployment's annotation, so this also exercises the controller join feeding
+// Deployment's label, so this also exercises the controller join feeding
 // the inheritance pass. Objects live in a dedicated namespace ("argoinh") so
 // they cannot collide with the shared fixtures.
 func (s *GraphSuite) TestPVCInheritsApplicationFromMountingPod() {
@@ -503,11 +503,11 @@ kube_pod_info{cluster="cluster-alpha",namespace="argoinh",pod="inh-pod",uid="inh
 kube_pod_info{cluster="cluster-alpha",namespace="argoinh",pod="own-pod",uid="own-1",node="worker-0",test=%q} 1 %d
 kube_pod_owner{cluster="cluster-alpha",namespace="argoinh",pod="inh-pod",owner_kind="Deployment",owner_name="inh",owner_is_controller="true",test=%q} 1 %d
 kube_pod_owner{cluster="cluster-alpha",namespace="argoinh",pod="own-pod",owner_kind="Deployment",owner_name="own",owner_is_controller="true",test=%q} 1 %d
-kube_deployment_annotations{cluster="cluster-alpha",namespace="argoinh",deployment="inh",annotation_argocd_argoproj_io_tracking_id="checkout:apps/Deployment:argoinh/inh",test=%q} 1 %d
-kube_deployment_annotations{cluster="cluster-alpha",namespace="argoinh",deployment="own",annotation_argocd_argoproj_io_tracking_id="web:apps/Deployment:argoinh/own",test=%q} 1 %d
+kube_deployment_labels{cluster="cluster-alpha",namespace="argoinh",deployment="inh",label_app_kubernetes_io_instance="checkout",test=%q} 1 %d
+kube_deployment_labels{cluster="cluster-alpha",namespace="argoinh",deployment="own",label_app_kubernetes_io_instance="web",test=%q} 1 %d
 kube_pod_spec_volumes_persistentvolumeclaims_info{cluster="cluster-alpha",namespace="argoinh",pod="inh-pod",claim_name="inh-data",test=%q} 1 %d
 kube_pod_spec_volumes_persistentvolumeclaims_info{cluster="cluster-alpha",namespace="argoinh",pod="own-pod",claim_name="own-data",test=%q} 1 %d
-kube_persistentvolumeclaim_annotations{cluster="cluster-alpha",namespace="argoinh",persistentvolumeclaim="own-data",annotation_argocd_argoproj_io_tracking_id="mongo:apps/StatefulSet:argoinh/mongo",test=%q} 1 %d
+kube_persistentvolumeclaim_labels{cluster="cluster-alpha",namespace="argoinh",persistentvolumeclaim="own-data",label_app_kubernetes_io_instance="mongo",test=%q} 1 %d
 traces_service_graph_request_total{client="inh-pod",server="own-pod",cluster="cluster-alpha",client_k8s_pod_uid="inh-1",server_k8s_pod_uid="own-1",client_k8s_namespace_name="argoinh",server_k8s_namespace_name="argoinh",connection_type="virtual_node",test=%q} 0 %d
 traces_service_graph_request_total{client="inh-pod",server="own-pod",cluster="cluster-alpha",client_k8s_pod_uid="inh-1",server_k8s_pod_uid="own-1",client_k8s_namespace_name="argoinh",server_k8s_namespace_name="argoinh",connection_type="virtual_node",test=%q} 60 %d
 `, disc, t1, disc, t1, disc, t1, disc, t1, disc, t1, disc, t1, disc, t1, disc, t1, disc, t1, disc, t0, disc, t1))
@@ -539,19 +539,19 @@ traces_service_graph_request_total{client="inh-pod",server="own-pod",cluster="cl
 	_, inhAppLabel := inh.Labels["application"]
 	s.False(inhAppLabel, "inherited application must NOT appear inside labels")
 
-	// Own-wins: PVC with its own annotation keeps "mongo", not the pod's "web".
+	// Own-wins: PVC with its own label keeps "mongo", not the pod's "web".
 	own, ok := byID["cluster-alpha/argoinh/own-data"]
-	s.Require().True(ok, "own-annotation PVC node must be present")
-	s.Equal("mongo", own.Application, "PVC's own annotation wins over inheritance")
+	s.Require().True(ok, "own-label PVC node must be present")
+	s.Equal("mongo", own.Application, "PVC's own label wins over inheritance")
 	s.Equal("cluster-alpha/namespace/argoinh/application/mongo", own.Parent,
-		"own-annotation PVC nests under its own application group")
+		"own-label PVC nests under its own application group")
 }
 
 // TestPodApplicationFromCronJobHop — a CronJob-created Job carries no ArgoCD
-// tracking-id of its own (the Kubernetes CronJob controller copies only
-// spec.jobTemplate.metadata annotations onto the Jobs it creates, never the
-// CronJob object's own annotations), so the pod's Application resolves one level
-// up through kube_job_owner to kube_cronjob_annotations. The hop is
+// instance label of its own (the Kubernetes CronJob controller copies only
+// spec.jobTemplate.metadata labels onto the Jobs it creates, never the
+// CronJob object's own labels), so the pod's Application resolves one level
+// up through kube_job_owner to kube_cronjob_labels. The hop is
 // resolution-only: data.owner must STILL name the Job, and the pod must nest
 // under its Job controller group inside the CronJob's application group. Objects
 // live in a dedicated namespace ("argocj") so they cannot collide with the
@@ -562,18 +562,18 @@ func (s *GraphSuite) TestPodApplicationFromCronJobHop() {
 	t0 := fixedNow.Add(-time.Minute).Unix() * 1000
 	// The two pods are wired by a pod-calls-pod edge so both survive the default
 	// connectivity prune; peer-pod carries no owner at all, so it must report no
-	// application even though the CronJob annotation is in the same namespace.
+	// application even though the CronJob label is in the same namespace.
 	s.IngestExpFmt(fmt.Sprintf(`# HELP kube_pod_info dummy
 kube_pod_info{cluster="cluster-alpha",namespace="argocj",pod="nightly-28901-abc",uid="cj-1",node="worker-0",test=%q} 1 %d
 kube_pod_info{cluster="cluster-alpha",namespace="argocj",pod="peer-pod",uid="cj-2",node="worker-0",test=%q} 1 %d
 kube_pod_owner{cluster="cluster-alpha",namespace="argocj",pod="nightly-28901-abc",owner_kind="Job",owner_name="nightly-28901",owner_is_controller="true",test=%q} 1 %d
 kube_job_owner{cluster="cluster-alpha",namespace="argocj",job_name="nightly-28901",owner_kind="CronJob",owner_name="nightly",owner_is_controller="true",test=%q} 1 %d
-kube_cronjob_annotations{cluster="cluster-alpha",namespace="argocj",cronjob="nightly",annotation_argocd_argoproj_io_tracking_id="reports:batch/CronJob:argocj/nightly",test=%q} 1 %d
+kube_cronjob_labels{cluster="cluster-alpha",namespace="argocj",cronjob="nightly",label_app_kubernetes_io_instance="reports",test=%q} 1 %d
 traces_service_graph_request_total{client="nightly-28901-abc",server="peer-pod",cluster="cluster-alpha",client_k8s_pod_uid="cj-1",server_k8s_pod_uid="cj-2",client_k8s_namespace_name="argocj",server_k8s_namespace_name="argocj",connection_type="virtual_node",test=%q} 0 %d
 traces_service_graph_request_total{client="nightly-28901-abc",server="peer-pod",cluster="cluster-alpha",client_k8s_pod_uid="cj-1",server_k8s_pod_uid="cj-2",client_k8s_namespace_name="argocj",server_k8s_namespace_name="argocj",connection_type="virtual_node",test=%q} 60 %d
 `, disc, t1, disc, t1, disc, t1, disc, t1, disc, t1, disc, t0, disc, t1))
-	s.Require().True(s.WaitForSeries(`kube_cronjob_annotations{test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
-		"VM did not observe ingested kube_cronjob_annotations")
+	s.Require().True(s.WaitForSeries(`kube_cronjob_labels{test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
+		"VM did not observe ingested kube_cronjob_labels")
 	s.Require().True(s.WaitForSeries(`kube_job_owner{test=`+strconv.Quote(disc)+`}`, fixedNow, 30*time.Second),
 		"VM did not observe ingested kube_job_owner")
 	s.Require().True(s.WaitForSeries(`rate(traces_service_graph_request_total{client="nightly-28901-abc",test=`+strconv.Quote(disc)+`}[5m]) > 0`, fixedNow, 30*time.Second),
@@ -600,7 +600,7 @@ traces_service_graph_request_total{client="nightly-28901-abc",server="peer-pod",
 	s.Equal("cluster-alpha/namespace/argocj/application/reports/controller/Job/nightly-28901", pod.Parent,
 		"the pod nests under its Job controller group inside the CronJob's application group")
 	_, appInLabels := pod.Labels["application"]
-	_, trackInLabels := pod.Labels["annotation_argocd_argoproj_io_tracking_id"]
+	_, trackInLabels := pod.Labels["label_app_kubernetes_io_instance"]
 	s.False(appInLabels || trackInLabels, "application must NOT appear inside labels")
 
 	peer, ok := byID["cluster-alpha/cj-2"]

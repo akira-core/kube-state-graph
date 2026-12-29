@@ -41,8 +41,8 @@ type Options struct {
 	// LabelKeys names the upstream labels the request's `az` / `env` filter
 	// dimensions are matched against. Zero value ⇒ the defaults (`az`, `env`).
 	LabelKeys promql.LabelKeys
-	// ApplicationSource mirrors build.Options.ApplicationSource. Zero value ⇒
-	// label, then annotation. It is engine configuration, so CacheKey does not
+	// ApplicationSource mirrors build.Options.ApplicationSource: label or
+	// annotation, never both. Zero value ⇒ label. It is engine configuration, so CacheKey does not
 	// carry it: change the cache namespace when you change it.
 	ApplicationSource build.ApplicationSource
 

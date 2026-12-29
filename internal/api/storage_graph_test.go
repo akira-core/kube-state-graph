@@ -116,7 +116,7 @@ func TestStorageGraph_SelectorQueriesCaptured(t *testing.T) {
 		seen["kube_pod_info"], "the node seed carries the request matchers, then the node")
 	for _, skipped := range []string{
 		"kube_pod_container_info", "kube_service_info", "kube_endpointslice_endpoints",
-		"kube_endpointslice_labels", "kube_service_annotations",
+		"kube_endpointslice_labels", "kube_service_annotations", "kube_service_labels",
 	} {
 		assert.NotContains(t, seen, skipped, "the storage body cannot carry %s, so it is never read", skipped)
 	}
@@ -160,8 +160,8 @@ func TestStorageGraph_PodOnlyRootsNarrowTheRead(t *testing.T) {
 	assert.NotContains(t, seen, "volume_labels",
 		"the pod mounts no claim in this fixture, so candidate completion is not issued")
 	assert.Equal(t,
-		`last_over_time(kube_statefulset_annotations{annotation_argocd_argoproj_io_tracking_id!="",az="zone-a",env="prod",statefulset="orders"}[1h])`,
-		seen["kube_statefulset_annotations"],
+		`last_over_time(kube_statefulset_labels{label_app_kubernetes_io_instance!="",az="zone-a",env="prod",statefulset="orders"}[1h])`,
+		seen["kube_statefulset_labels"],
 		"the by-reference controller scope reaches this query; a pod root does not derive a namespace matcher")
 }
 
@@ -193,11 +193,14 @@ func TestStorageGraph_ApplicationRootIssuesRecovery(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	seen := captured()
-	got := seen["kube_deployment_annotations"]
-	assert.Contains(t, got, `annotation_argocd_argoproj_io_tracking_id!=""`)
+	got := seen["kube_deployment_labels"]
+	assert.Contains(t, got, `label_app_kubernetes_io_instance!=""`)
 	assert.Contains(t, got, `az="zone-a"`)
 	assert.Contains(t, got, `env="prod"`)
-	assert.Contains(t, got, `annotation_argocd_argoproj_io_tracking_id=~"(?:checkout)(?::.*)?"`)
+	assert.Contains(t, got, `label_app_kubernetes_io_instance="checkout"`)
+	for name := range seen {
+		assert.NotContains(t, name, "_annotations", "the label source reads no annotation family")
+	}
 }
 
 func TestStorageGraph_OverCapAggregateRootIssuesNothing(t *testing.T) {

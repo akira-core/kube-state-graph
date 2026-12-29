@@ -23,6 +23,7 @@ func unscopedVectors(t *testing.T, fx map[promql.Query]model.Vector, opts Option
 	t.Helper()
 	var v topologyVectors
 	v.VolumeKey = opts.volumeKey()
+	v.ApplicationSource = opts.ApplicationSource
 	q := promqlfake.New(fx)
 	for _, l := range topologyLegs(&v) {
 		out, err := q.Instant(t.Context(), string(l.query),
@@ -74,6 +75,10 @@ func reorderedSlots(v *topologyVectors) map[string]struct {
 		"kube_cronjob_annotations":              {&v.CronJobAnnotations, byName("cronjob")},
 		"kube_deployment_labels":                {&v.DeploymentLabels, byName("deployment")},
 		"kube_statefulset_labels":               {&v.StatefulSetLabels, byName("statefulset")},
+		"kube_daemonset_labels":                 {&v.DaemonSetLabels, byName("daemonset")},
+		"kube_replicaset_labels":                {&v.ReplicaSetLabels, byName("replicaset")},
+		"kube_job_labels":                       {&v.JobLabels, byName("job_name")},
+		"kube_persistentvolumeclaim_labels":     {&v.PVCLabels, byClaim},
 		"kube_cronjob_labels":                   {&v.CronJobLabels, byName("cronjob")},
 	}
 }
@@ -103,9 +108,13 @@ func shuffleAcrossKeys(rows model.Vector, key func(model.Metric) string, rng *ra
 // slot across its keys, with each key's own rows kept in order (they come from
 // one query), must not move a byte of the body.
 func TestParseTopology_IsOrderInsensitiveAcrossKeys(t *testing.T) {
-	opts := Options{}
+	forEachSource(t, testParseTopology_IsOrderInsensitiveAcrossKeys)
+}
+
+func testParseTopology_IsOrderInsensitiveAcrossKeys(t *testing.T, source ApplicationSource) {
+	opts := Options{ApplicationSource: source}
 	fx := planEstate()
-	b := New(promqlfake.New(fx), opts, nil, nil)
+	b := New(promqlfake.New(bothApps(fx)), opts, nil, nil)
 
 	body := func(v topologyVectors) string {
 		topology := parseTopology(v, opts.LabelKeys)

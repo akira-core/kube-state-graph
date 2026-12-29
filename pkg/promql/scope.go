@@ -25,14 +25,17 @@ var PodScopedQueries = []Query{QPodInfo, QPodOwner}
 // are scheduled on, plus the request's `node=` roots.
 var NodeScopedQueries = []Query{QNodeInfo, QNodeAddresses, QNodeLabels, QNodeStatusCondition}
 
-// ControllerScopedQueries are the eleven kube-state-metrics owner,
-// controller-annotation and controller-label families the storage build reads BY REFERENCE:
-// restricted to the controller names the loaded pods' resolved owners name.
+// ControllerScopedQueries are the kube-state-metrics owner,
+// controller-annotation and controller-label families that can be read BY
+// REFERENCE: restricted to the controller names the loaded pods' resolved
+// owners name. One build reads the two owner families and either the
+// annotation or the label ones, never both.
 var ControllerScopedQueries = []Query{
 	QReplicaSetOwner, QReplicaSetAnnotations,
 	QJobOwner, QJobAnnotations,
 	QDeploymentAnnotations, QStatefulSetAnnotations, QDaemonSetAnnotations, QCronJobAnnotations,
-	QDeploymentLabels, QStatefulSetLabels, QCronJobLabels,
+	QDeploymentLabels, QStatefulSetLabels, QDaemonSetLabels, QCronJobLabels,
+	QReplicaSetLabels, QJobLabels,
 }
 
 // ReferenceScopedQueries is the complete set of families a by-reference
@@ -50,15 +53,16 @@ const VolumeNameLabel = "volumename"
 // claim-keyed family, and the one the kubelet volume-stats pair carries.
 const ClaimLabel = "persistentvolumeclaim"
 
-// ClaimScopedQueries are the five claim-keyed families a hub-mode
+// ClaimScopedQueries are the claim-keyed families a hub-mode
 // /v1/storage-graph build reads BY REFERENCE instead of in its first wave:
 // kube_persistentvolumeclaim_info
 // restricted on `volumename` to the PersistentVolume names the rooted Harvest
-// rows yield, and the other four restricted on `persistentvolumeclaim` to the
-// claims that read returned. Outside hub mode they stay first-wave legs, which
+// rows yield, and the others restricted on `persistentvolumeclaim` to the
+// claims that read returned. One build reads the claim annotations or the
+// claim labels, never both. Outside hub mode they stay first-wave legs, which
 // is why they are not part of ReferenceScopedQueries.
 var ClaimScopedQueries = []Query{
-	QPVCInfo, QPVCBindings, QPVCAnnotations, QKubeletVolumeUsedBytes, QKubeletVolumeCapacityBytes,
+	QPVCInfo, QPVCBindings, QPVCAnnotations, QPVCLabels, QKubeletVolumeUsedBytes, QKubeletVolumeCapacityBytes,
 }
 
 // scopedLabel names, per scopeable query, the label a data-derived scope
@@ -85,6 +89,9 @@ var scopedLabel = map[Query]string{
 
 	QDeploymentLabels:  "deployment",
 	QStatefulSetLabels: "statefulset",
+	QDaemonSetLabels:   "daemonset",
+	QReplicaSetLabels:  "replicaset",
+	QJobLabels:         "job_name",
 	QCronJobLabels:     "cronjob",
 
 	// The claim-binding family is scoped on `persistentvolumeclaim` only. An
@@ -93,6 +100,7 @@ var scopedLabel = map[Query]string{
 	QPVCInfo:                    VolumeNameLabel,
 	QPVCBindings:                ClaimLabel,
 	QPVCAnnotations:             ClaimLabel,
+	QPVCLabels:                  ClaimLabel,
 	QKubeletVolumeUsedBytes:     ClaimLabel,
 	QKubeletVolumeCapacityBytes: ClaimLabel,
 }

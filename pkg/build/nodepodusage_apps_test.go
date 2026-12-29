@@ -64,7 +64,7 @@ func usageTracking(ns, nameLabel, name, trackingID string) *model.Sample {
 }
 
 // fullAppsEstate resolves fullUpstream's shop/web through ReplicaSet →
-// Deployment; kube-proxy-x's DaemonSet carries no annotation.
+// Deployment; kube-proxy-x's DaemonSet names no Application.
 func fullAppsEstate() map[promql.Query]model.Vector {
 	return map[promql.Query]model.Vector{
 		promql.QPodOwner: {
@@ -89,12 +89,24 @@ func applicationsOf(got build.NodePodUsage) map[string]string {
 }
 
 func TestResolveNodePodUsage_ResolvesApplications(t *testing.T) {
-	u := fullUpstream()
-	got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(fullAppsEstate())), appsRequest())
-	require.NoError(t, err)
-	assert.False(t, got.ApplicationsDegraded)
-	assert.Equal(t, map[string]string{"shop/web": "web-app", "kube-system/kube-proxy-x": ""}, applicationsOf(got))
-	assert.NotEmpty(t, got.Pods[1].CPUCores, "usage is still populated")
+	// The two sources disagree, so an answer from the wrong one shows.
+	fx := promqlfake.WithInstanceLabels(fullAppsEstate(), func(app string) string { return app + "-label" })
+	for source, want := range map[build.ApplicationSource]string{
+		"":                                "web-app-label",
+		build.ApplicationSourceLabel:      "web-app-label",
+		build.ApplicationSourceAnnotation: "web-app",
+	} {
+		t.Run(string(source), func(t *testing.T) {
+			u := fullUpstream()
+			req := appsRequest()
+			req.ApplicationSource = source
+			got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(fx)), req)
+			require.NoError(t, err)
+			assert.False(t, got.ApplicationsDegraded)
+			assert.Equal(t, map[string]string{"shop/web": want, "kube-system/kube-proxy-x": ""}, applicationsOf(got))
+			assert.NotEmpty(t, got.Pods[1].CPUCores, "usage is still populated")
+		})
+	}
 }
 
 func TestResolveNodePodUsage_ApplicationsOffIssuesNoInstantQuery(t *testing.T) {
@@ -139,7 +151,7 @@ func TestResolveNodePodUsage_ApplicationsReserveNamespaceAndPodKeys(t *testing.T
 func TestResolveNodePodUsage_ApplicationsOverlapTheUsageLegs(t *testing.T) {
 	u := fullUpstream()
 	u.block = true
-	fake := promqlfake.New(fullAppsEstate())
+	fake := promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil))
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
@@ -181,7 +193,7 @@ func jobUpstream() (*usageUpstream, map[promql.Query]model.Vector) {
 }
 
 func failing(fx map[promql.Query]model.Vector, family promql.Query) *promqlfake.Querier {
-	q := promqlfake.New(fx)
+	q := promqlfake.New(promqlfake.WithInstanceLabels(fx, nil))
 	q.Fail = func(name, _ string) error {
 		if name == string(family) {
 			return errors.New("boom")
@@ -192,14 +204,20 @@ func failing(fx map[promql.Query]model.Vector, family promql.Query) *promqlfake.
 }
 
 // An upstream error degrades the whole lookup: usage stays, every Application
-// is empty — a failed kube_job_annotations never lets the CronJob's
+// is empty — a failed Job family never lets the CronJob's
 // Application stand in for the Job's — and one Warn names the query.
 func TestResolveNodePodUsage_ApplicationsDegradeOnAQueryError(t *testing.T) {
-	for _, family := range []promql.Query{promql.QJobAnnotations, promql.QPodOwner} {
+	for family, source := range map[promql.Query]build.ApplicationSource{
+		promql.QJobLabels:      build.ApplicationSourceLabel,
+		promql.QPodOwner:       build.ApplicationSourceLabel,
+		promql.QJobAnnotations: build.ApplicationSourceAnnotation,
+	} {
 		t.Run(string(family), func(t *testing.T) {
 			buf := testlog.Capture(t)
 			u, fx := jobUpstream()
-			got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, failing(fx, family)), appsRequest())
+			req := appsRequest()
+			req.ApplicationSource = source
+			got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, failing(fx, family)), req)
 			require.NoError(t, err)
 			assert.True(t, got.ApplicationsDegraded)
 			assert.Equal(t, map[string]string{"shop/own-job-1": "", "shop/web": ""}, applicationsOf(got))
@@ -215,7 +233,7 @@ func TestResolveNodePodUsage_ApplicationsDegradeOnAQueryError(t *testing.T) {
 
 func TestResolveNodePodUsage_ApplicationsJobKeepsItsOwnApplication(t *testing.T) {
 	u, fx := jobUpstream()
-	got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(fx)), appsRequest())
+	got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(promqlfake.WithInstanceLabels(fx, nil))), appsRequest())
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"shop/own-job-1": "job-app", "shop/web": "web-app"}, applicationsOf(got))
 }
@@ -266,7 +284,7 @@ func TestResolveNodePodUsage_ApplicationsUsageFailureCancelsTheWave(t *testing.T
 	u := fullUpstream()
 	boom := errors.New("boom")
 	u.errs = map[promql.Query]error{promql.QContainerCPUUsage: boom}
-	bq := &blockingQuerier{inner: promqlfake.New(fullAppsEstate()), hold: map[promql.Query]bool{promql.QPodOwner: true}}
+	bq := &blockingQuerier{inner: promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil)), hold: map[promql.Query]bool{promql.QPodOwner: true}}
 	_, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, bq), appsRequest())
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, 1, bq.cancelledCount(), "the held pod-owner read saw the cancellation")
@@ -276,13 +294,13 @@ func TestResolveNodePodUsage_ApplicationsUsageFailureCancelsTheWave(t *testing.T
 func TestResolveNodePodUsage_ApplicationsUsageFailureNamesTheLeg(t *testing.T) {
 	u := fullUpstream()
 	u.errs = map[promql.Query]error{promql.QContainerMemoryWorkingSet: errors.New("boom")}
-	_, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(fullAppsEstate())), appsRequest())
+	_, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil))), appsRequest())
 	require.Error(t, err)
 	assert.ErrorContains(t, err, string(promql.QContainerMemoryWorkingSet))
 }
 
 func controllerHold() map[promql.Query]bool {
-	return map[promql.Query]bool{promql.QReplicaSetOwner: true, promql.QDeploymentAnnotations: true}
+	return map[promql.Query]bool{promql.QReplicaSetOwner: true, promql.QDeploymentLabels: true}
 }
 
 // A deadline during a controller read is the request's deadline, not a
@@ -290,7 +308,7 @@ func controllerHold() map[promql.Query]bool {
 func TestResolveNodePodUsage_ApplicationsDeadlineIsNotDegraded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	bq := &blockingQuerier{inner: promqlfake.New(fullAppsEstate()), hold: controllerHold()}
+	bq := &blockingQuerier{inner: promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil)), hold: controllerHold()}
 	got, err := build.ResolveNodePodUsage(ctx, fullUpstream().appsQuerierOver(t, bq), appsRequest())
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Zero(t, got)
@@ -309,7 +327,7 @@ func TestResolveNodePodUsage_MissingUsageWinsOverTheApplications(t *testing.T) {
 	t.Run("over a deadline", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 		defer cancel()
-		bq := &blockingQuerier{inner: promqlfake.New(fullAppsEstate()), hold: controllerHold()}
+		bq := &blockingQuerier{inner: promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil)), hold: controllerHold()}
 		_, err := build.ResolveNodePodUsage(ctx, noUsage().appsQuerierOver(t, bq), appsRequest())
 		require.ErrorIs(t, err, build.ErrNoUsageSeries)
 	})
@@ -336,7 +354,7 @@ func TestResolveNodePodUsage_UsageOnlyPodHasNoApplication(t *testing.T) {
 	u.mats[promql.QContainerCPUUsage] = append(u.mats[promql.QContainerCPUUsage], podSeries("shop", "ghost", 1))
 	fx := fullAppsEstate()
 	fx[promql.QPodOwner] = append(fx[promql.QPodOwner], usageOwner("shop", "ghost", "Deployment", "web"))
-	fake := promqlfake.New(fx)
+	fake := promqlfake.New(promqlfake.WithInstanceLabels(fx, nil))
 	got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, fake), appsRequest())
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"shop/web": "web-app", "shop/ghost": "", "kube-system/kube-proxy-x": ""}, applicationsOf(got))
@@ -361,7 +379,7 @@ func TestResolveNodePodUsage_ApplicationsAreNotCapped(t *testing.T) {
 	}
 	req := appsRequest()
 	req.MaxSeries = n
-	got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(fx)), req)
+	got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(promqlfake.WithInstanceLabels(fx, nil))), req)
 	require.NoError(t, err)
 	require.Len(t, got.Pods, n)
 	for _, p := range got.Pods {
@@ -397,10 +415,10 @@ func collidingUpstream() (*usageUpstream, map[promql.Query]model.Vector) {
 
 func TestResolveNodePodUsage_ApplicationsDeterministic(t *testing.T) {
 	u, fx := collidingUpstream()
-	a, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(fx)), appsRequest())
+	a, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, promqlfake.New(promqlfake.WithInstanceLabels(fx, nil))), appsRequest())
 	require.NoError(t, err)
 	su, sfx := shuffledApps()
-	b, err := build.ResolveNodePodUsage(t.Context(), su.appsQuerierOver(t, promqlfake.New(sfx)), appsRequest())
+	b, err := build.ResolveNodePodUsage(t.Context(), su.appsQuerierOver(t, promqlfake.New(promqlfake.WithInstanceLabels(sfx, nil))), appsRequest())
 	require.NoError(t, err)
 	assert.Equal(t, a, b)
 	assert.Equal(t, map[string]string{"shop/own-job-1": "job-app", "shop/web": "web-app"}, applicationsOf(a))
@@ -408,6 +426,7 @@ func TestResolveNodePodUsage_ApplicationsDeterministic(t *testing.T) {
 
 func TestResolveNodePodUsage_ApplicationsCallerMutationIsIsolated(t *testing.T) {
 	u, fx := jobUpstream()
+	fx = promqlfake.WithInstanceLabels(fx, nil)
 	q := u.appsQuerierOver(t, promqlfake.New(fx))
 	first, err := build.ResolveNodePodUsage(t.Context(), q, appsRequest())
 	require.NoError(t, err)
@@ -416,7 +435,7 @@ func TestResolveNodePodUsage_ApplicationsCallerMutationIsIsolated(t *testing.T) 
 	second, err := build.ResolveNodePodUsage(t.Context(), q, appsRequest())
 	require.NoError(t, err)
 	assert.Equal(t, "job-app", second.Pods[0].Application)
-	assert.Equal(t, "job-app", string(fx[promql.QJobAnnotations][0].Metric["annotation_argocd_argoproj_io_tracking_id"]))
+	assert.Equal(t, "job-app", string(fx[promql.QJobLabels][0].Metric[promql.InstanceLabel]))
 }
 
 // routedUsageClient is a backend client for a real Router: it answers the
@@ -431,7 +450,7 @@ type routedUsageClient struct {
 }
 
 func newRoutedUsageClient(rows []map[string]string, fx map[promql.Query]model.Vector) *routedUsageClient {
-	return &routedUsageClient{rows: rows, ksm: promqlfake.New(fx), names: map[string]int{}}
+	return &routedUsageClient{rows: rows, ksm: promqlfake.New(promqlfake.WithInstanceLabels(fx, nil)), names: map[string]int{}}
 }
 
 func (c *routedUsageClient) record(name string) {
@@ -503,12 +522,7 @@ var routedWant = map[string]string{
 }
 
 func chainNames() []promql.Query {
-	return []promql.Query{
-		promql.QPodOwner, promql.QReplicaSetOwner, promql.QReplicaSetAnnotations,
-		promql.QDeploymentAnnotations, promql.QStatefulSetAnnotations, promql.QDaemonSetAnnotations,
-		promql.QJobOwner, promql.QJobAnnotations, promql.QCronJobAnnotations,
-		promql.QDeploymentLabels, promql.QStatefulSetLabels, promql.QCronJobLabels,
-	}
+	return append([]promql.Query{promql.QPodOwner, promql.QReplicaSetOwner, promql.QJobOwner}, labelFamilies...)
 }
 
 // Through a real Router the opted-in request reaches the upstream under the
@@ -596,7 +610,7 @@ func (r *nodeInstantRecorder) Instant(ctx context.Context, name, query string, t
 // The Application rounds are evaluated at the range's end over the discovery
 // window, (end - start) + lookback.
 func TestResolveNodePodUsage_ApplicationsAtTheEndOverTheDiscoveryWindow(t *testing.T) {
-	rec := &nodeInstantRecorder{inner: promqlfake.New(fullAppsEstate())}
+	rec := &nodeInstantRecorder{inner: promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil))}
 	got, err := build.ResolveNodePodUsage(t.Context(), fullUpstream().appsQuerierOver(t, rec), appsRequest())
 	require.NoError(t, err)
 	require.NotEmpty(t, rec.at)
@@ -619,7 +633,7 @@ func TestResolveNodePodUsage_ApplicationsUseTheLabelKeys(t *testing.T) {
 			delete(s.Metric, "env")
 		}
 	}
-	fake := promqlfake.New(fx)
+	fake := promqlfake.New(promqlfake.WithInstanceLabels(fx, nil))
 	req := appsRequest()
 	req.LabelKeys = promql.LabelKeys{AZ: "zone", Env: "stage"}
 	got, err := build.ResolveNodePodUsage(t.Context(), fullUpstream().appsQuerierOver(t, fake), req)
@@ -642,7 +656,7 @@ func TestResolveNodePodUsage_ApplicationsSkipIncompleteDiscoveryRows(t *testing.
 		map[string]string{"namespace": "shop", "pod": "no-uid", "uid": "", "node": "n1"},
 		map[string]string{"namespace": "", "pod": "no-namespace", "uid": "u9", "node": "n1"},
 	)
-	fake := promqlfake.New(fullAppsEstate())
+	fake := promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil))
 	got, err := build.ResolveNodePodUsage(t.Context(), u.appsQuerierOver(t, fake), appsRequest())
 	require.NoError(t, err)
 	assert.Len(t, got.Pods, 2)
@@ -673,7 +687,7 @@ func (b *bindingUsageQuerier) Instant(context.Context, string, string, time.Time
 }
 
 func TestResolveNodePodUsage_ApplicationsBindTheZoneOnce(t *testing.T) {
-	bq := &bindingUsageQuerier{MockNodeUsageQuerier: fullUpstream().querier(t), bound: promqlfake.New(fullAppsEstate())}
+	bq := &bindingUsageQuerier{MockNodeUsageQuerier: fullUpstream().querier(t), bound: promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil))}
 	got, err := build.ResolveNodePodUsage(t.Context(), bq, appsRequest())
 	require.NoError(t, err)
 	assert.Equal(t, "web-app", applicationsOf(got)["shop/web"])
@@ -701,7 +715,7 @@ func (c cancellingQuerier) Instant(ctx context.Context, name, query string, ts t
 func TestResolveNodePodUsage_ApplicationsCancelledCallerGetsTheContextError(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	q := cancellingQuerier{inner: promqlfake.New(fullAppsEstate()), cancel: cancel}
+	q := cancellingQuerier{inner: promqlfake.New(promqlfake.WithInstanceLabels(fullAppsEstate(), nil)), cancel: cancel}
 	got, err := build.ResolveNodePodUsage(ctx, fullUpstream().appsQuerierOver(t, q), appsRequest())
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, got)
@@ -716,7 +730,7 @@ func TestResolveNodePodUsage_ApplicationsFollowTheSource(t *testing.T) {
 	} {
 		fx := fullAppsEstate()
 		fx[promql.QDeploymentLabels] = model.Vector{usageZoneRow("shop", "deployment", "web", promql.InstanceLabel, "web-label")}
-		fake := promqlfake.New(fx)
+		fake := promqlfake.New(promqlfake.WithInstanceLabels(fx, nil))
 		req := appsRequest()
 		req.ApplicationSource = source
 		got, err := build.ResolveNodePodUsage(t.Context(), fullUpstream().appsQuerierOver(t, fake), req)

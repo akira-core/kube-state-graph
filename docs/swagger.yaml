@@ -645,8 +645,8 @@ paths:
                 $ref: '#/components/schemas/internal_api.errorBody'
           description: 'A required upstream query returned an error (RFC 9110 §15.6.3);
             the message names the family (`upstream query failed: <family>`). Optional
-            families — Harvest, kubelet, ALERTS and the degrading annotation / container
-            families — log and continue instead'
+            families — Harvest, kubelet, ALERTS, container info and the ReplicaSet
+            and Job families of the Application source — log and continue instead'
         "503":
           content:
             application/json:
@@ -825,7 +825,7 @@ paths:
 
         **Window**: `start` / `end` accept RFC 3339 or Unix seconds, at least 2 minutes apart, and, when the server runs with `--max-window`, at most that far apart. `end` is floored to the server's `--end-align` grid (default 30s) and `start` shifted equally. Figures are computed over evaluation steps whose spacing grows with the window (1 minute up to 5 hours, 5 minutes for 24 hours); the newest part of a long window, up to one step, is in no figure.
 
-        **Unknown is absent**: a figure that is not known is left out, never `null` or 0. Every ratio read from PSI sits in an object named `psi`. `psi_status`, `pod_psi_status` and `container_psi_status` say whether pressure data was `available`, `absent`, `all_zero` (pods and containers only) or `failed`. A failed read of pressure, capacity or controller data does not fail the request: it is named in `failed_inputs`. `application_labels` means a controller-label read failed and the tracking-id annotation answered for that kind; `controllers` means no pod has an `application`.
+        **Unknown is absent**: a figure that is not known is left out, never `null` or 0. Every ratio read from PSI sits in an object named `psi`. `psi_status`, `pod_psi_status` and `container_psi_status` say whether pressure data was `available`, `absent`, `all_zero` (pods and containers only) or `failed`. A failed read of pressure, capacity or controller data does not fail the request: it is named in `failed_inputs`. `application_labels` means a controller-label read failed, so the pods that depend on that kind have no `application`; `controllers` means no pod has an `application`.
 
         **Fails closed** on the pod list, pod CPU, pod memory and node usage reads (502 `upstream query failed: <query>`). A node no series names is 404 `node_not_observed`; pods with no cAdvisor usage series at all are 404 `no_usage_series`. More than 1000 pods or 5000 containers is 400 `too_many_series`, never a truncated list.
       parameters:
@@ -1095,9 +1095,10 @@ paths:
           type: array
         style: form
       - description: 'Root kind: ArgoCD Application name, as `data.application` carries
-          it (the pod controller''s `app.kubernetes.io/instance` label, else the tracking-id
-          segment before the first `:` of its annotation); matches a path whose pod
-          or claim carries it; every pod resolving it is drawn even with no claim'
+          it (read from the server''s `--application-source`: the `app.kubernetes.io/instance`
+          label, or the tracking-id annotation up to its first `:`); matches a path
+          whose pod or claim carries it; every pod resolving it is drawn even with
+          no claim'
         example: checkout
         in: query
         name: application

@@ -43,18 +43,18 @@ func tallyEstate() map[promql.Query]model.Vector {
 	}
 }
 
-func tallyFor(t *testing.T, kind graph.StorageRootKind, values ...string) map[string]int {
+func tallyFor(t *testing.T, source ApplicationSource, kind graph.StorageRootKind, values ...string) map[string]int {
 	t.Helper()
 	scope, err := graph.NewStorageScope(nil, nil, kind, values)
 	require.NoError(t, err)
-	tp, err := readTopology(t.Context(), promqlfake.New(tallyEstate()), time.Minute, time.Unix(1, 0).UTC(),
-		Options{}, storageSel, storagePlan(scope.Roots))
+	tp, err := readTopology(t.Context(), promqlfake.New(bothApps(tallyEstate())), time.Minute, time.Unix(1, 0).UTC(),
+		Options{ApplicationSource: source}, storageSel, storagePlan(scope.Roots))
 	require.NoError(t, err)
 	return tp.RawSeriesCount
 }
 
 func TestTallySeries_CountsNodeSeedReads(t *testing.T) {
-	raw := tallyFor(t, graph.StorageRootNode, "worker-1")
+	raw := tallyFor(t, ApplicationSourceLabel, graph.StorageRootNode, "worker-1")
 	// kube_pod_info: by node (web-0, api-0) + incarnation (web-0, api-0) +
 	// pod wave (web-0, db-0, the mounters of web-data).
 	assert.Equal(t, 6, raw[string(promql.QPodInfo)])
@@ -63,13 +63,17 @@ func TestTallySeries_CountsNodeSeedReads(t *testing.T) {
 }
 
 func TestTallySeries_CountsPodSeedBindings(t *testing.T) {
-	raw := tallyFor(t, graph.StorageRootPod, "shop/web-0")
+	raw := tallyFor(t, ApplicationSourceLabel, graph.StorageRootPod, "shop/web-0")
 	// bindings: the root's own (web-0) + by claim (web-0, db-0).
 	assert.Equal(t, 3, raw[string(promql.QPVCBindings)])
 }
 
 func TestTallySeries_CountsApplicationSeedBindings(t *testing.T) {
-	raw := tallyFor(t, graph.StorageRootApplication, "checkout")
+	forEachSource(t, testTallySeries_CountsApplicationSeedBindings)
+}
+
+func testTallySeries_CountsApplicationSeedBindings(t *testing.T, source ApplicationSource) {
+	raw := tallyFor(t, source, graph.StorageRootApplication, "checkout")
 	// bindings: the recovered pod's (web-0) + by claim (web-0, db-0).
 	assert.Equal(t, 3, raw[string(promql.QPVCBindings)])
 }

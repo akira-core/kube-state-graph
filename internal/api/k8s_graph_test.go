@@ -266,7 +266,7 @@ func TestK8sGraph_QuerySet(t *testing.T) {
 		seen["ALERTS"], "ALERTS takes az/env and namespace-or-absent, never cluster")
 	for _, forbidden := range []string{
 		"volume_labels", "aggr_space_used", "kube_pod_container_info", "kube_service_info",
-		"kube_endpointslice_endpoints", "kube_service_annotations",
+		"kube_endpointslice_endpoints", "kube_service_annotations", "kube_service_labels",
 		"traces_service_graph_request_total", "up",
 	} {
 		assert.NotContains(t, seen, forbidden)
