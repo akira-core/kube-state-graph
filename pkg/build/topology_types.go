@@ -157,7 +157,11 @@ type Topology struct {
 	// were all discarded in Go (count > 0 but parsed 0, e.g. kube_pod_info
 	// samples with an empty uid).
 	//
-	// It is a POST-selector count, not a raw object count. Some legs carry a
+	// It counts the rows the store ANSWERED. A family promql.readerLabels
+	// projects answers one row per label set its readers can tell apart, so its
+	// count can be far below the series the store selected.
+	//
+	// It is also a POST-selector count, not a raw object count. Some legs carry a
 	// fixed selector that pre-filters what the reader would have discarded
 	// anyway — kube_job_owner (CronJob controllers only), the six
 	// controller-annotation families (annotated objects only) and the eight

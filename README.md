@@ -326,11 +326,13 @@ Every label above is **stock Harvest output** — no relabel rule is required, a
 Each is wrapped in `last_over_time(<metric>[<window>]) @ <end>` so the result
 reflects the most recent value within the requested `[start, end]` window — except
 `kube_pod_container_info`, which uses `tlast_over_time(...)` so each per-image
-series carries its last-sample timestamp, letting the reader pick the latest image
+row carries its last-sample timestamp, letting the reader pick the latest image
 per container (a recency pick that is accurate for near-now windows; for a
 window far from the real wall clock VictoriaMetrics returns only one image
 variant per container, so a far-past window surfaces whichever single variant
-it returns).
+it returns). `/v1/graph` reads the largest kube-state-metrics families as `group by`
+(or `max by`) the labels listed above, so the store does not send the others
+(`docs/upstream-metrics.md`, "Wrappers").
 
 ### Service-graph metric — produced by [Tempo](https://grafana.com/docs/tempo/latest/metrics-generator/service_graphs/) or compatible generator
 
@@ -560,7 +562,9 @@ the request, not the engine, so put your own namespace in front of it. See
 Importing the module raises your own requirements to its `go.mod` floors
 (`go 1.27.1`, `prometheus/client_golang` v1.25, `go.opentelemetry.io/otel`
 v1.48, `k8s.io/*` v0.37, `istio.io/istio` v1.32.2), and `pkg/` is built and
-tested on Go 1.27.1. The explicit `istio.io/api` downgrade that v0.6.0 through
+tested on Go 1.27.1. Build with the default `GOEXPERIMENT`: under `nojsonv2`
+neither `pkg/` nor its `prometheus/common` dependency compiles, because both
+import `encoding/json/jsontext`. The explicit `istio.io/api` downgrade that v0.6.0 through
 v0.10.0 needed for `pkg/route` is no longer needed; do not run it, because it
 takes this module back to v0.10.0 or older. If your code calls the Prometheus
 `v1.API` itself, note that `client_golang` v1.25 added an `Infos` return to

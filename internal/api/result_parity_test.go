@@ -58,10 +58,10 @@ func TestNodeDetail_MatchesTheHTTPBody(t *testing.T) {
 		queries int
 		app     string
 	}{
-		// Twelve reads of figures and pods, and the controller reads by name:
+		// Thirteen reads of figures, pods and missing steps, and the controller reads by name:
 		// two of owners and four of the selected source.
-		{build.ApplicationSourceLabel, 18, "batch-jobs"},
-		{build.ApplicationSourceAnnotation, 18, "batch"},
+		{build.ApplicationSourceLabel, 19, "batch-jobs"},
+		{build.ApplicationSourceAnnotation, 19, "batch"},
 	} {
 		t.Run(string(tc.source), func(t *testing.T) {
 			route := contendedNodeUpstream()

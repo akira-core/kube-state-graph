@@ -1,11 +1,8 @@
 package promql
 
 import (
-	"errors"
 	"fmt"
 	"time"
-
-	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 )
 
 // Query identifies one of the PromQL templates the build pipeline issues.
@@ -300,6 +297,9 @@ const (
 	QNodeDetailMemoryUnderPressure    Query = "node_detail_memory_under_pressure"
 	QNodeDetailIOUnderPressure        Query = "node_detail_io_under_pressure"
 	QNodeDetailCapacity               Query = "node_detail_capacity"
+	// QNodeDetailMissingSteps carries no figure: it tells which steps the
+	// others leave out.
+	QNodeDetailMissingSteps Query = "node_detail_missing_steps"
 
 	// QAlerts is the Prometheus / vmalert ALERTS series — the alert overlay's
 	// single leg (the alert-overlay capability). It is the sole member of the
@@ -447,6 +447,7 @@ var queryDims = map[Query]dims{
 	QNodeDetailMemoryUnderPressure:    dimsClusterScoped,
 	QNodeDetailIOUnderPressure:        dimsClusterScoped,
 	QNodeDetailCapacity:               dimsClusterScoped,
+	QNodeDetailMissingSteps:           dimsClusterScoped,
 }
 
 // HarvestVolumeLabel is the STOCK Harvest label naming the ONTAP FlexVol, on
@@ -501,38 +502,6 @@ func selectorBraces(q Query, keys LabelKeys, sel Selector) string {
 		return "{" + fixed + "," + req + "}"
 	}
 }
-
-// RenderAlertsPortable is the QAlerts read in its portable PromQL form,
-// `last_over_time(ALERTS{…}[w])`, over exactly the selector Render(QAlerts)
-// composes. The build issues it once, under the same query name, when the
-// alerts store rejects the MetricsQL tlast_over_time read as an invalid query
-// (IsBadQuery) — a plain Prometheus. It returns the same series selection; its
-// values are the constant 1 rather than a timestamp, so every alert still
-// attaches and only its last-seen time is absent.
-//
-// It is a separate render rather than a Query constant on purpose: the leg,
-// its family, its dimensions and its self-metric name are QAlerts'.
-func RenderAlertsPortable(window time.Duration, keys LabelKeys, sel Selector) string {
-	return fmt.Sprintf(`last_over_time(ALERTS%s[%s])`, selectorBraces(QAlerts, keys, sel), FormatDuration(window))
-}
-
-// IsBadQuery reports whether err is the store rejecting the query itself — a
-// Prometheus HTTP API `bad_data` error, which is what Prometheus answers for a
-// function it does not know — through any number of %w wraps. Transport,
-// timeout, server and context errors are not: retrying those with another
-// query would only double the cost of a store that is down.
-func IsBadQuery(err error) bool {
-	var apiErr *v1.Error
-	return errors.As(err, &apiErr) && apiErr.Type == v1.ErrBadData
-}
-
-// alertsFiringSelector keeps the ALERTS read at alerts that are actually
-// firing. It is a request-invariant metric-selection contract of the same
-// class as the service-graph sentinel and condition="Ready" — NOT a caller filter: a
-// `pending` alert is a threshold crossed for less than its `for:` duration,
-// and surfacing it would make the graph flap on every rebuild. The value is
-// compiled in; there is no knob.
-const alertsFiringSelector = `alertstate="firing"`
 
 // serviceGraphSentinelSelector excludes the servicegraph connector's virtual
 // peers from the service-graph series at the query layer: an
@@ -647,16 +616,17 @@ var fixedSelector = map[Query]string{
 // dimensions queryDims grants this query. The fixed part is always rendered
 // FIRST, so composing the two never reorders an existing matcher.
 //
-// A zero Selector renders every query exactly as it was rendered before
-// request-scoped selectors existed (pinned by
+// A family readerLabels lists is wrapped in an aggregation returning only the
+// labels its readers use. The aggregation is outside the selector, so it changes
+// which labels a row carries, never which series are matched.
+//
+// A zero Selector adds no request matcher (pinned by
 // TestRender_EmptySelectorMatchesBaseline).
 func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string {
 	w := FormatDuration(window)
 	fx := selectorBraces(q, keys, sel)
 
 	switch q {
-	case QPodInfo:
-		return fmt.Sprintf(`last_over_time(kube_pod_info%s[%s])`, fx, w)
 	case QNodeInfo:
 		return fmt.Sprintf(`last_over_time(kube_node_info%s[%s])`, fx, w)
 	case QNodeAddresses:
@@ -670,25 +640,10 @@ func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string 
 		return fmt.Sprintf(`last_over_time(kube_node_labels%s[%s])`, fx, w)
 	case QServiceInfo:
 		return fmt.Sprintf(`last_over_time(kube_service_info%s[%s])`, fx, w)
-	case QEndpointSliceEndpoints:
-		return fmt.Sprintf(`last_over_time(kube_endpointslice_endpoints%s[%s])`, fx, w)
 	case QEndpointSliceLabels:
 		return fmt.Sprintf(`last_over_time(kube_endpointslice_labels%s[%s])`, fx, w)
-	case QPodOwner:
-		return fmt.Sprintf(`last_over_time(kube_pod_owner%s[%s])`, fx, w)
-	case QReplicaSetOwner:
-		return fmt.Sprintf(`last_over_time(kube_replicaset_owner%s[%s])`, fx, w)
-	case QJobOwner:
-		return fmt.Sprintf(`last_over_time(kube_job_owner%s[%s])`, fx, w)
 	case QPVCInfo:
 		return fmt.Sprintf(`last_over_time(kube_persistentvolumeclaim_info%s[%s])`, fx, w)
-	case QPodContainerInfo:
-		// tlast_over_time (MetricsQL) — value is each series' last-sample timestamp
-		// (unix seconds). A container that changed image in the window has one
-		// series per image (image is a label); the resolver picks the image with
-		// the greatest last-sample timestamp (the current one). last_over_time
-		// would stamp every series at the eval instant, flattening recency.
-		return fmt.Sprintf(`tlast_over_time(kube_pod_container_info%s[%s])`, fx, w)
 	case QNodeStatusCondition:
 		// condition="Ready" is a fixed, request-invariant metric-selection
 		// contract (anchored equality), not a caller filter — the reader reads
@@ -700,13 +655,14 @@ func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string 
 		return fmt.Sprintf(`last_over_time(kube_service_annotations%s[%s])`, fx, w)
 	case QPVCAnnotations:
 		return fmt.Sprintf(`last_over_time(kube_persistentvolumeclaim_annotations%s[%s])`, fx, w)
-	case QDeploymentAnnotations, QStatefulSetAnnotations, QDaemonSetAnnotations,
-		QReplicaSetAnnotations, QJobAnnotations, QCronJobAnnotations,
-		QDeploymentLabels, QStatefulSetLabels, QDaemonSetLabels,
-		QReplicaSetLabels, QJobLabels, QCronJobLabels,
+	case QPodInfo, QPodOwner, QReplicaSetOwner, QJobOwner, QEndpointSliceEndpoints, QPodContainerInfo,
+		QReplicaSetLabels, QReplicaSetAnnotations, QJobLabels, QJobAnnotations:
+		return readerLabels[q].render(q, fx, w, keys)
+	case QDeploymentAnnotations, QStatefulSetAnnotations, QDaemonSetAnnotations, QCronJobAnnotations,
+		QDeploymentLabels, QStatefulSetLabels, QDaemonSetLabels, QCronJobLabels,
 		QServiceLabels, QPVCLabels:
-		// One grouped arm for the controller annotation and the label families
-		// (same shape as the QQoS* arm below): each Query constant IS its bare
+		// One grouped arm for the remaining controller annotation and label
+		// families (same shape as the QQoS* arm below): each Query constant IS its bare
 		// metric name, so `q` renders it and a further family costs one
 		// constant in the case list rather than a copy-pasted Sprintf whose
 		// hand-typed metric name only render-baseline.txt would catch.
@@ -796,7 +752,7 @@ func Render(q Query, window time.Duration, keys LabelKeys, sel Selector) string 
 	case QNodeDetailPodCPU, QNodeDetailPodMemory, QNodeDetailNodeUsage, QNodeDetailNodePressure,
 		QNodeDetailPodPressure, QNodeDetailContainerPressure, QNodeDetailContainerUnderPressure,
 		QNodeDetailCPUUnderPressure, QNodeDetailMemoryUnderPressure, QNodeDetailIOUnderPressure,
-		QNodeDetailCapacity:
+		QNodeDetailCapacity, QNodeDetailMissingSteps:
 		// Each needs a node, a step and a lookback that Render has no
 		// arguments for, so Router.QueryNodeDetail renders them.
 		return ""

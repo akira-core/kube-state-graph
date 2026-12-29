@@ -198,7 +198,7 @@ func TestBuild_SelectorReachesTopologyQueriesOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t,
-		`last_over_time(kube_pod_info{az="zone-a",env="prod",cluster="cluster-alpha",namespace="shop"}[5m])`,
+		`group by (cluster,az,env,namespace,pod,uid,node,pod_ip) (last_over_time(kube_pod_info{az="zone-a",env="prod",cluster="cluster-alpha",namespace="shop"}[5m]))`,
 		seen[string(promql.QPodInfo)], "namespaced KSM series carry all four dimensions")
 	assert.Equal(t,
 		`last_over_time(kube_node_info{az="zone-a",env="prod",cluster="cluster-alpha"}[5m])`,

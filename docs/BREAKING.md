@@ -1,3 +1,38 @@
+# BREAKING — /v1/graph asks the store for the labels it reads
+
+*Change: `cheaper-upstream-reads`.*
+
+**What changed.** A `/v1/graph` build reads `kube_pod_info`, `kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner`, `kube_endpointslice_endpoints` and the ReplicaSet and Job families of the Application source as `group by (cluster, <az label>, <env label>, <labels read>) (last_over_time(…))`, and `kube_pod_container_info` as `max by (…) (tlast_over_time(…))`. The matchers inside are the same.
+
+**Bodies.** Two cases differ, and `kubegraph.BodyVersion` is raised, so bodies stored under the previous one are not read:
+
+- A pod UID that reported two addresses in the window. The store's row order used to decide `data.ipaddress`; it is now the lexically-smallest address, on `/v1/graph`, `/v1/storage-graph` and `/v1/k8s-graph`. A call edge resolved by that pod's address follows it.
+- A container image that several backends hold. The latest time any of them saw it now decides `data.containers`, not the first backend's copy.
+
+**Metrics and logs.** For these families `kube_state_graph_upstream_query_result_series`, `largest_leg` and `raw_series_counts` count the rows returned, which can be far fewer than the series the store selects. `-search.maxUniqueTimeseries` counts the selected ones, so an alert that compares the metric with that limit must move to a `count(last_over_time(…))` on the store ([how](upstream-metrics.md#watching-a-leg-approach-an-upstream-series-limit)). The warnings about a missing `cluster` label count rows too.
+
+**For embedders.** `promql.Render` returns the new strings for these queries. A `promql.Querier` that recognises a query by a `last_over_time(kube_pod_info` prefix must match the metric name instead. One that ignores the aggregation and returns whole series builds the same graph. The label names in `kubegraph.Options.LabelKeys` are now part of every `/v1/graph` build, also of one without `az` or `env`, so a name PromQL does not accept (`topology.kubernetes.io/zone`) fails all of them.
+
+**Migration.** Nothing to configure. A proxy that allows only listed query forms must allow the two aggregations.
+
+---
+
+# BREAKING — node detail queries: Go callers of `Router.QueryNodeDetail`
+
+*Change: `cheaper-upstream-reads`.*
+
+**What changed.** The node detail finds out once which steps cAdvisor covered, with a new query, `node_detail_missing_steps`, instead of inside every figure query. The figures and `GET /v1/node-detail` keep their meaning.
+
+**Who is affected.**
+
+- Go code that calls `promql.Router.QueryNodeDetail` itself. `node_detail_cpu_under_pressure` no longer returns one finished `throttled` ratio per pod. It returns the signals `throttled` and `periods` per container (an empty `container` is the pod's own cgroup): divide them and take the pod's highest. `counter_max` no longer implies a counted step; `QueryNodeDetail` drops an answer that holds nothing else.
+- Go code with a `build.NodeDetailQuerier` of its own. It must return `throttled` and `periods` per container as above, or `throttled_under_pressure` disappears without an error. It also receives `node_detail_missing_steps`; an empty answer is always correct.
+- Dashboards that list the `query` label of the self-metrics: `node_detail_missing_steps` is a new value. A failure of it slows a request down and removes no figure; it is logged and is not in `failed_inputs`.
+
+**Migration.** None for the route, nor for `build.ResolveNodeDetail` and `kubegraph.Engine.NodeDetailFromValues` over a `*promql.Router`. No graph body changes.
+
+---
+
 # BREAKING — the Application source is a choice of one: label or annotation
 
 *Change: `exclusive-application-source`.*

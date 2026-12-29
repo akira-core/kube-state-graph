@@ -25,9 +25,13 @@ var detailQueries = []promql.Query{
 	promql.QNodeDetailNodePressure, promql.QNodeDetailPodPressure, promql.QNodeDetailContainerPressure,
 	promql.QNodeDetailContainerUnderPressure, promql.QNodeDetailCPUUnderPressure,
 	promql.QNodeDetailMemoryUnderPressure, promql.QNodeDetailIOUnderPressure, promql.QNodeDetailCapacity,
+	promql.QNodeDetailMissingSteps,
 }
 
-func TestResolveNodeDetail_TwelveQueriesForAnyPodCount(t *testing.T) {
+// optionalQueries are the reads a failure of which is named in the body.
+var optionalQueries = detailQueries[3:11]
+
+func TestResolveNodeDetail_ThirteenQueriesForAnyPodCount(t *testing.T) {
 	for _, pods := range []int{1, 300} {
 		u := baseDetail()
 		for i := range pods - 1 {
@@ -178,8 +182,8 @@ var lostWithRead = map[promql.Query]func(*build.NodeDetail, *build.NodeDetailPod
 }
 
 func TestResolveNodeDetail_OptionalReadFailsAlone(t *testing.T) {
-	require.Len(t, lostWithRead, len(detailQueries[3:]))
-	for _, q := range detailQueries[3:] {
+	require.Len(t, lostWithRead, len(optionalQueries))
+	for _, q := range optionalQueries {
 		t.Run(string(q), func(t *testing.T) {
 			want := resolveDetail(t, baseDetail())
 			lostWithRead[q](&want, &want.Pods[0])
@@ -198,7 +202,7 @@ func TestResolveNodeDetail_OptionalReadFailsAlone(t *testing.T) {
 
 func TestResolveNodeDetail_FailedInputsAreSorted(t *testing.T) {
 	u := baseDetail()
-	for _, q := range detailQueries[3:] {
+	for _, q := range optionalQueries {
 		u.errs[q] = errors.New("boom")
 	}
 	got := resolveDetail(t, u)
@@ -408,7 +412,7 @@ func TestResolveNodeDetail_ResultsDoNotShareTheCache(t *testing.T) {
 	require.NoError(t, err)
 	want, err := build.ResolveNodeDetail(t.Context(), router, detailRequest())
 	require.NoError(t, err)
-	require.Equal(t, int32(12), c.calls.Load(), "the second call is served from the cache")
+	require.Equal(t, int32(13), c.calls.Load(), "the second call is served from the cache")
 
 	p := &first.Pods[0]
 	p.UIDs[0] = "changed"

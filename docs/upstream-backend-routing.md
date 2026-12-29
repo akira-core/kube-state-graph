@@ -144,11 +144,12 @@ visibly — so a series held by two backends would multiply an edge's `rate` and
 alongside a per-zone one makes that overlap ordinary.
 
 A duplicate carrying a *different* value is logged at `DEBUG` and counted; the
-first contributor still wins, so the response stays deterministic. The one
-exception is the `alerts` family: its `ALERTS` value is the series' last-sample
-timestamp, so the copy with the GREATER value wins instead (HA vmalert writing
-to two stores must report the later sample, not the first store's). The
-maximum is just as order-free.
+first contributor still wins, so the response stays deterministic. The
+exceptions are the two reads whose value is a last-sample timestamp, `ALERTS`
+and `kube_pod_container_info`: there the copy with the GREATER value wins (HA
+vmalert writing to two stores must report the later sample, not the first
+store's, and a stale copy of a container's current image must not lose to the
+image it replaced). The maximum is just as order-free.
 
 A **range** query (the node pod usage lookup's series path, see
 [Range query](#range-query)) merges the same way: streams are concatenated in
@@ -157,11 +158,14 @@ already contributed is dropped, so the first backend's stream wins. A duplicate
 whose points differ is counted and logged at `DEBUG`.
 
 The `kubelet` queries of the [node detail](#node-detail-query) are **not merged**:
-the first backend in name order that returned any row supplies the whole answer.
+the first backend in name order that counted a step, or for the node's own
+pressure returned any row, supplies the whole answer.
 Their rows are sums beside the number of steps or the weight they are divided by.
 Two stores that cover different parts of the window would each contribute rows,
 and a sum of one over the count of the other can read as 50 cores on a 16-core
 node. Such a query still asks every selected backend and fails when one fails.
+One of them, `node_detail_missing_steps`, returns no figure: it is used only when
+every selected backend gives the same answer.
 
 ## Failure handling
 
@@ -236,7 +240,7 @@ backend the new table no longer declares has its idle connections released.
 | `kube_state_graph_upstream_backends` | gauge | Backends in the live routing table |
 | `kube_state_graph_backend_config_reload_total{result}` | counter | Reload attempts by `ok` / `error` / `unchanged` |
 | `kube_state_graph_backend_query_failures_total{backend}` | counter | Upstream query failures per backend. A leg cancelled only because a sibling backend failed is not counted; a deadline on the request itself counts every backend it cut off |
-| `kube_state_graph_upstream_query_result_series{query}` | histogram | Series returned per successful upstream query (buckets 1024 … 1048576). A routed query contributes one observation per backend it reaches; it carries no `backend` label |
+| `kube_state_graph_upstream_query_result_series{query}` | histogram | Series returned per successful upstream query (buckets 1024 … 1048576); for a family read as an aggregation, fewer than the store selects. A routed query contributes one observation per backend it reaches; it carries no `backend` label |
 
 `kube_state_graph_upstream_query_duration_seconds` and
 `kube_state_graph_upstream_query_failures_total` keep their existing
@@ -773,11 +777,12 @@ With the Application opt-in off no instant query is issued.
 `Router.QueryNodeDetail` is the routed instant path of the node summary. It takes
 a `promql.NodeDetailQuery`: the query, the evaluation instant (`At`), the
 `Window`, the `Step` and `Lookback`, the label keys, the `Selector` (whose `az`
-picks the backends) and one `Node`. It accepts only these eleven queries (the
+picks the backends) and one `Node`. It accepts only these twelve queries (the
 controller reads behind `application` are ordinary instant queries):
 
 | Query | Family | Failure in `ResolveNodeDetail` | Result, told apart by a `signal` label |
 |---|---|---|---|
+| `node_detail_missing_steps` | `kubelet` | costs time, no figure | the steps without a cAdvisor CPU sample (`step` label), and a row without that label whose value is the instant the store evaluated at |
 | `node_detail_pod_cpu` | `kubelet` | fails the lookup | a sum per pod, and the number of counted steps |
 | `node_detail_pod_memory` | `kubelet` | fails the lookup | a sum per pod, and the number of counted steps |
 | `node_detail_node_usage` | `kubelet` | fails the lookup | node CPU and memory sums, and the number of counted steps |
@@ -785,7 +790,7 @@ controller reads behind `application` are ordinary instant queries):
 | `node_detail_pod_pressure` | `kubelet` | degrades | six sums per pod, the number of counted steps, the highest raw CPU waiting counter |
 | `node_detail_container_pressure` | `kubelet` | degrades | six sums per container, the number of counted steps, the highest raw CPU waiting counter |
 | `node_detail_container_under_pressure` | `kubelet` | degrades | six weighted sums per container, a weight per resource |
-| `node_detail_cpu_under_pressure` | `kubelet` | degrades | weighted pod usage, waiting, stalled and throttling; node usage; weight |
+| `node_detail_cpu_under_pressure` | `kubelet` | degrades | weighted pod usage, waiting and stalled; weighted CFS periods, all and throttled, per cgroup with a limit; node usage; weight |
 | `node_detail_memory_under_pressure` | `kubelet` | degrades | weighted pod usage, waiting and stalled; node usage; weight |
 | `node_detail_io_under_pressure` | `kubelet` | degrades | weighted pod waiting and stalled; weight |
 | `node_detail_capacity` | `ksm` | degrades | one series per resource (`resource` label) |
@@ -800,6 +805,16 @@ Only the capacity query is merged like any other; each `kubelet` one takes
 it. An `az` no backend declares returns no rows and logs a Warn, which the route
 answers with 404 `node_not_observed`.
 
+**The missing steps are read first.** A step counts only when cAdvisor covered it.
+Finding that out reads every CPU series of the node twice, so it is done once: the
+other nine `kubelet` queries that need it start when `node_detail_missing_steps`
+returns, and leave the missing steps out by time. In Go, pass
+`promql.CountedStepsFrom(rows, q)` as `NodeDetailQuery.Steps`. The zero value is
+always right and slower: each query then finds the steps itself. This happens
+when that read fails or takes more than a third of the time left, when the window has more than 64 separate gaps, and when
+the `kubelet` stores of the zone differ in the steps they cover. A second
+`kubelet` store that holds nothing for the node is such a difference.
+
 **node_exporter and cAdvisor share a store.** `node_pressure_*` series are looked
 up in the stores serving `kubelet`, so an existing routing file needs no edit.
 The figures under pressure multiply the two sources inside one query, evaluated
@@ -813,8 +828,8 @@ unknown.
 
 `build.ResolveNodeDetail(ctx, router, build.NodeDetailRequest{Cluster, AZ, Env,
 Node, Start, End, LabelKeys, ApplicationSource})` is built on this query, the
-label query and instant queries: one pod discovery and these eleven,
-concurrently, then up to two rounds of controller reads for the pods'
+label query and instant queries: one pod discovery and these twelve,
+nine of them after the missing steps, then up to two rounds of controller reads for the pods'
 [Applications](upstream-metrics.md#pod-applications). It takes `End` as given.
 `kubegraph.Engine.NodeDetailFromValues` takes the `/v1/node-detail` query
 parameters, aligns the window and returns the route's body; an engine whose

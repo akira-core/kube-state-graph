@@ -99,7 +99,7 @@ func TestGraph_SelectorQueriesCaptured(t *testing.T) {
 
 	seen := captured()
 	assert.Equal(t,
-		`last_over_time(kube_pod_info{az="zone-a",env="prod",cluster="cluster-alpha",namespace="shop"}[1h])`,
+		`group by (cluster,az,env,namespace,pod,uid,node,pod_ip) (last_over_time(kube_pod_info{az="zone-a",env="prod",cluster="cluster-alpha",namespace="shop"}[1h]))`,
 		seen["kube_pod_info"])
 	assert.Equal(t,
 		`last_over_time(kube_node_status_addresses{type=~"ExternalIP|InternalIP",az="zone-a",env="prod",cluster="cluster-alpha"}[1h])`,
@@ -135,7 +135,7 @@ func TestGraph_UnfilteredQueriesCarryNoRequestMatchers(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	seen := captured()
-	assert.Equal(t, `last_over_time(kube_pod_info[1h])`, seen["kube_pod_info"])
+	assert.Equal(t, `group by (cluster,az,env,namespace,pod,uid,node,pod_ip) (last_over_time(kube_pod_info[1h]))`, seen["kube_pod_info"])
 	assert.Equal(t, `last_over_time(volume_labels[1h])`, seen["volume_labels"])
 	assert.Contains(t, seen, "up", "the unfiltered empty build still classifies retention")
 }
@@ -155,7 +155,9 @@ func TestGraph_ConfiguredLabelKeyUsedInMatcher(t *testing.T) {
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
-	assert.Equal(t, `last_over_time(kube_pod_info{topology_zone="zone-a"}[1h])`, captured()["kube_pod_info"])
+	assert.Equal(t,
+		`group by (cluster,topology_zone,env,namespace,pod,uid,node,pod_ip) (last_over_time(kube_pod_info{topology_zone="zone-a"}[1h]))`,
+		captured()["kube_pod_info"])
 }
 
 // A filtered request matching nothing is an empty 200, not outside_retention.

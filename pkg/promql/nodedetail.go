@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -47,9 +48,10 @@ const (
 	// usage sums.
 	SignalUsage     = "usage"
 	SignalNodeUsage = "node_usage"
-	// SignalThrottled is a pod's weighted share of throttled periods, already
-	// divided.
+	// SignalThrottled and SignalPeriods are the weighted CFS periods of one
+	// cgroup with a CPU limit: those it was stopped in, and all of them.
 	SignalThrottled = "throttled"
+	SignalPeriods   = "periods"
 )
 
 // ResourceSignal is the signal value of a query that carries several
@@ -70,7 +72,7 @@ const observedProbe = "2m"
 
 // NodeDetailQuery is one routed instant read of a node detail query.
 type NodeDetailQuery struct {
-	// Query is one of the eleven QNodeDetail queries.
+	// Query is one of the twelve QNodeDetail queries.
 	Query Query
 	// At is the evaluation instant. Required.
 	At time.Time
@@ -87,16 +89,22 @@ type NodeDetailQuery struct {
 	Selector Selector
 	// Node is the one node every selector is restricted to. Required.
 	Node string
+	// Steps is what CountedStepsFrom made of a QNodeDetailMissingSteps answer
+	// for the same instant, window, step, lookback, node and Selector. It makes
+	// the figures cheaper to read and never changes them; the zero value is
+	// always correct.
+	Steps CountedSteps
 }
 
 // QueryNodeDetail renders req and issues it to the backends serving its family
 // (narrowed to the selector's zones) as an instant query, so the result cache,
 // coalescing, the per-store slot and the fail-closed fan-out apply. The rows of
 // a kubelet query are sums and what they are divided by, so when several
-// backends answer, the first by name that has rows supplies all of them; the
-// capacity query is merged like any other. Validation fails before any upstream
-// call. The returned vector may be shared with the cache and must not be
-// modified.
+// backends answer, the first by name that counted a step supplies all of them; the
+// capacity query is merged like any other, and the missing steps are returned
+// only when every backend names the same ones. Validation fails before any
+// upstream call. The returned vector may be shared with the cache and must not
+// be modified.
 func (r *Router) QueryNodeDetail(ctx context.Context, req NodeDetailQuery) (model.Vector, error) {
 	name := string(req.Query)
 	if err := req.validate(); err != nil {
@@ -107,10 +115,14 @@ func (r *Router) QueryNodeDetail(ctx context.Context, req NodeDetailQuery) (mode
 		return nil, fmt.Errorf("%s %s: no upstream family declared for this query", opInstant, name)
 	}
 	q := r.querier(r.state.Load(), normaliseValues(req.Selector.AZ))
-	if req.Query == QNodeDetailCapacity {
+	switch req.Query {
+	case QNodeDetailCapacity:
 		return q.issue(ctx, fam, name, req.render(), req.At)
+	case QNodeDetailMissingSteps:
+		return q.issueAgreed(ctx, fam, name, req.render(), req.At)
+	default:
+		return q.issueWhole(ctx, fam, name, req.render(), req.At, countedAny)
 	}
-	return q.issueWhole(ctx, fam, name, req.render(), req.At)
 }
 
 func (q NodeDetailQuery) validate() error {
@@ -134,6 +146,9 @@ func (q NodeDetailQuery) validate() error {
 	if q.Window < q.Step {
 		return fmt.Errorf("window %s is shorter than the step %s", q.Window, q.Step)
 	}
+	if q.Window > math.MaxInt64-q.Lookback {
+		return fmt.Errorf("window %s plus lookback %s exceeds what a time.Duration holds", q.Window, q.Lookback)
+	}
 	return nil
 }
 
@@ -142,8 +157,10 @@ func (q NodeDetailQuery) render() string {
 	return nodeDetailRenders[q.Query](nodeDetailExpr{
 		scoped:   nodeMatchers(q.Query, q.LabelKeys, q.Selector, q.Node),
 		window:   FormatDuration(q.Window),
+		reach:    FormatDuration(q.Window + q.Lookback),
 		step:     FormatDuration(q.Step),
 		lookback: FormatDuration(q.Lookback),
 		seconds:  int64(q.Lookback / time.Second),
+		steps:    q.Steps,
 	})
 }

@@ -164,6 +164,7 @@ var queryFamily = map[Query]Family{
 	QNodeDetailCPUUnderPressure:       FamilyKubelet,
 	QNodeDetailMemoryUnderPressure:    FamilyKubelet,
 	QNodeDetailIOUnderPressure:        FamilyKubelet,
+	QNodeDetailMissingSteps:           FamilyKubelet,
 
 	// NetApp Harvest.
 	QVolumeLabels:           FamilyHarvest,

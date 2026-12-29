@@ -44,6 +44,37 @@ func TestQuerier_AppliesRenderedMatchers(t *testing.T) {
 	assert.Len(t, f.QueriesFor(promql.QPodInfo), len(cases))
 }
 
+func TestQuerier_AppliesTheProjection(t *testing.T) {
+	t.Parallel()
+	row := func(value float64, pod, image, id string) *model.Sample {
+		return &model.Sample{Metric: model.Metric{
+			"__name__": "kube_pod_container_info", "pod": model.LabelValue(pod), "namespace": "",
+			"image": model.LabelValue(image), "container_id": model.LabelValue(id),
+		}, Value: model.SampleValue(value)}
+	}
+	fixture := map[promql.Query]model.Vector{promql.QPodContainerInfo: {
+		row(300, "web-0", "app:1", "a"), row(100, "web-0", "app:2", "b"), row(500, "web-0", "app:2", "c"),
+	}}
+	answer := func(q *Querier, query string) model.Vector {
+		vec, err := q.Instant(t.Context(), string(promql.QPodContainerInfo), query, time.Unix(0, 0))
+		require.NoError(t, err)
+		return vec
+	}
+	const by = ` by (namespace,pod,image) (last_over_time(kube_pod_container_info[5m]))`
+	want := func(first, second model.SampleValue) model.Vector {
+		return model.Vector{
+			{Metric: model.Metric{"pod": "web-0", "image": "app:1"}, Value: first},
+			{Metric: model.Metric{"pod": "web-0", "image": "app:2"}, Value: second},
+		}
+	}
+	assert.Equal(t, want(1, 1), answer(New(fixture), "group"+by))
+	assert.Equal(t, want(300, 500), answer(New(fixture), "max"+by))
+
+	whole := New(fixture)
+	whole.WholeSeries = true
+	assert.Equal(t, fixture[promql.QPodContainerInfo], answer(whole, "max"+by))
+}
+
 func TestQuerier_ScopeValues(t *testing.T) {
 	f := New(nil)
 	_, err := f.Instant(t.Context(), string(promql.QPodInfo),

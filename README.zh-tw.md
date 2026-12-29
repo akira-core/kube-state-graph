@@ -179,7 +179,7 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 
 上述標籤全部是 **stock Harvest 輸出**——不需要、也不會讀取任何 relabel 規則。ONTAP volume 名稱不允許 `-`，因此接往 Kubernetes 的橋樑由 backend 自行搭建：把 PVC 綁定的 PV 名改寫成 match token（預設把 `-` 換成 `_`），再與 `volume` 比對（預設以 suffix 比對，因此不必宣告 provisioner 的 `storagePrefix`）。兩者皆可設定。見 `docs/netapp-harvest-preconditions.md`。
 
-各拓樸／Harvest／kubelet 指標以 `last_over_time(<metric>[<window>]) @ <end>` 包裝，反映請求視窗 `[start, end]` 內最後觀測值——惟 `kube_pod_container_info` 改用 `tlast_over_time(...)`，使每條 per-image series 帶其最後 sample 時間戳，供解析器挑出每容器最新的 image（近期視窗準確；若視窗遠離實際時鐘，VictoriaMetrics 每容器只回傳一個 image 變體，遠期視窗因此呈現它回傳的那一個）。
+各拓樸／Harvest／kubelet 指標以 `last_over_time(<metric>[<window>]) @ <end>` 包裝，反映請求視窗 `[start, end]` 內最後觀測值——惟 `kube_pod_container_info` 改用 `tlast_over_time(...)`，使每條 per-image series 帶其最後 sample 時間戳，供解析器挑出每容器最新的 image（近期視窗準確；若視窗遠離實際時鐘，VictoriaMetrics 每容器只回傳一個 image 變體，遠期視窗因此呈現它回傳的那一個）。`/v1/graph` 讀取最大的幾個 kube-state-metrics 指標時，會以 `group by`（或 `max by`）只取上表所列的標籤，VictoriaMetrics 因此不會送出其他標籤（見 `docs/upstream-metrics.md` 的「Wrappers」）。
 
 ### Service graph 指標 — 由 [Tempo](https://grafana.com/docs/tempo/latest/metrics-generator/service_graphs/) 或相容產生器產出
 
@@ -292,7 +292,7 @@ env:
 
 若要把完成的 body 存在 engine 之外，請用 `Engine.CacheKey` 取得 key、用 `Engine.BuildResult` 取得 body：結果同時列出讀取失敗的輸入，讓不完整的 graph 只保留很短的時間。key 只描述請求，不描述 engine，因此請在前面加上你自己的 namespace。詳見[儲存結果](docs/upstream-backend-routing.md#storing-results-outside-the-engine)。
 
-import 本 module 會把你自己的依賴下限抬高到它的 `go.mod`（`go 1.27.1`、`prometheus/client_golang` v1.25、`go.opentelemetry.io/otel` v1.48、`k8s.io/*` v0.37、`istio.io/istio` v1.32.2），`pkg/` 在 Go 1.27.1 上建置與測試。v0.6.0 到 v0.10.0 連結 `pkg/route` 時必須手動降低 `istio.io/api` 版本，現在已不需要；請不要再執行那個指令，它會讓本 module 退回 v0.10.0 或更舊的版本。如果你的程式自己呼叫 Prometheus 的 `v1.API`，請注意 `client_golang` v1.25 讓 `Query`、`QueryRange`、`LabelNames`、`LabelValues`、`Series` 多回傳一個 `Infos`——詳見 [`docs/BREAKING.md`](docs/BREAKING.md)。
+import 本 module 會把你自己的依賴下限抬高到它的 `go.mod`（`go 1.27.1`、`prometheus/client_golang` v1.25、`go.opentelemetry.io/otel` v1.48、`k8s.io/*` v0.37、`istio.io/istio` v1.32.2），`pkg/` 在 Go 1.27.1 上建置與測試。請用預設的 `GOEXPERIMENT` 建置：在 `nojsonv2` 下，`pkg/` 和它依賴的 `prometheus/common` 都無法編譯，因為兩者都 import `encoding/json/jsontext`。v0.6.0 到 v0.10.0 連結 `pkg/route` 時必須手動降低 `istio.io/api` 版本，現在已不需要；請不要再執行那個指令，它會讓本 module 退回 v0.10.0 或更舊的版本。如果你的程式自己呼叫 Prometheus 的 `v1.API`，請注意 `client_golang` v1.25 讓 `Query`、`QueryRange`、`LabelNames`、`LabelValues`、`Series` 多回傳一個 `Infos`——詳見 [`docs/BREAKING.md`](docs/BREAKING.md)。
 
 有四個查詢不需跑 graph build。`build.ResolvePodApplication` 解析單一 pod 的 ArgoCD Application；`build.ResolvePodApplications` 以一到三 round 的 query 解析同一 cluster 最多 1600 個 pod 的 Application。`build.ResolveNodePodUsage` 回傳某個 node 在指定時間範圍內跑過的每個 pod 及其 CPU、記憶體與網路趨勢，外加 node 本身 root cgroup 的 CPU、記憶體與逐一 interface 的網路流量；資料經由 `promql.Router` 的 range query 從 cAdvisor 讀取；設定 `ResolveApplications` 時另外附上每個 pod 的 ArgoCD Application，上游出錯時降級為空值；設定 `ResolvePressure` 時再加上 node 與每個 pod 的 pressure 與 CPU throttling 時間序列。`build.ResolveNodeDetail` 是 `/v1/node-detail` 背後的摘要；`Engine.NodeDetailFromValues` 接受該路由的 query 參數並回傳其 body，engine 必須建立在 `*promql.Router` 之上。前三者沒有 HTTP route。Application 查詢見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#pod-argocd-application)，node usage 的請求欄位與錯誤見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#range-query)，摘要見 [`docs/upstream-backend-routing.md`](docs/upstream-backend-routing.md#node-detail-query)，node usage 查詢所需的 cAdvisor 標籤見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md#cadvisor-and-node_exporter)。
 

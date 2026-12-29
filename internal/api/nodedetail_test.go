@@ -44,7 +44,7 @@ func TestNodeDetail_Success(t *testing.T) {
 	assert.Equal(t, []string{"uid-web-0"}, body.Pods[0].UIDs)
 	require.NotNil(t, body.Pods[0].CPU.Usage)
 	assert.InDelta(t, 0.5, *body.Pods[0].CPU.Usage, 1e-9)
-	assert.Len(t, u.queries(), 12)
+	assert.Len(t, u.queries(), 13)
 }
 
 func TestNodeDetail_ConfiguredLabelKeysReachEveryQuery(t *testing.T) {
@@ -54,7 +54,7 @@ func TestNodeDetail_ConfiguredLabelKeysReachEveryQuery(t *testing.T) {
 	}), nodeDetailQuery(nil))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	asked := u.queries()
-	require.Len(t, asked, 12)
+	require.Len(t, asked, 13)
 	for _, q := range asked {
 		assert.Contains(t, q.query, `zone="zone-a"`, q.name)
 		assert.Contains(t, q.query, `tier="prod"`, q.name)

@@ -1,10 +1,12 @@
 // Package promqlfake provides an in-memory promql.Querier for pkg/ tests that
 // need the upstream's label-matcher semantics rather than a by-name fixture.
 // Every query is answered from a per-family fixture filtered through the
-// matchers of the rendered selector, the way VictoriaMetrics would filter it,
-// so a test can prove that narrowing a query changes what is fetched without
-// changing what is built. Living under pkg/internal it is importable by every
-// pkg/... test file while remaining invisible to external embedders.
+// matchers of the rendered selector and grouped by the labels of its
+// projection, the way VictoriaMetrics would, so a test can prove that narrowing
+// a query changes what is fetched without changing what is built, and a reader
+// never sees a label its query does not ask for. Living under pkg/internal it is
+// importable by every pkg/... test file while remaining invisible to external
+// embedders.
 package promqlfake
 
 import (
@@ -44,6 +46,11 @@ type Querier struct {
 	// family can serve both. Set it before the first query.
 	Delta map[promql.Query]model.Vector
 
+	// WholeSeries answers a projected query with the series under its
+	// aggregation, every label and duplicate included, so a test can compare
+	// the two readings. Set it before the first query.
+	WholeSeries bool
+
 	fixtures map[promql.Query]model.Vector
 
 	mu     sync.Mutex
@@ -80,7 +87,45 @@ func (f *Querier) Instant(_ context.Context, name, query string, _ time.Time) (m
 			out = append(out, &model.Sample{Metric: s.Metric.Clone(), Value: s.Value, Timestamp: s.Timestamp})
 		}
 	}
-	return out, nil
+	if f.WholeSeries {
+		return out, nil
+	}
+	return project(query, out), nil
+}
+
+var projection = regexp.MustCompile(`^(group|max) by \(([^)]*)\) \(`)
+
+// project applies the leading `group by (…)` or `max by (…)` of query to rows:
+// one new sample per label subset, in order of first appearance, without the
+// empty labels, valued 1 or the greatest value of the subset. A query with
+// neither answers rows.
+func project(query string, rows model.Vector) model.Vector {
+	m := projection.FindStringSubmatch(query)
+	if m == nil {
+		return rows
+	}
+	labels := strings.Split(m[2], ",")
+	out := model.Vector{}
+	at := map[model.Fingerprint]int{}
+	for _, s := range rows {
+		metric := model.Metric{}
+		for _, l := range labels {
+			if v := s.Metric[model.LabelName(l)]; v != "" {
+				metric[model.LabelName(l)] = v
+			}
+		}
+		value := s.Value
+		if m[1] == "group" {
+			value = 1
+		}
+		if i, seen := at[metric.Fingerprint()]; seen {
+			out[i].Value = max(out[i].Value, value)
+			continue
+		}
+		at[metric.Fingerprint()] = len(out)
+		out = append(out, &model.Sample{Metric: metric, Value: value, Timestamp: s.Timestamp})
+	}
+	return out
 }
 
 // isDeltaShape reports whether query is the end-minus-start form

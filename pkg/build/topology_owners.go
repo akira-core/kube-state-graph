@@ -93,10 +93,10 @@ func ownerLess(kind, name, curKind, curName string) bool {
 // list index from kube_pod_container_info. Each series contributes one
 // {name=container, image=image} element, deduped per (pod, container-name).
 //
-// The query is `tlast_over_time(kube_pod_container_info[w])`, so each series'
-// VALUE (`s.Value`) is its last-sample timestamp (unix seconds). When a container
-// changed image in the window — each image being a DISTINCT series (image is a
-// label) — the image SEEN LATEST wins (the current one). Exact-timestamp ties
+// The query is the maximum of `tlast_over_time(kube_pod_container_info[w])` per
+// (pod, container, image), so a row's VALUE (`s.Value`) is the timestamp (unix
+// seconds) at which that image was last seen. When a container changed image in
+// the window — each image being a DISTINCT row (image is a label) — the image SEEN LATEST wins (the current one). Exact-timestamp ties
 // (co-scraped images) break by lexically-smallest image so the body stays
 // byte-identical across rebuilds. Empty images are skipped so a transient
 // image-less series never masks (or, by a later timestamp, beats) a populated

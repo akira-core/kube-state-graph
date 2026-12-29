@@ -97,8 +97,9 @@ v1 has no result cache: this fan-out runs on every request.
 | Family | PromQL wrapper |
 |---|---|
 | kube-state-metrics, Harvest other than the six QoS workload families below, kubelet | `last_over_time(<metric>[<window>])` evaluated at `end` |
+| `kube_pod_info`, `kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner`, `kube_endpointslice_endpoints`, and the ReplicaSet and Job families of the Application source, on `/v1/graph` | `group by (cluster, <az label>, <env label>, <labels read>) (last_over_time(<metric>[<window>]))`: only the labels the graph reads, listed under [kube-state-metrics](#kube-state-metrics-30); see also [the series limit](#watching-a-leg-approach-an-upstream-series-limit). The other endpoints read these families by name, without the aggregation |
 | six `qos_{read,write}_{ops,latency,data}` | `<rollup>_over_time(<metric>{volume=~"…"}[<window>])` on `/v1/storage-graph` (`last_over_time`, `max_over_time` or `avg_over_time`). `/v1/graph` always renders `last_over_time`. See [io_rollup](#io_rollup). With `io_delta=true` each family also gets the end-minus-start form, see [io_delta](#io_delta) |
-| `kube_pod_container_info` only | `tlast_over_time(...)` so each per-image series carries its last-sample timestamp |
+| `kube_pod_container_info` only | `max by (cluster, <az label>, <env label>, namespace, pod, container, image) (tlast_over_time(...))` so each image carries the timestamp it was last seen at |
 | `traces_service_graph_*` | `rate(<metric>[<window>])` evaluated at `end` |
 | `up` | bare `up` (no window) |
 
@@ -538,6 +539,18 @@ one bucket below the cap is the next rejection:
 histogram_quantile(0.99, sum by (query, le) (rate(kube_state_graph_upstream_query_result_series_bucket[1h])))
 ```
 
+The families a `/v1/graph` build reads as `group by` or `max by` (see
+[Wrappers](#wrappers)) return fewer rows than the store selects, because series
+that differ only in a label the graph does not read become one row. For them the
+metric, `largest_leg` and `raw_series_counts` are a **lower bound** of what the
+cap counts, and the gap grows with the window: restarts and scrape-target changes
+add series, not rows. Measure the selected series on the store itself, with the
+window your clients use:
+
+```promql
+count(last_over_time(kube_pod_container_info[6h]))
+```
+
 ## Which request filter reaches which series
 
 Selector-level parameters (`cluster`, `namespace`, `az`, `env`) are rendered
@@ -600,7 +613,7 @@ degrade as in the last column.
 
 | Metric | Graph role | Labels read | Empty vector |
 |---|---|---|---|
-| `kube_pod_info` | `type="pod"` nodes; `pod-to-node` via `node`; `data.ipaddress` from `pod_ip` (`host_ip` is not exported) | `cluster`, `namespace`, `pod`, `uid`, `node`, `pod_ip`; `host_network` only by the [node pod usage lookup](#cadvisor-and-node_exporter) and the [node detail](#node-detail) | No pods |
+| `kube_pod_info` | `type="pod"` nodes; `pod-to-node` via `node`; `data.ipaddress` from `pod_ip`, the lexically-smallest when one UID reported several in the window (`host_ip` is not exported) | `cluster`, `namespace`, `pod`, `uid`, `node`, `pod_ip`; `host_network` only by the [node pod usage lookup](#cadvisor-and-node_exporter) and the [node detail](#node-detail) | No pods |
 | `kube_node_info` | `type="node"` nodes | `cluster`, `node` | No K8s nodes |
 | `kube_node_status_addresses{type=~"ExternalIP\|InternalIP"}` | Node `data.ipaddress` — ExternalIP preferred, InternalIP fallback; other address types ignored; duplicate `(cluster, node)` within a type keeps the lexically-smallest address | `cluster`, `node`, `type`, `address` | Node has no `ipaddress` |
 | `kube_node_labels` | Node `labels` (KSM `label_*` keys) | `cluster`, `node`, `label_*` | Node `labels` empty of those keys |
@@ -911,7 +924,7 @@ To check a store for the pressure and CFS period series, run the node detail's
 one window from instant queries. It is not a graph build: it reads no `ALERTS`,
 Harvest or service-graph series. The pod list comes from one
 [label query](upstream-backend-routing.md#label-query) on `kube_pod_info`; the
-other eleven queries are listed under
+other twelve queries are listed under
 [Node detail query](upstream-backend-routing.md#node-detail-query). Beside them
 it reads the pods' controllers for their ArgoCD Application, see
 [Pod Applications](#pod-applications).
@@ -1190,9 +1203,10 @@ with an I/O `waiting` near 0. A high value is evidence; a low one is not proof.
   containers one answer is about 78 000 and pushes other results out; raise the
   budget if you poll nodes that large. More than 1000 pods or 5000 containers is
   refused (`too_many_series`), never truncated.
-- **Cost.** A request that misses the cache starts 12 queries at once, more than
-  a third of one store's 32 concurrency slots, and they are heavier than a graph
-  build's. The controller reads follow in up to two more rounds. Their cost on a production store is unmeasured; `--max-window` bounds
+- **Cost.** A request that misses the cache starts 4 queries, and 9 more when the
+  read of the missing steps returns. Up to 12 run at once, more than a third of
+  one store's 32 concurrency slots, and they are heavier than a graph build's. The
+  controller reads run beside them in up to two rounds. Their cost on a production store is unmeasured; `--max-window` bounds
   it.
 
 ## traces service-graph (3)

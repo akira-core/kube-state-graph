@@ -19,9 +19,10 @@ type Metrics interface {
 // exported and an embedder may implement it, so widening it would break every
 // such implementation. Client type-asserts for it and no-ops when it is absent.
 //
-// The observation is the one number an operator needs to see a leg approaching
-// an upstream series limit (VictoriaMetrics' -search.maxUniqueTimeseries) before
-// that limit starts rejecting the query outright.
+// The observation shows an operator a leg growing toward an upstream series
+// limit (VictoriaMetrics' -search.maxUniqueTimeseries) before that limit rejects
+// the query outright. The limit counts the series a query selects, so for a
+// family read as an aggregation (readerLabels) the observation is a lower bound.
 type SeriesMetrics interface {
 	// ObserveQuerySeries records the series count one successful query
 	// returned, labelled by query name.

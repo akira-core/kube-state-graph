@@ -9,30 +9,32 @@ var allResources = [...]string{ResourceCPU, ResourceMemory, ResourceIO}
 type nodeDetailExpr struct {
 	scoped   string // request and node matchers
 	window   string
+	reach    string // the window and one lookback before it
 	step     string
 	lookback string
 	seconds  int64 // the lookback, as a divisor
+	steps    CountedSteps
 }
 
 // nodeDetailRenders is the closed set QueryNodeDetail accepts.
 //
 // The kubelet queries are subqueries: the store sums each step's value (and,
 // under pressure, the value weighted by the node's waiting) and the reader
-// divides by `steps` or `weight`. Figures are merged by signal inside the
-// subquery, so the gate and the weight appear once per resource.
+// divides by `steps` or `weight`. Every figure of a query is a signal of one
+// subquery, so what decides which steps count is evaluated once per query.
 var nodeDetailRenders = map[Query]func(nodeDetailExpr) string{
+	QNodeDetailMissingSteps: nodeDetailExpr.missingSteps,
 	QNodeDetailPodCPU: func(e nodeDetailExpr) string {
-		return anyOf(e.observedSum(e.podCPU()), e.ownSteps(e.selector(string(QContainerCPUUsage), podContainerSelector)))
+		return e.sumsHeld([]string{e.selector(string(QContainerCPUUsage), podContainerSelector)}, e.podCPU())
 	},
 	QNodeDetailPodMemory: func(e nodeDetailExpr) string {
-		return anyOf(e.observedSum(e.podMemory()), e.ownSteps(e.selector(string(QContainerMemoryWorkingSet), podContainerSelector)))
+		return e.sumsHeld([]string{e.selector(string(QContainerMemoryWorkingSet), podContainerSelector)}, e.podMemory())
 	},
 	QNodeDetailNodeUsage: func(e nodeDetailExpr) string {
-		return e.observedSum(anyOf(
+		return e.sums(
 			withSignal(e.nodeCPU(), ResourceCPU),
 			withSignal(e.nodeMemory(), ResourceMemory),
-			withSignal("vector(1)", SignalSteps),
-		))
+		)
 	},
 	QNodeDetailNodePressure:           nodeDetailExpr.nodePressure,
 	QNodeDetailPodPressure:            func(e nodeDetailExpr) string { return e.pressureSums(e.podPressure, podCgroupSelector) },
@@ -70,21 +72,8 @@ func (e nodeDetailExpr) increase(metric, fixed string) string {
 	return fmt.Sprintf(`increase(%s[%s]) / %d`, e.selector(metric, fixed), e.lookback, e.seconds)
 }
 
-// seen is non-empty at a step only when some cAdvisor CPU series of the node
-// had a sample at both ends of the lookback: the first step after a scrape gap
-// has no earlier sample to measure from.
-func (e nodeDetailExpr) seen() string {
-	cpu := e.selector(string(QContainerCPUUsage), "") + "[" + observedProbe + "]"
-	return fmt.Sprintf(`(count(last_over_time(%s)) and on() count(last_over_time(%s offset %s)))`, cpu, cpu, e.lookback)
-}
-
 func (e nodeDetailExpr) nodeRatio(resource, kind string) string {
 	return fmt.Sprintf(`max(rate(%s[%s]))`, e.selector(nodePressureMetric(resource, kind), ""), e.lookback)
-}
-
-// weight is the node's waiting ratio at the observed steps.
-func (e nodeDetailExpr) weight(resource string) string {
-	return fmt.Sprintf(`(%s and on() %s)`, e.nodeRatio(resource, SignalWaiting), e.seen())
 }
 
 // over applies a range function to expr evaluated at every step of the window.
@@ -92,34 +81,42 @@ func (e nodeDetailExpr) over(function, expr string) string {
 	return fmt.Sprintf(`%s((%s)[%s:%s])`, function, expr, e.window, e.step)
 }
 
-func (e nodeDetailExpr) observedSum(expr string) string {
-	return e.over("sum_over_time", fmt.Sprintf(`(%s) and on() %s`, expr, e.seen()))
+func (e nodeDetailExpr) countedSum(expr string) string {
+	return e.over("sum_over_time", e.counted(expr))
 }
 
-// observedSteps is the number of observed steps, and no row when there is none.
-func (e nodeDetailExpr) observedSteps() string { return e.observedSum("vector(1)") }
+// sums is the plain sums of the figures beside the number of steps they were
+// taken over, their divisor. Both come from one store: another one may cover
+// more or fewer steps.
+func (e nodeDetailExpr) sums(figures ...string) string {
+	return e.countedSum(anyOf(append(figures, withSignal("vector(1)", SignalSteps))...))
+}
 
-// ownSteps is the divisor of a query's plain sums, which must come from the
-// store that summed them: another one may cover more or fewer steps. A store
-// that has steps but none of the summed series returns no row, so it does not
-// answer in place of one that has them.
-func (e nodeDetailExpr) ownSteps(summed ...string) string {
+// sumsHeld is sums without the number of steps when no summed series has a
+// sample inside the window. A step counts on samples of the lookback before it,
+// so the first steps of a window that begins as scraping stops have sums; a mean
+// over them would rest on data from before the window. Without the divisor the
+// figures are unknown.
+func (e nodeDetailExpr) sumsHeld(summed []string, figures ...string) string {
 	held := make([]string, 0, len(summed))
 	for _, series := range summed {
 		held = append(held, fmt.Sprintf(`count(last_over_time(%s[%s]))`, series, e.window))
 	}
-	return fmt.Sprintf(`%s and on() (%s)`, withSignal(e.observedSteps(), SignalSteps), anyOf(held...))
+	return fmt.Sprintf(`%s unless on(%s) (%s unless on() (%s))`, e.sums(figures...),
+		SignalLabel, withSignal("vector(1)", SignalSteps), anyOf(held...))
 }
 
-func (e nodeDetailExpr) weightedSum(expr, resource string) string {
-	return e.over("sum_over_time", fmt.Sprintf(`(%s) * on() group_left() %s`, expr, e.weight(resource)))
+// weighted is the figures, and the constant 1 as the signal weight, each
+// multiplied by the node's waiting for resource. The waiting is on the left,
+// which VictoriaMetrics evaluates first, so that a node without it costs
+// nothing.
+func (e nodeDetailExpr) weighted(resource, weight string, figures ...string) string {
+	return fmt.Sprintf(`%s * on() group_right() (%s)`, e.nodeRatio(resource, SignalWaiting),
+		anyOf(append(figures, withSignal("vector(1)", weight))...))
 }
 
-// underPressure sums the figures, and the constant 1 as their `weight`, each
-// weighted by the node's waiting for resource.
 func (e nodeDetailExpr) underPressure(resource string, figures ...string) string {
-	figures = append(figures, withSignal("vector(1)", SignalWeight))
-	return e.weightedSum(anyOf(figures...), resource)
+	return e.countedSum(e.weighted(resource, SignalWeight, figures...))
 }
 
 func (e nodeDetailExpr) podCPU() string {
@@ -163,7 +160,7 @@ func (e nodeDetailExpr) limitPeriods(metric string) string {
 	return fmt.Sprintf(`sum by (namespace,pod,container) (%s)`, e.increase(metric, cpuLimitSelector))
 }
 
-// nodePressure has no observed gate: node_exporter's data does not depend on
+// nodePressure counts every step: node_exporter's data does not depend on
 // cAdvisor.
 func (e nodeDetailExpr) nodePressure() string {
 	means := make([]string, 0, len(allResources)+2)
@@ -178,54 +175,46 @@ func (e nodeDetailExpr) nodePressure() string {
 	return anyOf(e.over("avg_over_time", anyOf(means...)), e.over("max_over_time", anyOf(peaks...)))
 }
 
-// pressureSums is the six observed pressure sums of pods or containers, beside
-// the highest raw CPU waiting counter of the same population. The counter is
-// left out when no step was observed, as the sums are.
+// pressureSums is the six pressure sums of pods or containers, beside the
+// highest raw CPU waiting counter of the same population, which is read over the
+// whole window: a counter that rose only at steps left out still shows that the
+// kernel collects pressure.
 func (e nodeDetailExpr) pressureSums(figure func(resource, kind string) string, fixed string) string {
 	kinds := [...]string{SignalWaiting, SignalStalled}
-	sums := make([]string, 0, len(allResources)*len(kinds))
+	figures := make([]string, 0, len(allResources)*len(kinds))
 	summed := make([]string, 0, len(allResources))
 	for _, r := range allResources {
 		summed = append(summed, e.selector(podPressureMetric(r, SignalWaiting), fixed))
 		for _, k := range kinds {
-			sums = append(sums, withSignal(figure(r, k), ResourceSignal(r, k)))
+			figures = append(figures, withSignal(figure(r, k), ResourceSignal(r, k)))
 		}
 	}
 	counter := fmt.Sprintf(`max(last_over_time(%s[%s]))`,
 		e.selector(podPressureMetric(ResourceCPU, SignalWaiting), fixed), e.window)
-	return anyOf(
-		e.observedSum(anyOf(sums...)),
-		fmt.Sprintf(`%s and on() %s`, withSignal(counter, SignalCounterMax), e.observedSteps()),
-		e.ownSteps(summed...),
-	)
+	return anyOf(e.sumsHeld(summed, figures...), withSignal(counter, SignalCounterMax))
 }
 
-// containerUnderPressure weighs each resource by its own waiting, then
-// prefixes the signals with the resource.
+// containerUnderPressure weighs each resource by its own waiting.
 func (e nodeDetailExpr) containerUnderPressure() string {
 	parts := make([]string, 0, len(allResources))
 	for _, r := range allResources {
-		sums := e.underPressure(r,
-			withSignal(e.containerPressure(r, SignalWaiting), SignalWaiting),
-			withSignal(e.containerPressure(r, SignalStalled), SignalStalled),
-		)
-		parts = append(parts, fmt.Sprintf(`label_replace(%s, "%s", "%s", "%s", "(.+)")`,
-			sums, SignalLabel, ResourceSignal(r, "$1"), SignalLabel))
+		parts = append(parts, e.weighted(r, ResourceSignal(r, SignalWeight),
+			withSignal(e.containerPressure(r, SignalWaiting), ResourceSignal(r, SignalWaiting)),
+			withSignal(e.containerPressure(r, SignalStalled), ResourceSignal(r, SignalStalled)),
+		))
 	}
-	return anyOf(parts...)
+	return e.countedSum(anyOf(parts...))
 }
 
-// cpuUnderPressure also carries throttling: the quotient of two weighted sums
-// for each cgroup with a limit, of which the pod keeps the highest.
+// cpuUnderPressure also carries both sides of throttling for each cgroup with a
+// limit. The reader divides them, because each cgroup has its own quotient.
 func (e nodeDetailExpr) cpuUnderPressure() string {
-	sums := e.underPressure(ResourceCPU,
+	return e.underPressure(ResourceCPU,
 		withSignal(e.podCPU(), SignalUsage),
 		withSignal(e.podPressure(ResourceCPU, SignalWaiting), SignalWaiting),
 		withSignal(e.podPressure(ResourceCPU, SignalStalled), SignalStalled),
 		withSignal(e.nodeCPU(), SignalNodeUsage),
+		withSignal(e.limitPeriods(metricThrottledPeriods), SignalThrottled),
+		withSignal(e.limitPeriods(metricPeriods), SignalPeriods),
 	)
-	throttled := fmt.Sprintf(`max by (namespace,pod) (%s / %s)`,
-		e.weightedSum(e.limitPeriods(metricThrottledPeriods), ResourceCPU),
-		e.weightedSum(e.limitPeriods(metricPeriods), ResourceCPU))
-	return anyOf(sums, withSignal(throttled, SignalThrottled))
 }
