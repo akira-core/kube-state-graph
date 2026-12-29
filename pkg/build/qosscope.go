@@ -285,6 +285,9 @@ func runQoSChunk(
 		// read, which would fetch the whole filer's workloads.
 		return nil, nil
 	}
+	if !failClosed {
+		ctx = promql.OptionalRead(ctx)
+	}
 	res, qerr := q.Instant(ctx, string(name), rendered, end)
 	if qerr != nil {
 		if failClosed {

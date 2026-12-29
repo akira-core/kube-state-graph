@@ -157,11 +157,11 @@ func (g *guard) forgetLocked(key cacheKey, f *flight) {
 // lookup and its join has already been forgotten but left its entry behind
 // (the entry is put BEFORE the flight is forgotten), so no second upstream
 // query is issued for it.
-func (g *guard) run(key cacheKey, f *flight, backend, name, query string, ts time.Time) {
+func (g *guard) run(key cacheKey, f *flight, backend, name, query string, ts time.Time, retry int) {
 	if v, ok := g.cache.get(key); ok {
 		f.vec, f.reused = v, true
 	} else {
-		v, err := g.fetch(f.ctx, backend, name, query, ts)
+		v, err := g.fetch(f.ctx, backend, name, query, ts, retry)
 		if err == nil {
 			g.cache.put(key, v)
 		}

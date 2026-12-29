@@ -89,7 +89,11 @@ func readNodeDetail(ctx context.Context, q NodeDetailQuerier, req NodeDetailRequ
 	})
 	for i, leg := range nodeDetailLegs {
 		g.Go(func() error {
-			vec, err := q.QueryNodeDetail(gctx, promql.NodeDetailQuery{
+			ctx := gctx
+			if !leg.required {
+				ctx = promql.OptionalRead(ctx)
+			}
+			vec, err := q.QueryNodeDetail(ctx, promql.NodeDetailQuery{
 				Query:     leg.query,
 				At:        req.End,
 				Window:    p.window,

@@ -2,12 +2,15 @@ package kubegraph_test
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -209,4 +212,39 @@ func TestEngine_RouterKeepsRoutingAndDefaults(t *testing.T) {
 	require.NoError(t, err)
 	a2, _ := zoneA.snapshot()
 	assert.Equal(t, a1, a2, "the router's default cache answered the repeat")
+}
+
+// rejectingQuerier answers the first n reads of kube_pod_info with a 429.
+type rejectingQuerier struct {
+	left atomic.Int64
+}
+
+func (q *rejectingQuerier) Instant(_ context.Context, name, _ string, _ time.Time) (model.Vector, error) {
+	if name == string(promql.QPodInfo) && q.left.Add(-1) >= 0 {
+		return nil, fmt.Errorf("prom query %s: %w", name, &v1.Error{Type: v1.ErrClient, Msg: "client error: 429"})
+	}
+	return model.Vector{}, nil
+}
+
+func TestEngine_MaxRetries(t *testing.T) {
+	for name, tc := range map[string]struct {
+		option     int
+		rejections int64
+		wantErr    bool
+	}{
+		"zero uses the default":         {0, promql.DefaultMaxRetries, false},
+		"the default is a bound":        {0, promql.DefaultMaxRetries + 1, true},
+		"negative disables the retries": {-1, 1, true},
+		"positive sets the bound":       {4, 4, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q := &rejectingQuerier{}
+				q.left.Store(tc.rejections)
+				eng := kubegraph.New(q, kubegraph.Options{MaxRetries: tc.option})
+				_, err := eng.BuildFromValues(t.Context(), unalignedWindow)
+				assert.Equal(t, tc.wantErr, err != nil, "%v", err)
+			})
+		})
+	}
 }

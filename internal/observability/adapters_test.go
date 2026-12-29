@@ -28,6 +28,8 @@ func seriesByBackend(t *testing.T, c prometheus.Collector) map[string]float64 {
 			switch {
 			case m.GetGauge() != nil:
 				out[backend] = m.GetGauge().GetValue()
+			case m.GetCounter() != nil:
+				out[backend] = m.GetCounter().GetValue()
 			case m.GetHistogram() != nil:
 				out[backend] = float64(m.GetHistogram().GetSampleCount())
 			}
@@ -46,6 +48,8 @@ func TestSetBackends_RemovesStaleLimiterSeries(t *testing.T) {
 	m.AddInflight("zone-b", 1)
 	m.ObserveSlotWait("zone-a", 0.1)
 	m.ObserveSlotWait("zone-b", 0.1)
+	m.IncUpstreamRetry("zone-a")
+	m.IncUpstreamRetry("zone-b")
 
 	m.SetBackends([]string{"zone-a", "zone-c"})
 
@@ -56,10 +60,13 @@ func TestSetBackends_RemovesStaleLimiterSeries(t *testing.T) {
 	// The zone-b query bound to the previous table finishes.
 	m.AddInflight("zone-b", -1)
 	m.ObserveSlotWait("zone-b", 0.2)
+	m.IncUpstreamRetry("zone-b")
 	m.AddInflight("zone-a", -1)
 	assert.Equal(t, map[string]float64{"zone-a": 0}, seriesByBackend(t, m.UpstreamInflight),
 		"no zone-b series at -1, and zone-a's decrement lands on its kept count")
 	assert.NotContains(t, seriesByBackend(t, m.UpstreamSlotWait), "zone-b")
+	assert.Equal(t, map[string]float64{"zone-a": 1, "zone-c": 0}, seriesByBackend(t, m.UpstreamRetries),
+		"a kept backend keeps its count and a new one starts at a visible zero")
 
 	m.AddInflight("zone-c", 1)
 	assert.InDelta(t, 1.0, seriesByBackend(t, m.UpstreamInflight)["zone-c"], 0, "a new backend is observed")

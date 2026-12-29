@@ -540,7 +540,7 @@ func TestGuard_RangeSlotWaitErrorNamesTheRangePath(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Contains(t, err.Error(), "prom range query "+string(QContainerCPUUsage)+": waiting for upstream slot")
 
-	_, err = g.fetch(ctx, "", string(QPodInfo), "q", time.Unix(0, 0))
+	_, err = g.fetch(ctx, "", string(QPodInfo), "q", time.Unix(0, 0), 0)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Contains(t, err.Error(), "prom query "+string(QPodInfo)+": waiting for upstream slot")
 
