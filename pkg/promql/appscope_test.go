@@ -66,7 +66,7 @@ func TestRenderTrackingIDScoped_IsRenderPlusOneMatcher(t *testing.T) {
 			t.Run(string(q), func(t *testing.T) {
 				got, ok := RenderTrackingIDScoped(q, time.Minute, LabelKeys{}, s, []string{"b", "a"})
 				require.True(t, ok)
-				base := Render(q, time.Minute, LabelKeys{}, s)
+				base := rangeRead(Render(q, time.Minute, LabelKeys{}, s))
 				extra := TrackingIDLabel + `=~"(?:a|b)(?::.*)?"`
 				want := strings.TrimSuffix(base, "}[1m])") + `,` + extra + `}[1m])`
 				if !strings.Contains(base, "{") {
@@ -139,7 +139,7 @@ func TestRenderOwnerScoped_IsRenderPlusNMatchers(t *testing.T) {
 			t.Run(string(tc.q), func(t *testing.T) {
 				got, ok := RenderOwnerScoped(tc.q, time.Minute, LabelKeys{}, s, tc.kind, []string{"b", "a"})
 				require.True(t, ok)
-				base := Render(tc.q, time.Minute, LabelKeys{}, s)
+				base := rangeRead(Render(tc.q, time.Minute, LabelKeys{}, s))
 				assert.Equal(t, tc.added, extraMatchers(t, base, got))
 			})
 		}

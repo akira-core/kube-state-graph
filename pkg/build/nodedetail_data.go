@@ -96,27 +96,30 @@ func (d *nodeDetailData) listedContainers() map[usagePodKey]map[string]struct{} 
 	return out
 }
 
-// checkNodeDetailBound counts every per-pod and per-container signal of every
-// read, then the two merged lists. A single-row signal names no pod and never
-// counts.
+// checkNodeDetailBound counts the pods and the containers of every signal of
+// every read, then the two merged lists. A row that names a container is no pod,
+// and a single-row signal is neither. The containers of the CPU read are those
+// with a limit; the summary shows their pods alone, so they do not count.
 func checkNodeDetailBound(overLimit bool, d *nodeDetailData) error {
 	if overLimit {
 		return tooManySeries(fmt.Sprintf("kube-state-metrics matched more than %d pod label sets", promql.DefaultLabelQueryLimit))
 	}
-	for i := range nodeDetailLegs {
-		bound, kind := MaxNodeDetailPods, "pods"
-		if i == detailContainerPressure || i == detailContainerUnder {
-			bound, kind = MaxNodeDetailContainers, "containers"
-		}
-		for _, m := range d.signals[i] {
-			named := 0
+	for i, signals := range d.signals {
+		for _, m := range signals {
+			pods, containers := 0, 0
 			for k := range m {
-				if k.pod != "" {
-					named++
+				switch {
+				case k.container != "":
+					containers++
+				case k.pod != "":
+					pods++
 				}
 			}
-			if named > bound {
-				return tooManySeries(fmt.Sprintf("more than %d %s", bound, kind))
+			if pods > MaxNodeDetailPods {
+				return tooManySeries(fmt.Sprintf("more than %d pods", MaxNodeDetailPods))
+			}
+			if i != detailCPUUnder && containers > MaxNodeDetailContainers {
+				return tooManySeries(fmt.Sprintf("more than %d containers", MaxNodeDetailContainers))
 			}
 		}
 	}

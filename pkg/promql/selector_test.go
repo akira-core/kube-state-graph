@@ -274,7 +274,7 @@ func TestQueryDims_ControllerAnnotationFamiliesAreNamespaced(t *testing.T) {
 			fixed = jobOwnerCronJobSelector
 		}
 		want := `last_over_time(` + string(q) + `{` + fixed + `,` + matchers + `}[1m])`
-		assert.Equal(t, want, Render(q, time.Minute, LabelKeys{}, sel),
+		assert.Equal(t, want, rangeRead(Render(q, time.Minute, LabelKeys{}, sel)),
 			"%s must carry every request dimension after its fixed selector", q)
 	}
 }
@@ -304,7 +304,7 @@ func TestRender_ComposesFixedSelectorFirst(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, Render(tc.q, time.Minute, LabelKeys{}, sel))
+			assert.Equal(t, tc.want, rangeRead(Render(tc.q, time.Minute, LabelKeys{}, sel)))
 		})
 	}
 }
@@ -316,12 +316,8 @@ func TestRender_ComposesFixedSelectorFirst(t *testing.T) {
 //
 // The baseline is NOT immutable. It moves whenever a query's FIXED selector
 // changes (a request-invariant metric-selection contract — see Render's doc
-// comment), and it must NOT move for anything else. A diff here is a
-// regression only when the changed line is not a deliberate fixed-selector
-// edit: the last such edit added
-// `owner_kind="CronJob",owner_is_controller="true"` to kube_job_owner and
-// `annotation_argocd_argoproj_io_tracking_id!=""` to the six
-// controller-annotation families (seven lines).
+// comment) or its projection does (readerLabels), and it must NOT move for
+// anything else.
 func TestRender_EmptySelectorMatchesBaseline(t *testing.T) {
 	const removed = "cluster_discovery"
 

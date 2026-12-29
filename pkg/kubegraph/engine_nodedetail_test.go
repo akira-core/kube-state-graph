@@ -81,7 +81,7 @@ func TestNodeDetailFromValues_Routed(t *testing.T) {
 	assert.Equal(t, []string{"u1"}, body.Pods[0].UIDs)
 	require.NotNil(t, body.Pods[0].CPU.Usage)
 	assert.InDelta(t, 0.5, *body.Pods[0].CPU.Usage, 1e-9)
-	assert.Len(t, backend.queries(), 12)
+	assert.Len(t, backend.queries(), 13)
 }
 
 func TestNodeDetailFromValues_PlainQuerierIssuesNothing(t *testing.T) {
@@ -117,7 +117,7 @@ func TestNodeDetailFromValues_CustomLabelKeys(t *testing.T) {
 	require.NoError(t, err)
 
 	queries := backend.queries()
-	require.Len(t, queries, 12)
+	require.Len(t, queries, 13)
 	for _, q := range queries {
 		assert.Contains(t, q, `zone_label="zone-a"`)
 		assert.Contains(t, q, `stage_label="prod"`)

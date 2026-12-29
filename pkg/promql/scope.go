@@ -111,8 +111,8 @@ var scopedLabel = map[Query]string{
 //	last_over_time(kube_pod_info{az="zone-a",env="prod",pod=~"orders-0|web-0"}[5m])
 //
 // The order is the query's fixed selector, then the request matchers, then the
-// scope, so the rendered string is Render's output with one matcher appended
-// (fixedSelector, defined in
+// scope, so the rendered string is the range read Render makes — without the
+// projection of readerLabels — with one matcher appended (fixedSelector, defined in
 // queries.go, is the ONE table both Render and RenderScoped read, so a scoped
 // rendering of a family can never drop the fixed selector its unscoped
 // rendering carries — e.g. a scoped kube_job_owner query still carries

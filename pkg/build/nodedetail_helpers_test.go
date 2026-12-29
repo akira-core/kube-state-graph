@@ -200,7 +200,8 @@ func baseDetail() *detailUpstream {
 		u.pod(q, promql.SignalStalled, "a", "x", 0.8)
 	}
 	u.pod(promql.QNodeDetailCPUUnderPressure, promql.SignalUsage, "a", "x", 12)
-	u.pod(promql.QNodeDetailCPUUnderPressure, promql.SignalThrottled, "a", "x", 0.95)
+	u.container(promql.QNodeDetailCPUUnderPressure, promql.SignalThrottled, "a", "x", "app", 38)
+	u.container(promql.QNodeDetailCPUUnderPressure, promql.SignalPeriods, "a", "x", "app", 40)
 	u.signal(promql.QNodeDetailCPUUnderPressure, promql.SignalNodeUsage, 60)
 	u.pod(promql.QNodeDetailMemoryUnderPressure, promql.SignalUsage, "a", "x", 600)
 	u.signal(promql.QNodeDetailMemoryUnderPressure, promql.SignalNodeUsage, 2000)

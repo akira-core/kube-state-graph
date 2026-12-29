@@ -41,9 +41,9 @@ func TestInstanceLabelFamilies(t *testing.T) {
 			assert.Equal(t, dimsNamespaced, queryDims[f.q])
 			assert.Equal(t, FamilyKSM, queryFamily[f.q])
 			assert.Equal(t, `last_over_time(`+string(f.q)+`{`+fixed+`}[1m])`,
-				Render(f.q, time.Minute, LabelKeys{}, Selector{}))
+				rangeRead(Render(f.q, time.Minute, LabelKeys{}, Selector{})))
 			assert.Equal(t, `last_over_time(`+string(f.q)+`{`+fixed+`,`+matchers+`}[1m])`,
-				Render(f.q, time.Minute, LabelKeys{}, sel))
+				rangeRead(Render(f.q, time.Minute, LabelKeys{}, sel)))
 
 			got, ok := RenderScoped(f.q, time.Minute, LabelKeys{}, sel, []string{"b", "a"})
 			if f.scoped == nil {

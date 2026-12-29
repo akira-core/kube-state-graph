@@ -287,21 +287,8 @@ func parseTopology(v topologyVectors, keys promql.LabelKeys) Topology {
 		// outside labels and is selected separately below.
 		merged := mergeSameUIDLabels(group)
 		canonical := group[0]
-		// Pod IP is sourced from kube_pod_info.pod_ip. Newest sample wins; if
-		// the newest is empty (e.g. arrived before scheduling completed) we
-		// fall back to the most recent non-empty observation OF THE CANONICAL
-		// UID only — like the label merge above, this is strictly per-UID. A
-		// recreated pod (same name, new UID) must not inherit the dead
-		// predecessor UID's stale pod_ip.
-		var podIP string
-		for _, obs := range group {
-			if obs.uid == canonical.uid && obs.podIP != "" {
-				podIP = obs.podIP
-				break
-			}
-		}
 		var ips []string
-		if podIP != "" {
+		if podIP := newestPodIP(group, canonical.uid); podIP != "" {
 			ips = []string{podIP}
 		}
 		// Resolve the controller owner (ReplicaSet skipped to its Deployment)
@@ -626,6 +613,27 @@ func mergeSameUIDLabels(group []podObs) map[string]map[string]string {
 		}
 	}
 	return out
+}
+
+// newestPodIP picks a pod's address from its kube_pod_info observations, group
+// being sorted newest first: the newest non-empty pod_ip of the canonical UID,
+// and the lexically smallest where several were observed at the same time. A
+// range query stamps every series with its evaluation time, so a UID whose
+// address changed inside the window always ties.
+//
+// It reads the canonical UID only: a recreated pod (same name, new UID) must
+// not inherit its predecessor's address.
+func newestPodIP(group []podObs, uid string) string {
+	var best podObs
+	for _, obs := range group {
+		if obs.uid != uid || obs.podIP == "" {
+			continue
+		}
+		if best.podIP == "" || (obs.ts == best.ts && obs.podIP < best.podIP) {
+			best = obs
+		}
+	}
+	return best.podIP
 }
 
 // duplicateUIDSample bounds how many colliding UIDs the aggregated Warn names.

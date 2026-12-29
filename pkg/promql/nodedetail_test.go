@@ -16,7 +16,7 @@ var nodeDetailQueries = []Query{
 	QNodeDetailPodCPU, QNodeDetailPodMemory, QNodeDetailNodeUsage, QNodeDetailNodePressure,
 	QNodeDetailPodPressure, QNodeDetailContainerPressure, QNodeDetailContainerUnderPressure,
 	QNodeDetailCPUUnderPressure, QNodeDetailMemoryUnderPressure, QNodeDetailIOUnderPressure,
-	QNodeDetailCapacity,
+	QNodeDetailCapacity, QNodeDetailMissingSteps,
 }
 
 func nodeDetailRequest(q Query, az ...string) NodeDetailQuery {
@@ -84,10 +84,16 @@ func TestNodeDetailQueries_Contract(t *testing.T) {
 // by default.
 func TestNodeDetailQuery_LongIdentityStaysUnder16KB(t *testing.T) {
 	long := strings.Repeat("a", 100)
+	worst := CountedSteps{known: true}
+	for i := range int64(maxLeftOutSpans) {
+		worst.leftOut = append(worst.leftOut, stepSpan{1_800_000_000 + 600*i, 1_800_000_300 + 600*i})
+	}
 	for _, q := range nodeDetailQueries {
 		req := nodeDetailRequest(q, long)
 		req.Selector = Selector{AZ: []string{long}, Env: []string{long}, Cluster: []string{long}}
 		req.Node = long
+		assert.Less(t, len(req.render()), 16*1024, q)
+		req.Steps = worst
 		assert.Less(t, len(req.render()), 16*1024, q)
 	}
 }
@@ -186,16 +192,19 @@ func TestQueryNodeDetail_TakesOneStoresAnswerWhole(t *testing.T) {
 	}
 	for _, q := range nodeDetailQueries {
 		t.Run(string(q), func(t *testing.T) {
-			if q == QNodeDetailCapacity {
+			switch q {
+			case QNodeDetailMissingSteps:
+				return // no store answers for another: _MissingStepsNeedAgreement
+			case QNodeDetailCapacity:
 				assert.Len(t, ask(t, q, partial, full), 3, "nothing divides a capacity, so it merges as usual")
-				return
+			default:
+				assert.Equal(t, partial, ask(t, q, partial, full), "the first store by name that has rows")
+				assert.Equal(t, full, ask(t, q, model.Vector{}, full), "a store without rows is passed over")
+				assert.Equal(t, full, ask(t, q, model.Vector{nil}, full))
+				got := ask(t, q, model.Vector{}, nil)
+				assert.NotNil(t, got)
+				assert.Empty(t, got)
 			}
-			assert.Equal(t, partial, ask(t, q, partial, full), "the first store by name that has rows")
-			assert.Equal(t, full, ask(t, q, model.Vector{}, full), "a store without rows is passed over")
-			assert.Equal(t, full, ask(t, q, model.Vector{nil}, full))
-			got := ask(t, q, model.Vector{}, nil)
-			assert.NotNil(t, got)
-			assert.Empty(t, got)
 		})
 	}
 }

@@ -21,7 +21,7 @@ import (
 // A golden body that changes without it fails
 // TestGolden_BodyVersionCoversEveryGolden in internal/api; the goldens do not
 // cover every build rule, so the rest is up to the author of the change.
-const BodyVersion = 3
+const BodyVersion = 4
 
 // CacheKey names the request the way a cache of finished bodies needs it: equal
 // for two requests that mean the same graph, different for any two that do not.

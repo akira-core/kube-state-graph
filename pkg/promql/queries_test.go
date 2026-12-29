@@ -48,8 +48,9 @@ func TestRender_NodeAddressesIncludesExternalIPSelector(t *testing.T) {
 	assert.Contains(t, got, `type=~"ExternalIP|InternalIP"`)
 }
 
-// TestRender_BareKSMNames pins every surviving kube-state-metrics-shaped
-// query (and cluster-discovery) at its bare series name — there is no
+// TestRender_BareKSMNames pins the kube-state-metrics-shaped queries read
+// without a projection (TestRender_ProjectsToReaderLabels pins the others) at
+// their bare series name — there is no
 // configurable metric-name prefix.
 func TestRender_BareKSMNames(t *testing.T) {
 	cases := []struct {
@@ -58,18 +59,13 @@ func TestRender_BareKSMNames(t *testing.T) {
 		window time.Duration
 		want   string
 	}{
-		{"pod-info", QPodInfo, time.Minute, "last_over_time(kube_pod_info[1m])"},
 		{"node-info", QNodeInfo, time.Minute, "last_over_time(kube_node_info[1m])"},
 		{"node-addresses", QNodeAddresses, time.Minute, `last_over_time(kube_node_status_addresses{type=~"ExternalIP|InternalIP"}[1m])`},
 		{"pvc-bindings", QPVCBindings, time.Minute, "last_over_time(kube_pod_spec_volumes_persistentvolumeclaims_info[1m])"},
 		{"node-labels", QNodeLabels, time.Minute, "last_over_time(kube_node_labels[1m])"},
 		{"service-info", QServiceInfo, time.Minute, "last_over_time(kube_service_info[1m])"},
-		{"endpointslice-endpoints", QEndpointSliceEndpoints, time.Minute, "last_over_time(kube_endpointslice_endpoints[1m])"},
 		{"endpointslice-labels", QEndpointSliceLabels, time.Minute, "last_over_time(kube_endpointslice_labels[1m])"},
-		{"pod-owner", QPodOwner, time.Minute, "last_over_time(kube_pod_owner[1m])"},
-		{"replicaset-owner", QReplicaSetOwner, time.Minute, "last_over_time(kube_replicaset_owner[1m])"},
 		{"pvc-info", QPVCInfo, time.Minute, "last_over_time(kube_persistentvolumeclaim_info[1m])"},
-		{"pod-container-info", QPodContainerInfo, time.Minute, "tlast_over_time(kube_pod_container_info[1m])"},
 		{"node-status-condition", QNodeStatusCondition, time.Minute, `last_over_time(kube_node_status_condition{condition="Ready"}[1m])`},
 		{"service-annotations", QServiceAnnotations, time.Minute, "last_over_time(kube_service_annotations[1m])"},
 		{"pvc-annotations", QPVCAnnotations, time.Minute, "last_over_time(kube_persistentvolumeclaim_annotations[1m])"},

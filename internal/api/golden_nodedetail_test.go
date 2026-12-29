@@ -130,6 +130,14 @@ func (u *nodeDetailUpstream) containerWaits(resource, namespace, pod, container 
 	}
 }
 
+// limited gives a container the CFS periods of a CPU limit that stopped it in a
+// share of them.
+func (u *nodeDetailUpstream) limited(under promql.Query, namespace, pod, container string, share float64) {
+	const periods = 100
+	u.containerSignal(under, promql.SignalThrottled, namespace, pod, container, share*periods)
+	u.containerSignal(under, promql.SignalPeriods, namespace, pod, container, periods)
+}
+
 const gib = 1 << 30
 
 // contendedNodeUpstream is a 16-core node whose CPU waiting ratio was 0.6 for 12
@@ -171,7 +179,7 @@ func contendedNodeUpstream() *nodeDetailUpstream {
 	u.podSignal(cpu, promql.SignalUsage, "shop", "api", 3.84)
 	u.podSignal(cpu, promql.SignalUsage, "shop", "web", 12.24)
 	// hog has a CPU limit it barely reaches.
-	u.podSignal(cpu, promql.SignalThrottled, "batch", "hog", 0.01)
+	u.limited(cpu, "batch", "hog", "main", 0.01)
 	u.signal(mem, promql.SignalWeight, 0)
 	u.signal(io, promql.SignalWeight, 3)
 
@@ -232,7 +240,7 @@ func selfLimitedUpstream() *nodeDetailUpstream {
 	u.signal(cpu, promql.SignalNodeUsage, 26.64)
 	u.podSignal(cpu, promql.SignalUsage, "shop", "limited", 22.2)
 	u.podSignal(cpu, promql.SignalUsage, "shop", "quiet", 0.444)
-	u.podSignal(cpu, promql.SignalThrottled, "shop", "limited", 0.95)
+	u.limited(cpu, "shop", "limited", "app", 0.95)
 	u.podWaits(cpu, promql.ResourceCPU, "shop", "limited", waits{44.4, 6, 32.856, 4.44})
 	u.podWaits(cpu, promql.ResourceCPU, "shop", "quiet", waits{0.6, 0, 0.444, 0})
 	u.signal(promql.QNodeDetailPodPressure, promql.SignalCounterMax, 2700)

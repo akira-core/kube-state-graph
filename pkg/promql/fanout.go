@@ -83,16 +83,18 @@ func siblingCancelled(ctx, gctx context.Context, err error) bool {
 // sitting alongside a per-zone one makes that overlap ordinary.
 //
 // With keepMax a duplicate carrying a GREATER value replaces the kept copy at
-// the first copy's position. It is set for the alerts family only: the ALERTS
-// value is the series' last-sample timestamp (tlast_over_time), so two stores
-// holding one alert (HA vmalert writing to both) must yield the later one, or
-// a stalled remote write into the first store would show a still-firing alert
-// as last seen long ago — and the reader could not fix it, because the second
-// copy never reaches it. The maximum is order-free, so the result stays
+// the first copy's position. It is set where the value is the series'
+// last-sample timestamp (valueIsLastSeen): the ALERTS family and
+// kube_pod_container_info. Two stores holding one alert (HA vmalert writing to
+// both) must yield the later one, or a stalled remote write into the first
+// store would show a still-firing alert as last seen long ago; two stores
+// holding one container image must yield the later one, or a stale copy would
+// lose to the image it replaced. The reader could fix neither, because the
+// second copy never reaches it. The maximum is order-free, so the result stays
 // deterministic. The kept sample is swapped, never written to: a cached
 // vector's samples are shared.
 //
-// The rule follows the FAMILY, so a caller-declared label query
+// For ALERTS the rule follows the FAMILY, so a caller-declared label query
 // (Router.QueryLabels) naming the alerts family gets it too. That is harmless:
 // a label-values lookup reads the label set, which two duplicates share by
 // definition, and never the value.
@@ -254,7 +256,7 @@ func (f *fanoutQuerier) issue(ctx context.Context, fam Family, name, query strin
 	if err != nil {
 		return nil, err
 	}
-	merged, conflicts := mergeVectors(parts, fam == FamilyAlerts)
+	merged, conflicts := mergeVectors(parts, valueIsLastSeen(fam, Query(name)))
 	if conflicts > 0 {
 		slog.DebugContext(ctx, "upstream backends disagreed about a series value",
 			"query_name", name,
@@ -268,15 +270,16 @@ func (f *fanoutQuerier) issue(ctx context.Context, fam Family, name, query strin
 // issueWhole is issue for a query whose rows are only meaningful together, such
 // as sums beside the count they are divided by. Two backends that cover
 // different parts of the window would each contribute rows to a merge, and a sum
-// of one over the count of the other is no figure of either, so the first
-// backend by name that has rows supplies the whole answer.
-func (f *fanoutQuerier) issueWhole(ctx context.Context, fam Family, name, query string, ts time.Time) (model.Vector, error) {
+// of one over the count of the other is no figure of either, so one backend
+// supplies the whole answer: the first by name whose rows answers accepts.
+func (f *fanoutQuerier) issueWhole(ctx context.Context, fam Family, name, query string, ts time.Time, answers func(model.Vector) bool) (model.Vector, error) {
 	parts, err := f.ask(ctx, fam, name, query, ts)
 	if err != nil {
 		return nil, err
 	}
 	for _, part := range parts {
-		if rows := withoutNilSamples(part); len(rows) > 0 {
+		rows := withoutNilSamples(part)
+		if answers(rows) {
 			return rows, nil
 		}
 	}

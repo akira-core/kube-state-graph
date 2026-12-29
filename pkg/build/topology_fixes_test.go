@@ -142,6 +142,32 @@ func TestParseTopology_PodIPNotInheritedFromOldUID(t *testing.T) {
 		"same-UID fallback to the most recent non-empty pod_ip must survive")
 }
 
+// A UID whose address changed inside the window has one series per address, all
+// stamped with the evaluation time: the lexically smallest is the pod's,
+// whatever order they arrive in, and a newer observation still wins over it.
+func TestParseTopology_PodIPTieIsLexicallySmallest(t *testing.T) {
+	t.Parallel()
+	sample := func(uid, podIP string, ts model.Time) model.Sample {
+		return model.Sample{Metric: model.Metric{
+			"cluster": "c-a", "namespace": "shop", "pod": "checkout",
+			"uid": model.LabelValue(uid), "node": "w0", "pod_ip": model.LabelValue(podIP),
+		}, Value: 1, Timestamp: ts}
+	}
+	rows := []model.Sample{
+		sample("uid-1", "10.244.0.9", 200),
+		sample("uid-1", "10.244.0.10", 200),
+		sample("uid-1", "", 200),
+		sample("uid-1", "10.1.0.1", 100), // older
+		sample("uid-0", "10.0.0.1", 200), // another UID
+	}
+	for range rows {
+		rows = append(rows[1:], rows[0])
+		tp := parseTopology(topologyVectors{Pod: sampleVec(rows...)}, promql.LabelKeys{})
+		require.Len(t, tp.Pods, 1)
+		assert.Equal(t, []string{"10.244.0.10"}, tp.Pods[0].IPAddress())
+	}
+}
+
 // TestParseTopology_PVCVolumeLabelDeterministic — two binding samples for the
 // same PVC id carrying different `volume` labels must resolve to the
 // lexically-smallest volume regardless of upstream vector order.

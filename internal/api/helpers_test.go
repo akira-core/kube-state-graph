@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -56,7 +57,9 @@ func fixtureNeedleMatches(needle, query string) bool {
 }
 
 // newMockQuerier returns a Querier mock that responds to Instant by matching
-// the query string against fixtures. No match → empty Vector. Any number of
+// the query string against fixtures and applying the query's projection, so a
+// handler never sees a label the query does not ask for. No match → empty
+// Vector. Any number of
 // calls is allowed (Maybe()) so tests focusing on routing/auth do not fail
 // when a handler happens not to query upstream.
 func newMockQuerier(t *testing.T, fixtures fixtureSet) *promqlmocks.MockQuerier {
@@ -82,12 +85,46 @@ func newMockQuerier(t *testing.T, fixtures fixtureSet) *promqlmocks.MockQuerier 
 				t.Errorf("ambiguous fixture dispatch for query %q: matched needles %v", query, hits)
 			}
 			if len(hits) >= 1 {
-				return match, nil
+				return projectVector(query, match), nil
 			}
 			return model.Vector{}, nil
 		}).
 		Maybe()
 	return q
+}
+
+var projection = regexp.MustCompile(`^(group|max) by \(([^)]*)\) \(`)
+
+// projectVector answers a `group by (…)` or `max by (…)` query from whole
+// series: one new sample per label subset, valued 1 or the greatest value.
+// pkg/internal/promqlfake does the same, but cannot be imported from here.
+func projectVector(query string, rows model.Vector) model.Vector {
+	m := projection.FindStringSubmatch(query)
+	if m == nil {
+		return rows
+	}
+	labels := strings.Split(m[2], ",")
+	out := model.Vector{}
+	at := map[model.Fingerprint]int{}
+	for _, s := range rows {
+		metric := model.Metric{}
+		for _, l := range labels {
+			if v := s.Metric[model.LabelName(l)]; v != "" {
+				metric[model.LabelName(l)] = v
+			}
+		}
+		value := s.Value
+		if m[1] == "group" {
+			value = 1
+		}
+		if i, seen := at[metric.Fingerprint()]; seen {
+			out[i].Value = max(out[i].Value, value)
+			continue
+		}
+		at[metric.Fingerprint()] = len(out)
+		out = append(out, &model.Sample{Metric: metric, Value: value, Timestamp: s.Timestamp})
+	}
+	return out
 }
 
 // newErrQuerier returns a Querier mock whose every Instant call fails. Used

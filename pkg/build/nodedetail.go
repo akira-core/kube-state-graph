@@ -27,7 +27,7 @@ const (
 	// MaxNodeDetailPods bounds the pod list and each per-pod signal.
 	MaxNodeDetailPods = 1000
 	// MaxNodeDetailContainers bounds the listed containers and each
-	// per-container signal.
+	// per-container signal but the CFS periods, whose containers are not listed.
 	MaxNodeDetailContainers = 5000
 )
 
@@ -141,8 +141,11 @@ func (r NodeDetailRequest) span() (nodeDetailPlan, error) {
 
 // ResolveNodeDetail summarises one node over [Start, End]: the pods that ran on
 // it, the node's and each pod's usage, and the waiting (PSI) of the node, the
-// pods and their containers. It issues one kube_pod_info label query and eleven
-// instant queries concurrently.
+// pods and their containers. It issues one kube_pod_info label query and twelve
+// instant queries. One of them carries no figure: it lists the steps at which
+// the node has no cAdvisor data, and the nine reads that leave those steps out
+// start when it returns, because telling them which spares each one a read of
+// every cAdvisor CPU series of the node.
 //
 // Each pod's ArgoCD Application is resolved by the graph build's rules from the
 // controller its kube_pod_info rows name, with up to two rounds of controller

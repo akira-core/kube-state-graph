@@ -92,7 +92,7 @@ func TestResolveNodeDetail_RatiosAreCappedAndNonFiniteDropped(t *testing.T) {
 	u.set(qNodePSI, "cpu_waiting", new(1.12))
 	u.set(qNodePSI, "cpu_waiting_peak", new(math.Inf(1)))
 	u.set(qPodPSI, "cpu_waiting", new(12.0))
-	u.set(qCPUUnder, sigThrottle, new(1.3))
+	u.set(qCPUUnder, sigThrottle, new(1.3*40))
 	u.set(qCPUUnder, sigStall, new(math.NaN()))
 	got := resolveDetail(t, u)
 	figure(t, 1, got.CPU.PSI.Waiting)

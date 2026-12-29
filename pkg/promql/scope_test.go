@@ -35,9 +35,9 @@ func TestRenderScoped(t *testing.T) {
 		for _, q := range PodScopedQueries {
 			got, ok := RenderScoped(q, time.Minute, LabelKeys{}, sel, []string{"web-0", "orders-0"})
 			require.True(t, ok)
-			base := Render(q, time.Minute, LabelKeys{}, sel)
+			base := rangeRead(Render(q, time.Minute, LabelKeys{}, sel))
 			want := strings.TrimSuffix(base, "}[1m])") + `,pod=~"orders-0|web-0"}[1m])`
-			assert.Equal(t, want, got, "%s: Render's output with exactly one matcher appended", q)
+			assert.Equal(t, want, got, "%s: Render's range read with exactly one matcher appended", q)
 		}
 	})
 
@@ -106,7 +106,7 @@ func TestRenderScoped(t *testing.T) {
 
 // TestRenderScoped_IsRenderPlusOneMatcher pins, for EVERY scopeable query and
 // with and without a request-scoped selector, that the scoped string is
-// exactly Render's output with one `<label>=~"…"` (or `<label>="…"`) matcher
+// exactly Render's range read with one `<label>=~"…"` (or `<label>="…"`) matcher
 // appended as the last element inside the braces — so a family's fixed
 // selector can never drift between its unscoped and scoped renderings.
 func TestRenderScoped_IsRenderPlusOneMatcher(t *testing.T) {
@@ -118,7 +118,7 @@ func TestRenderScoped_IsRenderPlusOneMatcher(t *testing.T) {
 			t.Run(string(q), func(t *testing.T) {
 				got, ok := RenderScoped(q, time.Minute, LabelKeys{}, s, []string{"b", "a"})
 				require.True(t, ok)
-				base := Render(q, time.Minute, LabelKeys{}, s)
+				base := rangeRead(Render(q, time.Minute, LabelKeys{}, s))
 				want := strings.TrimSuffix(base, "}[1m])") + `,` + label + `=~"a|b"}[1m])`
 				if !strings.Contains(base, "{") {
 					// No fixed selector and no request matcher: Render emits no
@@ -139,7 +139,7 @@ func TestQueryDims_ScopedPodLegsUnchanged(t *testing.T) {
 	for _, q := range PodScopedQueries {
 		assert.Equal(t, dimsNamespaced, queryDims[q], string(q))
 		assert.Equal(t, `last_over_time(`+string(q)+`[1m])`,
-			Render(q, time.Minute, LabelKeys{}, Selector{}), "Render itself is untouched")
+			rangeRead(Render(q, time.Minute, LabelKeys{}, Selector{})))
 	}
 }
 

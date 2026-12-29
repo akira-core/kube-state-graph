@@ -147,7 +147,7 @@ func New(promURL string, metrics Metrics, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("prometheus client: %w", err)
 	}
-	return &Client{api: v1.NewAPI(c), metrics: metrics, base: base, backend: o.backend}, nil
+	return &Client{api: newOnePassAPI(c), metrics: metrics, base: base, backend: o.backend}, nil
 }
 
 // CloseIdleConnections releases the connection pool this client holds. It is

@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -348,9 +349,45 @@ func (s *nodeDetailSuite) TestRepeatedCallAddsNoStoreRequest() {
 	api := s.StartAPIServer(nil, WithNodeDetailQuerier(router))
 
 	first := s.get(api)
-	s.Require().EqualValues(12, requests.Load(), "one label query and eleven instant queries")
+	s.Require().EqualValues(13, requests.Load(), "one label query and twelve instant queries")
 	s.Equal(string(first), string(s.get(api)))
-	s.EqualValues(12, requests.Load())
+	s.EqualValues(13, requests.Load())
+}
+
+// The fixture has a cAdvisor gap, which the figures leave out by time when the
+// store lists the missing steps and by the series themselves when it does not.
+// Both give the same body.
+func (s *nodeDetailSuite) TestMissingStepsReadFails() {
+	container, err := url.Parse(s.VMURL())
+	s.Require().NoError(err)
+	forward := httputil.NewSingleHostReverseProxy(container)
+	var refused, bySeries atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		form, _ := url.ParseQuery(string(body))
+		switch query := form.Get("query"); {
+		case strings.Contains(query, "count_values("):
+			refused.Add(1)
+			http.Error(w, "refused", http.StatusUnprocessableEntity)
+			return
+		case strings.Contains(query, " offset "):
+			bySeries.Add(1)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		forward.ServeHTTP(w, r)
+	}))
+	s.T().Cleanup(proxy.Close)
+
+	router, _ := s.router()
+	want := s.get(s.StartAPIServer(nil, WithNodeDetailQuerier(router)))
+	without := s.routerOver(promql.NewBackend("vm", proxy.URL, promql.Families, nil, "", ""))
+	s.Equal(string(want), string(s.get(s.StartAPIServer(nil, WithNodeDetailQuerier(without)))))
+	s.EqualValues(1, refused.Load())
+	s.EqualValues(9, bySeries.Load())
 }
 
 // What happened after the last step before the window's end is in no figure.

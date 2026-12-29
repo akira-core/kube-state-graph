@@ -326,7 +326,9 @@ func TestBuildFromValues_PushesSelectorIntoTopologyQueries(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	assert.Equal(t, `last_over_time(kube_pod_info{az="zone-a",namespace="shop"}[1h])`, seen["kube_pod_info"])
+	assert.Equal(t,
+		`group by (cluster,az,env,namespace,pod,uid,node,pod_ip) (last_over_time(kube_pod_info{az="zone-a",namespace="shop"}[1h]))`,
+		seen["kube_pod_info"])
 	assert.Equal(t,
 		`rate(traces_service_graph_request_total{client!~"user|unknown",server!~"user"}[1h])`,
 		seen["traces_service_graph_request_total"])

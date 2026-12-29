@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -185,6 +186,7 @@ func (a *detailAssembly) attribute(n *NodeDetailNodeResource, of func(*NodeDetai
 }
 
 func (a *detailAssembly) pods() []NodeDetailPod {
+	throttled := a.throttled()
 	keys := slices.SortedFunc(maps.Keys(a.nodeDetailData.pods), func(x, y usagePodKey) int {
 		return cmp.Or(strings.Compare(x.namespace, y.namespace), strings.Compare(x.pod, y.pod))
 	})
@@ -205,12 +207,33 @@ func (a *detailAssembly) pods() []NodeDetailPod {
 			slices.Sort(pod.UIDs)
 			pod.HostNetwork = f.hostNetwork
 		}
-		if w := a.weight(detailCPUUnder, promql.SignalWeight); w != nil {
-			if v, ok := a.value(detailCPUUnder, promql.SignalThrottled, key); ok && finite(v) {
-				pod.CPU.ThrottledUnderPressure = atMostOne(new(v))
-			}
+		if v, ok := throttled[k]; ok && finite(v) {
+			pod.CPU.ThrottledUnderPressure = atMostOne(new(v))
 		}
 		out = append(out, pod)
+	}
+	return out
+}
+
+// throttled is each pod's highest share of stopped periods among its cgroups
+// with a limit, empty when the node's waiting weighs nothing. A cgroup without
+// periods while the node waited has no share.
+func (a *detailAssembly) throttled() map[usagePodKey]float64 {
+	out := map[usagePodKey]float64{}
+	if a.weight(detailCPUUnder, promql.SignalWeight) == nil {
+		return out
+	}
+	periods := a.signals[detailCPUUnder][promql.SignalPeriods]
+	for k, stopped := range a.signals[detailCPUUnder][promql.SignalThrottled] {
+		all, ok := periods[k]
+		share := stopped / all
+		if !ok || math.IsNaN(share) {
+			continue
+		}
+		pod := usagePodKey{k.namespace, k.pod}
+		if highest, seen := out[pod]; !seen || share > highest {
+			out[pod] = share
+		}
 	}
 	return out
 }

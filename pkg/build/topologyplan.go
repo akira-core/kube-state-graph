@@ -764,8 +764,9 @@ func tallySeries(legs []topologyLeg, plan topologyPlan, v *topologyVectors) map[
 	return raw
 }
 
-// largestLeg names the family that returned the most series in one read — the
-// one an upstream series limit will reject first. Ties break on the
+// largestLeg names the family that returned the most rows in one read. An
+// upstream series limit counts the series a query selects, which for a family
+// read as an aggregation (promql.readerLabels) is more than it returned. Ties break on the
 // lexically-smallest name, so the log line it feeds is deterministic.
 func largestLeg(counts map[string]int) (string, int) {
 	name, n := "", 0
