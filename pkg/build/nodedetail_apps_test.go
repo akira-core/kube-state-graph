@@ -507,3 +507,19 @@ func TestResolveNodeDetail_SameApplicationsAsTheBatchLookup(t *testing.T) {
 		assert.Equal(t, want, applications(detail), source)
 	}
 }
+
+// A Deployment with only a tracking-id gives its pod no Application under the
+// label source, and that is no failed read.
+func TestResolveNodeDetail_NoFallback(t *testing.T) {
+	u := detailApps()
+	require.NotEmpty(t, u.ksm[promql.QDeploymentAnnotations])
+	delete(u.ksm, promql.QDeploymentLabels)
+	got := resolveDetail(t, u)
+	want := labelledApps()
+	delete(want, "web-7d9-x")
+	assert.Equal(t, want, applications(got))
+	assert.Empty(t, got.FailedInputs)
+	for _, q := range annotationFamilies {
+		assert.Empty(t, u.controllers.QueriesFor(q), q)
+	}
+}

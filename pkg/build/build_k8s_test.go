@@ -375,13 +375,15 @@ func TestBuildK8s_PlanIsOutputPreserving(t *testing.T) {
 			return scope
 		}},
 	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			scope := tc.scope()
-			sel := promql.Selector{AZ: []string{"zone-a"}, Env: []string{"prod"}, Namespace: tc.namespaces}
-			requireK8sOutputPreserved(t, planEstate(), Options{}, sel, scope)
-		})
-	}
+	forEachSource(t, func(t *testing.T, source ApplicationSource) {
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				scope := tc.scope()
+				sel := promql.Selector{AZ: []string{"zone-a"}, Env: []string{"prod"}, Namespace: tc.namespaces}
+				requireK8sOutputPreserved(t, planEstate(), Options{ApplicationSource: source}, sel, scope)
+			})
+		}
+	})
 }
 
 // requireK8sOutputPreserved builds the Kubernetes graph for scope over fx by

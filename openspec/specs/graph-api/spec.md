@@ -113,15 +113,15 @@ The server SHALL derive the upstream evaluation window from the caller's `start`
 - **WHEN** no series of `cluster-beta` carries both a zone and an environment label
 - **THEN** every `cluster-beta` id, label and group is byte-identical to the body produced before cluster identities existed
 
-#### Scenario: Pod node payload includes pod_ip and host_ip when upstream emits them
+#### Scenario: Pod node payload carries its address on ipaddress
 
-- **WHEN** the response contains a pod node whose source `kube_pod_info` series carried `pod_ip` and `host_ip`
-- **THEN** `data.labels.pod_ip` equals the upstream `pod_ip` value and `data.labels.host_ip` equals the upstream `host_ip` value
+- **WHEN** the response contains a pod node whose source `kube_pod_info` series carried `pod_ip`
+- **THEN** `data.ipaddress` is `[<pod_ip>]` and neither `data.labels.pod_ip` nor `data.labels.host_ip` is present
 
 #### Scenario: K8s node payload
 
 - **WHEN** the response contains a Kubernetes-node node
-- **THEN** its `data.type` equals `"node"`, its `data.id` matches `<cluster>/<node-name>`, its `data.name` equals the node's metadata name, and `data.labels.external_ip` is present whenever the upstream metric provided one
+- **THEN** its `data.type` equals `"node"`, its `data.id` matches `<cluster>/<node-name>`, its `data.name` equals the node's metadata name, and its address is on `data.ipaddress` as "Node `ipaddress` attribute" defines, never in `data.labels`
 
 #### Scenario: PVC node payload
 
@@ -233,8 +233,7 @@ Each **node** SHALL be `{ data: { id, name, type, labels } }`, and its `data` MA
 - **WHEN** the node is a pod, K8s node, PVC or service
 - **THEN** `labels` includes at minimum a `cluster` entry carrying the cluster identity — the same value as the `id` prefix
 - **AND** pods, PVCs and services also include a `namespace` entry
-- **AND** pods include `node` (the cluster-scoped node ID, identity-prefixed), and include `pod_ip` and `host_ip` whenever the upstream `kube_pod_info` series carried them
-- **AND** K8s nodes include `external_ip` when the upstream provided one
+- **AND** pods include `node` (the cluster-scoped node ID, identity-prefixed) when the pod is scheduled
 
 #### Scenario: NetApp and external node labels
 
@@ -907,12 +906,13 @@ The server SHALL expose `GET /metrics` in Prometheus exposition format including
 
 - **WHEN** an upstream query succeeds
 - **THEN** `kube_state_graph_upstream_query_result_series`, a histogram labelled by `query` only, observes the number of series it returned — one observation per issued query, so a scoped read split into several chunks contributes one observation per chunk under the bare family name, and a query fanned out to several backends contributes one per backend
+- **AND** a query that aggregates its series contributes the number of rows it returned, not the number of series the upstream selected
 - **AND** a failed query contributes no observation
 
 #### Scenario: Result-series histogram buckets
 
 - **WHEN** the histogram is exposed
-- **THEN** its buckets are the powers of two from 1024 to 1048576, so an operator can read how close a leg sits to an upstream series limit (VictoriaMetrics' memory-derived `-search.maxUniqueTimeseries`) before that limit rejects the query
+- **THEN** its buckets are the powers of two from 1024 to 1048576, so an operator can read how close a leg sits to an upstream series limit (VictoriaMetrics' memory-derived `-search.maxUniqueTimeseries`) before that limit rejects the query; for a query that aggregates its series the reading is a lower bound, because the limit counts the series selected
 
 #### Scenario: Metrics exposition
 
@@ -1277,19 +1277,21 @@ Every `data` object for a `type="pod"`, `type="service"`, or `type="pvc"` node S
 #### Scenario: Application is the resolved ArgoCD Application name
 
 - **WHEN** a node carries `application`
-- **THEN** it is a `string`, the node's ArgoCD Application name as resolved by the `cluster-topology-source` capability: for a pod its controller's `app.kubernetes.io/instance` label, and where that gives nothing, or for a service or PVC, the `argocd.argoproj.io/tracking-id` annotation
-- **AND** wherever the annotation is the source, all three node types derive the value from the same `<app>:<group>/<kind>:<ns>/<name>` parse
+- **THEN** it is a `string`, the node's ArgoCD Application name as resolved by the `cluster-topology-source` capability from the selected source: under the label source (the default) the `app.kubernetes.io/instance` label, under the annotation source the `argocd.argoproj.io/tracking-id` annotation, read from a pod's controller, from a service itself, or from a PVC itself
+- **AND** no value comes from the source that is not selected
+- **AND** under the label source the label value is used verbatim, and under the annotation source all three node types derive the value from the same `<app>:<group>/<kind>:<ns>/<name>` parse
 
 #### Scenario: Pod application source order
 
 - **WHEN** a `type="pod"` node's Application is resolved
-- **THEN** it comes only from the pod's **controller**: first its label series (`kube_deployment_labels`, `kube_statefulset_labels`, `kube_cronjob_labels`) unless the configured source is `annotation`, then its annotation series (`kube_deployment_annotations`, `kube_statefulset_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations`, `kube_cronjob_annotations` — see "Pod ArgoCD Application attribute")
+- **THEN** it comes only from the pod's **controller**: under the label source from its label series (`kube_deployment_labels`, `kube_statefulset_labels`, `kube_daemonset_labels`, `kube_replicaset_labels`, `kube_job_labels`, `kube_cronjob_labels`), under the annotation source from its annotation series (`kube_deployment_annotations`, `kube_statefulset_annotations`, `kube_daemonset_annotations`, `kube_replicaset_annotations`, `kube_job_annotations`, `kube_cronjob_annotations` — see "Pod ArgoCD Application attribute")
+- **AND** the two sources have no order: the one not selected is never consulted
 - **AND** no other series is a source of a pod's Application, on any endpoint
 
 #### Scenario: Service and PVC application source
 
 - **WHEN** a `type="service"` / `type="pvc"` node's Application is resolved
-- **THEN** it comes from `kube_service_annotations` / `kube_persistentvolumeclaim_annotations` (see "Service and PVC ArgoCD Application resolution")
+- **THEN** it comes from `kube_service_labels` / `kube_persistentvolumeclaim_labels` under the label source, and from `kube_service_annotations` / `kube_persistentvolumeclaim_annotations` under the annotation source (see "Service and PVC ArgoCD Application resolution")
 
 #### Scenario: Application emitted only when resolved
 
@@ -1321,28 +1323,38 @@ Every `data` object for a `type="pod"`, `type="service"`, or `type="pvc"` node S
 
 #### Scenario: Pod node carries application when resolved
 
-- **WHEN** the response contains a pod node whose resolved controller is a Deployment carrying `annotation_argocd_argoproj_io_tracking_id` resolving to Application `checkout`
-- **THEN** the corresponding `type="pod"` node carries `data.application: "checkout"` and `data.labels` contains no `annotation_argocd_argoproj_io_tracking_id` / `argocd_tracking_id` / `application` key
+- **WHEN** the response contains a pod node whose resolved controller is a Deployment whose `kube_deployment_labels` series carries `label_app_kubernetes_io_instance="checkout"`
+- **THEN** the corresponding `type="pod"` node carries `data.application: "checkout"` and `data.labels` contains no `label_app_kubernetes_io_instance` / `annotation_argocd_argoproj_io_tracking_id` / `argocd_tracking_id` / `application` key
+
+#### Scenario: Pod node omits application when its controller has no instance label
+
+- **WHEN** under the label source the response contains a pod node whose resolved controller carries no instance label, with or without a `argocd.argoproj.io/tracking-id` annotation
+- **THEN** the corresponding `type="pod"` node's `data` object includes no `application` field
 
 #### Scenario: Pod node omits application when its controller has no annotation
 
-- **WHEN** the response contains a pod node whose resolved controller carries neither the instance label nor a `argocd.argoproj.io/tracking-id` annotation — including a pod whose own `kube_pod_owner` series carried a non-standard `argocd_tracking_id` label
+- **WHEN** under the annotation source the response contains a pod node whose resolved controller carries no `argocd.argoproj.io/tracking-id` annotation — including a pod whose own `kube_pod_owner` series carried a non-standard `argocd_tracking_id` label
 - **THEN** the corresponding `type="pod"` node's `data` object includes no `application` field, and the pod nests under its `controller` group with no `application` group between it and its namespace
 
 #### Scenario: Service node carries application when resolved
 
-- **WHEN** the response contains a service node whose `kube_service_annotations` series carried `annotation_argocd_argoproj_io_tracking_id` resolving to Application `checkout`
-- **THEN** the corresponding `type="service"` node carries `data.application: "checkout"` and `data.labels` contains no `annotation_argocd_argoproj_io_tracking_id` / `application` key
+- **WHEN** the response contains a service node whose `kube_service_labels` series carried `label_app_kubernetes_io_instance="checkout"`
+- **THEN** the corresponding `type="service"` node carries `data.application: "checkout"` and `data.labels` contains no `label_app_kubernetes_io_instance` / `annotation_argocd_argoproj_io_tracking_id` / `application` key
 
 #### Scenario: PVC node carries application when resolved
 
-- **WHEN** the response contains a PVC node whose `kube_persistentvolumeclaim_annotations` series carried `annotation_argocd_argoproj_io_tracking_id` resolving to Application `mongo`
-- **THEN** the corresponding `type="pvc"` node carries `data.application: "mongo"` and `data.labels` contains no `annotation_argocd_argoproj_io_tracking_id` / `application` key
+- **WHEN** the response contains a PVC node whose `kube_persistentvolumeclaim_labels` series carried `label_app_kubernetes_io_instance="mongo"`
+- **THEN** the corresponding `type="pvc"` node carries `data.application: "mongo"` and `data.labels` contains no `label_app_kubernetes_io_instance` / `annotation_argocd_argoproj_io_tracking_id` / `application` key
+
+#### Scenario: Nodes carry application under the annotation source
+
+- **WHEN** under the annotation source a pod's Deployment, a service and a PVC carry `annotation_argocd_argoproj_io_tracking_id` values resolving to Application `checkout`, and instance labels with another value
+- **THEN** the `type="pod"`, `type="service"` and `type="pvc"` nodes each carry `data.application: "checkout"` and the same `data.labels` as under the label source
 
 #### Scenario: PVC node carries inherited application from a mounting pod
 
-- **WHEN** the response contains a PVC node that has no own `annotation_argocd_argoproj_io_tracking_id` annotation but is mounted (via a `pod-mounts-pvc` edge) by a pod whose controller resolves ArgoCD Application `checkout` (see cluster-topology-source "PVC ArgoCD Application inheritance from mounting pod")
-- **THEN** the corresponding `type="pvc"` node carries `data.application: "checkout"` — indistinguishable from an annotation-sourced value — `data.labels` contains no `application` / tracking-id key, and the PVC nests under the `<cluster>/namespace/<ns>/application/checkout` compound group
+- **WHEN** the response contains a PVC node that has no Application of its own in the selected source but is mounted (via a `pod-mounts-pvc` edge) by a pod whose controller resolves ArgoCD Application `checkout` (see cluster-topology-source "PVC ArgoCD Application inheritance from mounting pod")
+- **THEN** the corresponding `type="pvc"` node carries `data.application: "checkout"` — indistinguishable from a value of the PVC's own — `data.labels` contains no `application`, instance-label or tracking-id key, and the PVC nests under the `<cluster>/namespace/<ns>/application/checkout` compound group
 
 #### Scenario: Pod node carries containers when resolved
 

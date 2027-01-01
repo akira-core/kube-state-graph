@@ -144,14 +144,18 @@ func TestGuard_RetriesRejectedQuery(t *testing.T) {
 					if !cached {
 						opts = append(opts, WithQueryCache(0, 0))
 					}
-					v, err := Guard(store, opts...).Instant(t.Context(), string(QPodInfo), "q", ts0)
+					v, err := Guard(&observingBackend{inner: store, m: m}, opts...).Instant(t.Context(), string(QPodInfo), "q", ts0)
+					failures := int(tc.calls)
 					if tc.wantErr != nil {
 						require.ErrorIs(t, err, tc.wantErr)
 					} else {
 						require.NoError(t, err)
 						assert.Len(t, v, 1)
+						failures--
 					}
 					assert.Equal(t, tc.calls, store.calls.Load())
+					assert.Equal(t, int(tc.calls), m.durations, "every attempt is observed")
+					assert.Equal(t, failures, m.failures)
 					assert.Equal(t, tc.retries, m.retries[""])
 				})
 			})

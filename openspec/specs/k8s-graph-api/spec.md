@@ -164,21 +164,27 @@ The body SHALL carry only real nodes of type `pod`, `node` and `pvc`, edges of t
 
 ### Requirement: Kubernetes attributes and grouping match the storage graph
 
-Each drawn pod, node and claim SHALL carry the `data` attributes it carries in `GET /v1/storage-graph` for the same root, and the body SHALL include the same compound groups for them. `data.containers`, `data.qos` and the PVC labels `aggr` and `svm` SHALL be absent.
+Each drawn pod, node and claim SHALL carry the `data` attributes it carries in `GET /v1/storage-graph` for the same root, and the body SHALL include the same compound groups for them. `data.containers`, `data.qos` and the PVC labels `aggr` and `svm` SHALL be absent. A `data.application` SHALL come from the selected source alone, as "The selected source alone decides a controller's Application" and "Service and PVC ArgoCD Application resolution" of the `cluster-topology-source` capability state.
 
 #### Scenario: Pod Application from its controller
 
-- **WHEN** a drawn pod's Deployment carries an ArgoCD tracking-id `shop:apps/Deployment:shop/orders`
+- **WHEN** a drawn pod's Deployment carries the instance label `shop`, or under the annotation source the tracking-id `shop:apps/Deployment:shop/orders`
 - **THEN** the pod carries `data.owner` `{kind: "Deployment", name: "orders"}` and `data.application` `"shop"`, and its `data.parent` is the `controller` group under the `shop` `application` group under its `namespace` group
+
+#### Scenario: The other source is neither read nor used
+
+- **WHEN** under the label source a drawn pod's Deployment carries a tracking-id and no instance label
+- **THEN** the build issues no `kube_*_annotations` query and the pod carries no `data.application`
+- **AND** under the annotation source the build issues no `kube_*_labels` query for an Application
 
 #### Scenario: Job pod resolves through its CronJob
 
-- **WHEN** a drawn pod's Job carries no tracking-id and the Job's controlling CronJob does
+- **WHEN** a drawn pod's Job carries no Application in the selected source and the Job's controlling CronJob does
 - **THEN** the pod's `data.application` is the CronJob's Application and its `data.owner` names the Job
 
 #### Scenario: Claim inherits from every mounter, drawn or not
 
-- **WHEN** a drawn claim carries no tracking-id, its drawn mounter resolves Application `shop`, and an undrawn mounter on another node resolves `billing`
+- **WHEN** a drawn claim carries no Application of its own in the selected source, its drawn mounter resolves Application `shop`, and an undrawn mounter on another node resolves `billing`
 - **THEN** the claim carries `data.application` `"billing"` — the lexically-smallest over all its mounters — exactly as `/v1/graph` and `/v1/storage-graph` resolve it
 
 #### Scenario: Node and claim attributes
@@ -242,7 +248,7 @@ A read of known pods or claims SHALL be issued one query per chunk, carrying the
 #### Scenario: Claims are grouped the same way
 
 - **WHEN** the build tracks `shop/data` and `platform/queue`
-- **THEN** the claim-info, claim-annotation, kubelet and mounter-completion reads are each one query restricted to `namespace=~"platform|shop"` and `persistentvolumeclaim=~"data|queue"`, and a returned `shop/queue` or `platform/data` row is discarded
+- **THEN** the claim-info, claim Application (`kube_persistentvolumeclaim_labels`, or `kube_persistentvolumeclaim_annotations` under the annotation source), kubelet and mounter-completion reads are each one query restricted to `namespace=~"platform|shop"` and `persistentvolumeclaim=~"data|queue"`, and a returned `shop/queue` or `platform/data` row is discarded
 
 #### Scenario: A large pair set is chunked
 
@@ -307,44 +313,49 @@ Each read SHALL be issued once the reads its restriction depends on have returne
 #### Scenario: A name is read once per family
 
 - **WHEN** a co-mounter is owned by the same StatefulSet as a root-node pod
-- **THEN** no second `kube_statefulset_annotations` query names that StatefulSet
+- **THEN** no second `kube_statefulset_labels` query (`kube_statefulset_annotations` under the annotation source) names that StatefulSet
 
 ### Requirement: The controller second stage is read ahead of the first
 
-The Deployment and CronJob label and annotation families SHALL be issued with the first stage, restricted to the direct Deployment / CronJob owner names plus each first-stage ReplicaSet / Job name without its final `-` segment. Once the first stage returns, every name it resolves that the early read did not cover SHALL be read. A row of the early read on no loaded pod's owner chain SHALL leave the body unchanged.
+The Deployment and CronJob Application families of the selected source SHALL be issued with the first stage, restricted to the direct Deployment / CronJob owner names plus each first-stage ReplicaSet / Job name without its final `-` segment. Once the first stage returns, every name it resolves that the early read did not cover SHALL be read. A row of the early read on no loaded pod's owner chain SHALL leave the body unchanged.
 
 #### Scenario: A Deployment is read with its ReplicaSet
 
 - **WHEN** a loaded pod is owned by ReplicaSet `orders-7c9f8d`, which Deployment `orders` owns
-- **THEN** `kube_replicaset_owner` restricted to `replicaset="orders-7c9f8d"` , and `kube_deployment_labels` and `kube_deployment_annotations` restricted to `deployment="orders"`, are issued in the same round, and no further query of either Deployment family is issued
+- **THEN** `kube_replicaset_owner` restricted to `replicaset="orders-7c9f8d"` , and `kube_deployment_labels` (`kube_deployment_annotations` under the annotation source) restricted to `deployment="orders"`, are issued in the same round, and no further query of the Deployment family is issued
 
 #### Scenario: A CronJob is read with its Job
 
 - **WHEN** a loaded pod is owned by Job `nightly-29318400`, which CronJob `nightly` controls
-- **THEN** `kube_job_owner` restricted to `job_name="nightly-29318400"` , and `kube_cronjob_labels` and `kube_cronjob_annotations` restricted to `cronjob="nightly"`, are issued in the same round
+- **THEN** `kube_job_owner` restricted to `job_name="nightly-29318400"` , and `kube_cronjob_labels` (`kube_cronjob_annotations` under the annotation source) restricted to `cronjob="nightly"`, are issued in the same round
 
 #### Scenario: A name outside the convention is read afterwards
 
-- **WHEN** a loaded pod is owned by Job `manual-run`, created by hand from CronJob `nightly` and carrying no tracking-id of its own
-- **THEN** the early read names `cronjob="manual"`, `kube_cronjob_labels` and `kube_cronjob_annotations` are read for `nightly` once `kube_job_owner` returns, and the pod's `data.application` is `nightly`'s Application
+- **WHEN** a loaded pod is owned by Job `manual-run`, created by hand from CronJob `nightly` and carrying no Application of its own in the selected source
+- **THEN** the early read names `cronjob="manual"`, `kube_cronjob_labels` (`kube_cronjob_annotations` under the annotation source) is read for `nightly` once `kube_job_owner` returns, and the pod's `data.application` is `nightly`'s Application
 
 #### Scenario: A wrong early name leaves the body unchanged
 
-- **WHEN** a loaded pod is owned by ReplicaSet `api-5d4f` that no Deployment owns, and a Deployment `api` carrying a tracking-id exists in the same namespace
-- **THEN** the early read may return `api`'s label or annotation row, the pod's `data.owner` stays `{kind: "ReplicaSet", name: "api-5d4f"}`, and the body is byte-identical to the body an unrestricted read produces
+- **WHEN** a loaded pod is owned by ReplicaSet `api-5d4f` that no Deployment owns, and a Deployment `api` carrying an Application in the selected source exists in the same namespace
+- **THEN** the early read may return `api`'s row, the pod's `data.owner` stays `{kind: "ReplicaSet", name: "api-5d4f"}`, and the body is byte-identical to the body an unrestricted read produces
 
 ### Requirement: Fails closed on any upstream error except ALERTS
 
-A `/v1/k8s-graph` build SHALL fail when any upstream query it issues returns an error — any chunk, wave or backend, kubelet and controller-annotation families included — with 502 and the message `upstream query failed: <family>`. An `ALERTS` error SHALL degrade to an alert-less body. A cancelled caller or an expired build deadline SHALL NOT be degraded, whichever query is in flight: the request returns 499 or 504. An empty vector SHALL NOT fail the build.
+A `/v1/k8s-graph` build SHALL fail when any upstream query it issues returns an error — any chunk, wave or backend, kubelet, controller and claim Application families included — with 502 and the message `upstream query failed: <family>`. An `ALERTS` error SHALL degrade to an alert-less body. A cancelled caller or an expired build deadline SHALL NOT be degraded, whichever query is in flight: the request returns 499 or 504. An empty vector SHALL NOT fail the build.
 
 #### Scenario: Kubelet store error
 
 - **WHEN** the `kubelet_volume_stats_used_bytes` query returns an upstream error
 - **THEN** the request returns 502 with message `upstream query failed: kubelet_volume_stats_used_bytes`
 
+#### Scenario: Label family error
+
+- **WHEN** under the label source a `kube_replicaset_labels` chunk returns an upstream error
+- **THEN** the request returns 502 naming that family
+
 #### Scenario: Annotation family error
 
-- **WHEN** a `kube_replicaset_annotations` chunk returns an upstream error
+- **WHEN** under the annotation source a `kube_replicaset_annotations` chunk returns an upstream error
 - **THEN** the request returns 502 naming that family
 
 #### Scenario: ALERTS error

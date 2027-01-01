@@ -549,7 +549,7 @@ Upstream observations for this query SHALL be recorded under fixed query names: 
 #### Scenario: Fixed names with the Application opt-in
 
 - **WHEN** a node pod usage request with the Application opt-in on completes
-- **THEN** the added observations are recorded only under `kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner`, the three controller-label and the six controller-annotation query names
+- **THEN** the added observations are recorded only under `kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner` and the query names of the six controller families of the selected source
 
 #### Scenario: Fixed names with the pressure opt-in
 
@@ -588,16 +588,21 @@ A request SHALL be able to ask for each pod's ArgoCD Application. With this opt-
 
 ### Requirement: Pod Applications resolve through the batch lookup
 
-With the opt-in on, each pod listed by discovery SHALL carry the Application the batch pod Application lookup's resolution rules give for it, without that lookup's request-size bounds. The rules are evaluated for the request's cluster, `az`, `env` and label keys, at the range's end, over the window `(end - start) + lookback`. A pod that resolves no Application SHALL carry an empty one.
+With the opt-in on, each pod listed by discovery SHALL carry the Application the batch pod Application lookup's resolution rules give for it, without that lookup's request-size bounds. The rules are evaluated for the request's cluster, `az`, `env`, label keys and selected source, at the range's end, over the window `(end - start) + lookback`. A pod that resolves no Application SHALL carry an empty one.
 
 #### Scenario: Deployment-managed pod on the node
 
-- **WHEN** the opt-in is on and discovered pod `shop/web-abc` is owned through ReplicaSet `web-7d9` by Deployment `web` carrying tracking-id `shop-app:apps/Deployment:shop/web`
+- **WHEN** the opt-in is on and discovered pod `shop/web-abc` is owned through ReplicaSet `web-7d9` by Deployment `web` carrying instance label `shop-app`
 - **THEN** the result's `shop/web-abc` carries Application `shop-app`
+
+#### Scenario: Deployment-managed pod under the annotation source
+
+- **WHEN** the opt-in is on, the annotation source is selected, and Deployment `web` carries tracking-id `store:apps/Deployment:shop/web` and instance label `shop-app`
+- **THEN** its pods carry Application `store`
 
 #### Scenario: Pod that left before the end
 
-- **WHEN** the opt-in is on and Job pod `shop/job-1` ran on the node only in the first half of the range, with its owner and Job tracking-id series ending there
+- **WHEN** the opt-in is on and Job pod `shop/job-1` ran on the node only in the first half of the range, with its owner series and its Job's series of the selected source ending there
 - **THEN** the result's `shop/job-1` carries the Job's Application
 
 #### Scenario: Ownerless pod
@@ -670,9 +675,15 @@ With the opt-in on, the configured `az` and `env` label keys SHALL also be disti
 
 When an Application query fails upstream, the request SHALL still succeed, marked degraded, unless an earlier outcome applies. Every pod's Application SHALL then be empty, never partially filled, and one Warn SHALL name the failed query. Any other Application failure SHALL fail the request. An Application failure SHALL NOT cancel the usage queries; a usage query failure SHALL fail the request and cancel the Application reads.
 
+#### Scenario: Job label read fails
+
+- **WHEN** the opt-in is on, the `kube_job_labels` read fails, and every other query succeeds
+- **THEN** the request succeeds with every usage series populated, every Application empty and the result marked degraded
+- **AND** no pod carries its CronJob's Application in place of its Job's
+
 #### Scenario: Job annotation read fails
 
-- **WHEN** the opt-in is on, the `kube_job_annotations` read fails, and every other query succeeds
+- **WHEN** the opt-in is on, the annotation source is selected, the `kube_job_annotations` read fails, and every other query succeeds
 - **THEN** the request succeeds with every usage series populated, every Application empty and the result marked degraded
 - **AND** no pod carries its CronJob's Application in place of its Job's
 
@@ -711,7 +722,7 @@ Pods' Applications SHALL be a pure function of the upstream data and the request
 
 #### Scenario: Shuffled owner rows
 
-- **WHEN** the same owner and annotation rows are returned in a different order
+- **WHEN** the same owner rows and the same rows of the selected source are returned in a different order
 - **THEN** every pod carries the same Application
 
 ### Requirement: Pressure data is opt-in
