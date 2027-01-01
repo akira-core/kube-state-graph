@@ -67,7 +67,7 @@ curl -H 'X-API-Key: my-secret-key' \
 |---|---|---|
 | `cluster` | 上游 **與** projection | 可重複。`unknown` 代表未帶 `cluster` label 的系列。 |
 | `namespace` | 上游 **與** projection | 可重複。收斂 pod／claim／Service／EndpointSlice 系列；node 與 NetApp aggregate 則**靠參照**跟著收斂。 |
-| `az` | 上游 | 可重複。比對 `--az-label`（預設 `az`），套用於所有拓樸查詢。 |
+| `az` | 上游 | 可重複。比對 `--az-label`（預設 `az`），套用於 NetApp Harvest 以外的所有拓樸查詢；Harvest 查詢只依 `az` routing。 |
 | `env` | 上游 | 可重複。比對 `--env-label`（預設 `env`）。 |
 | `prune` | projection | `true`（預設）只保留位於 connectivity edge 上的工作負載；`false` 回傳完整清單：所有已載入 pod 及其 node／PVC／NetApp 鏈，且在未帶 `cluster`／`namespace` 時連未被參照的基礎設施也一併列出。 |
 
@@ -129,7 +129,7 @@ curl "http://localhost:8080/v1/node-detail?cluster=c1&az=zone-a&env=prod&node=wo
 
 完整營運者目錄（全部 **55** 條系列、PromQL 包裝、固定 selector、query 失敗 vs 空向量、每次請求的 fan-out）見 [`docs/upstream-metrics.md`](docs/upstream-metrics.md)（英文）。
 
-摘要：一次 `/v1/graph` 會平行發出 **37** 條拓樸查詢（19 條 kube-state-metrics 遇 query 錯誤會失敗整次建圖；3 條為 log-and-continue——所選 Application 來源中基數隨歷史累積的 ReplicaSet 與 Job 兩族，以及基數隨容器、image 變體與 pod 汰換倍增的 `kube_pod_container_info`；12 條 Harvest、2 條 kubelet 與 `ALERTS` 為 log-and-continue；`--application-source` 選哪一個，條數都相同，另一個來源的系列族不會查詢），再發 **3** 條 service-graph 查詢（帶過濾且未載入任何 pod／service 時整組跳過），`up{}` 只在未過濾且拓樸為空時探測。**沒有 metric-name prefix**，一律用裸名查詢。Query 結果依 backend store 快取一小段 TTL（見上文）；built graph 不快取。`/v1/storage-graph` 讀得更少：不發 `kube_pod_container_info` 與四條 Service／EndpointSlice 查詢（body 不帶 `data.containers`、也沒有 service 節點），並改依參照讀 pod、Kubernetes node 與 controller：`kube_pod_info`／`kube_pod_owner` 只讀 claim binding、`pod=` root，或（請求以 `application=<argo-app>` 為 root 時）該 Application 的 recovery 讀回的 pod——即使這些 pod 沒有掛載任何 claim 也會載入。`application=` 是 workload 側 root：路徑上的 pod 或 claim 帶有該 Application 就保留，而且會抑制 pod-only 的 namespace 推導。其餘依參照讀取不變：四條 `kube_node_*` 只讀這些 pod 排程所在的節點或 `node=` root 點名的節點；兩條 controller-owner 與所選 Application 來源的六條 controller 系列族只讀這些 pod 解析出的 owner 名稱。以 `ontap_cluster=`、`aggr=` 或 `svm=` 為 root 的請求改走 **volume hub**：claim 系列改從被指名元件的 `volume_labels` rows 反查（FlexVol 名稱內嵌的 `pvc_<uid>` 即 PV `pvc-<uid>`）。claim 查詢帶請求的 `az`／`env` matcher；Harvest 依 `az` routing、不帶 matcher。查詢不會送到其他 zone 的 store，因此跨 zone 共用的 filer 只畫出所請求 zone 的 claim。靜態佈建的 PV 無法從 storage root 找到，詳見 [`docs/netapp-harvest-preconditions.md`](docs/netapp-harvest-preconditions.md)。
+摘要：一次 `/v1/graph` 會平行發出 **37** 條拓樸查詢（19 條 kube-state-metrics 遇 query 錯誤會失敗整次建圖；3 條為 log-and-continue——所選 Application 來源中基數隨歷史累積的 ReplicaSet 與 Job 兩族，以及基數隨容器、image 變體與 pod 汰換倍增的 `kube_pod_container_info`；12 條 Harvest、2 條 kubelet 與 `ALERTS` 為 log-and-continue；`--application-source` 選哪一個，條數都相同，另一個來源的系列族不會查詢），另發 **3** 條 service-graph 查詢（未過濾時與拓樸查詢同時發出；帶過濾時在拓樸之後才發，且未載入任何 pod／service 時整組跳過），`count(up)` 只在未過濾且拓樸為空時探測。**沒有 metric-name prefix**，一律用裸名查詢。Query 結果依 backend store 快取一小段 TTL（見上文）；built graph 不快取。`/v1/storage-graph` 讀得更少：不發 `kube_pod_container_info` 與四條 Service／EndpointSlice 查詢（body 不帶 `data.containers`、也沒有 service 節點），並改依參照讀 pod、Kubernetes node 與 controller：`kube_pod_info`／`kube_pod_owner` 只讀 claim binding、`pod=` root，或（請求以 `application=<argo-app>` 為 root 時）該 Application 的 recovery 讀回的 pod——即使這些 pod 沒有掛載任何 claim 也會載入；`node=` root 另讀該節點上所有 pod 的 `kube_pod_info`。`application=` 是 workload 側 root：路徑上的 pod 或 claim 帶有該 Application 就保留。其餘依參照讀取不變：四條 `kube_node_*` 只讀這些 pod 排程所在的節點或 `node=` root 點名的節點；兩條 controller-owner 與所選 Application 來源的六條 controller 系列族只讀這些 pod 解析出的 owner 名稱。以 `ontap_cluster=`、`ontap_node=`、`aggr=` 或 `svm=` 為 root 的請求改走 **volume hub**：claim 系列改從被指名元件的 `volume_labels` rows 反查（FlexVol 名稱內嵌的 `pvc_<uid>` 即 PV `pvc-<uid>`）。claim 查詢帶請求的 `az`／`env` matcher；Harvest 依 `az` routing、不帶 matcher。查詢不會送到其他 zone 的 store，因此跨 zone 共用的 filer 只畫出所請求 zone 的 claim。靜態佈建的 PV 無法從 storage root 找到，詳見 [`docs/netapp-harvest-preconditions.md`](docs/netapp-harvest-preconditions.md)。
 
 K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫入的 `cluster` 標籤。Harvest 的 `cluster` 是 **ONTAP** 叢集，不用來當 `?cluster=`。
 
@@ -166,7 +166,7 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 
 | 指標 | 用途 | 會讀的標籤 | 必填？ |
 |---|---|---|---|
-| `volume_labels` | **Hop A — 整個儲存拓樸。** PVC→aggregate join（由 PV 名推導出的 token 比對 `volume`）、`netapp-aggr`／`netapp-node` 實體、PVC `svm` 標籤。info series：只讀 labels、丟棄 sample 值。不帶任何 request matcher；唯一例外是以 `ontap_cluster=`／`aggr=`／`svm=` 為 root 的 `/v1/storage-graph`，會改為只讀被指名的元件（`svm=` 另把該 SVM 碰到的每個 aggregate 整個重讀一次，以維持 owner vote），並由這些 rows 反查 claim | `cluster`（ONTAP 叢集）、`node`、`aggr`、`svm`、`volume` | 選填（缺則無 NetApp 節點／邊／`svm`，且完全不發出 QoS 查詢） |
+| `volume_labels` | **Hop A — 整個儲存拓樸。** PVC→aggregate join（由 PV 名推導出的 token 比對 `volume`）、`netapp-aggr`／`netapp-node` 實體、PVC `svm` 標籤。info series：只讀 labels、丟棄 sample 值。不帶任何 request matcher；`/v1/graph` 整族讀取。以 `ontap_cluster=`／`ontap_node=`／`aggr=`／`svm=` 為 root 的 `/v1/storage-graph` 會先只讀被指名的元件（`ontap_node=` 與 `svm=` 另把它們碰到的每個 aggregate 整個重讀一次，以維持 owner vote），並由這些 rows 反查 claim；其他 root 只讀所載入 claim 的 volume（另把這些 volume 所在的每個 aggregate 整個重讀一次） | `cluster`（ONTAP 叢集）、`node`、`aggr`、`svm`、`volume` | 選填（缺則無 NetApp 節點／邊／`svm`，且完全不發出 QoS 查詢） |
 | `qos_read_ops`／`qos_write_ops`／`qos_read_latency`／`qos_write_latency`／`qos_read_data`／`qos_write_data` | **Hop B — I/O**，掛在 `pvc-to-netapp-aggr`（`read_ops`、`write_ops`、`read_latency_us`、`write_latency_us`、`read_bytes_per_sec`、`write_bytes_per_sec`）。**原樣讀取**——Harvest 已把 ONTAP counter 解成 ops/s、平均 µs、bytes/s；絕不包 `rate()`。**收斂**到 hop A 對到的 FlexVol 名稱，除此之外不帶任何 matcher。LUN workload 帶著所屬 FlexVol 的 `volume`，會被抓下來（SAN backend 上它是唯一帶有 QoS policy 的 series），再由 reader 在加總前丟棄，因此不會被疊加上去 | `cluster`、`svm`、`policy_group`、`lun`、`volume` | 選填（缺則邊仍在、沒有 `metrics`） |
 | `qos_policy_fixed_max_throughput_iops`／`qos_policy_fixed_max_throughput_mbps` | **Hop C — 宣告上限** `max_iops`／`max_bytes_per_sec`，join 鍵為 `(cluster, svm, policy_group)` 三元組——cluster 與 svm 來自 hop A，policy group 來自 hop B。鍵不完整或查無對應即忽略，絕不退回同 SVM 其他 policy group 的數值。`mbps` 是唯一換算值（× 1048576 → bytes/s），與 `read_bytes_per_sec` 同單位 | `cluster`、`svm`、`name`（或 `policy_group`） | 選填（缺則無上限欄位；永不為 `0`） |
 | `aggr_new_status` | Aggregate `data.health`（sample 為 `1` 則 `online`，否則 `degraded`；無 series 則省略） | `cluster`、`node`、`aggr` | 選填 |
@@ -177,9 +177,9 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 | `node_total_ops`／`node_total_latency`／`node_total_data` | Controller `data.perf.total_ops`、`total_latency_us`、`total_bytes_per_sec` | `cluster`、`node` | 選填（缺則省略該欄位） |
 | `kubelet_volume_stats_used_bytes`／`kubelet_volume_stats_capacity_bytes` | PVC `data.usage` `{used_bytes, capacity_bytes}` | `cluster`、`namespace`、`persistentvolumeclaim` | 選填 |
 
-上述標籤全部是 **stock Harvest 輸出**——不需要、也不會讀取任何 relabel 規則。ONTAP volume 名稱不允許 `-`，因此接往 Kubernetes 的橋樑由 backend 自行搭建：把 PVC 綁定的 PV 名改寫成 match token（預設把 `-` 換成 `_`），再與 `volume` 比對（預設以 suffix 比對，因此不必宣告 provisioner 的 `storagePrefix`）。兩者皆可設定。見 `docs/netapp-harvest-preconditions.md`。
+上述標籤全部是 **stock Harvest 輸出**——不需要、也不會讀取任何 relabel 規則。ONTAP volume 名稱不允許 `-`，因此接往 Kubernetes 的橋樑由 backend 自行搭建：把 PVC 綁定的 PV 名改寫成 match token（預設把 `-` 換成 `_`），再與 `volume` 比對（一律以 suffix 比對，因此不必宣告 provisioner 的 `storagePrefix`）。只有改寫規則可設定（`--netapp-volume-key-rewrite`）。見 `docs/netapp-harvest-preconditions.md`。
 
-各拓樸／Harvest／kubelet 指標以 `last_over_time(<metric>[<window>]) @ <end>` 包裝，反映請求視窗 `[start, end]` 內最後觀測值——惟 `kube_pod_container_info` 改用 `tlast_over_time(...)`，使每條 per-image series 帶其最後 sample 時間戳，供解析器挑出每容器最新的 image（近期視窗準確；若視窗遠離實際時鐘，VictoriaMetrics 每容器只回傳一個 image 變體，遠期視窗因此呈現它回傳的那一個）。`/v1/graph` 讀取最大的幾個 kube-state-metrics 指標時，會以 `group by`（或 `max by`）只取上表所列的標籤，VictoriaMetrics 因此不會送出其他標籤（見 `docs/upstream-metrics.md` 的「Wrappers」）。
+各拓樸／Harvest／kubelet 指標以 `last_over_time(<metric>[<window>]) @ <end>` 包裝，反映請求視窗 `[start, end]` 內最後觀測值——惟 `/v1/storage-graph?io_rollup=max`／`avg` 的六條 `qos_*` 改用 `max_over_time`／`avg_over_time`，`kube_pod_container_info` 改用 `tlast_over_time(...)`，使每條 per-image series 帶其最後 sample 時間戳，供解析器挑出每容器最新的 image（近期視窗準確；若視窗遠離實際時鐘，VictoriaMetrics 每容器只回傳一個 image 變體，遠期視窗因此呈現它回傳的那一個）。`/v1/graph` 讀取最大的幾個 kube-state-metrics 指標時，會以 `group by`（或 `max by`）只取上表所列的標籤，VictoriaMetrics 因此不會送出其他標籤（見 `docs/upstream-metrics.md` 的「Wrappers」）。
 
 ### Service graph 指標 — 由 [Tempo](https://grafana.com/docs/tempo/latest/metrics-generator/service_graphs/) 或相容產生器產出
 
@@ -194,7 +194,7 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 
 #### 邊上的 RED 指標（`data.metrics`）
 
-邊**若且唯若**同時符合下列條件才會帶具型別的 `data.metrics` 物件：它由 trace 推導（至少由一條 `traces_service_graph_request_total` series 產生），**且**兩端都解析為 `type="pod"` 節點（真實或 synthesised）或 `type="service"` 節點。端點**如何**被識別並不重要——pod UID、`://` 連線字串、對到 Service `ClusterIP` 或直接對到 Pod IP 的 `server="unknown"` peer 位址，以及 Istio route-engine 解析，皆符合——因此 `pod-calls-pod` 與 `pod-calls-service` 邊都可被量測。
+邊**只有**同時符合下列條件時，才會在具型別的 `data.metrics` 物件中帶 RED 欄位：它由 trace 推導（至少由一條 `traces_service_graph_request_total` series 產生），**且**兩端都解析為 `type="pod"` 節點（真實或 synthesised）或 `type="service"` 節點。端點**如何**被識別並不重要——pod UID、`://` 連線字串、對到 Service `ClusterIP` 或直接對到 Pod IP 的 `server="unknown"` peer 位址，以及 Istio route-engine 解析，皆符合——因此 `pod-calls-pod` 與 `pod-calls-service` 邊都可被量測。
 
 完全沒有 `metrics` key 的情況：
 
@@ -210,7 +210,7 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 | `rate` | RED 族：視窗內每秒請求數（恆 > 0）。因 `data.metrics` 是 union，schema 上為選填 |
 | `error_rate` | RED：失敗比例，範圍 `[0, 1]`。failure counter 無法讀取時**不存在**；讀得到且回報無失敗時為 **`0`**——兩者不可混為一談 |
 | `p90_server_ms` | RED：**server 端觀測**的第 90 百分位時長，單位毫秒 |
-| `read_ops` / `write_ops` | I/O 族（僅 `pvc-to-netapp-aggr`）：Harvest ops/s，原樣 |
+| `read_ops` / `write_ops` | I/O 族（`pvc-to-netapp-aggr`，以及 `/v1/storage-graph` 的 `storage-flow`）：Harvest ops/s，原樣 |
 | `read_latency_us` / `write_latency_us` | I/O 族：Harvest 平均延遲，單位微秒，原樣 |
 | `read_bytes_per_sec` / `write_bytes_per_sec` | I/O 族：Harvest 吞吐量，單位 bytes/秒，原樣 |
 | `max_iops` / `max_bytes_per_sec` | I/O 族：同一條邊上宣告的 QoS 上限。`max_bytes_per_sec` 為 `qos_policy_fixed_max_throughput_mbps × 1048576`。兩者都不會在沒有量測值時出現；缺席代表「沒有宣告上限」，絕不是 `0` |
@@ -221,15 +221,15 @@ K8s 形狀的系列預期帶有由 `vmagent`／Prometheus `external_labels` 寫�
 
 **Query 成本**。histogram 以原樣讀取（`rate(..._bucket{...}[w])`，不做 `sum by`），因此約有 `edge 基數 × bucket 數` 條 series 過線。這是刻意的：當端點可能來自 peer 位址或連線字串時，沒有任何低基數 label 子集能辨識一條邊，而 group-by 會悄悄把不相干邊的延遲分布合併。此指標為選填——store 拒絕該 query 時，行為與缺漏完全相同（無 `p90_server_ms`，建圖不失敗）。
 
-`servicegraph` connector 產生的**虛擬節點**——`client="user"`（未被 instrument 的呼叫端）與 `unknown`（無法解析的對端）——會在 query 層排除（`client!~"user|unknown",server!~"user"`），通常不會出現為任何節點或邊。比對為精確且大小寫敏感，因此 host 只是「包含」`user` 的 `://` 連線字串不受影響。**Server 端收窄為 `server!~"user"`**，因此 `server="unknown"` 的 series 仍會到達 reader：當其 client 端解析為**真實** pod、且 client 端記錄的對端位址（依序 `client_server_address`、`client_network_peer_address`、`client_net_peer_name`，第一個非空者勝出）指向某個 Kubernetes Service 時，該對端會被還原成 `pod-calls-service` 邊（非叢集位址則成為 `external` 節點），而非直接丟棄；其餘所有 `server="unknown"` 情況仍如舊 byte-for-byte 丟棄。同一段 sentinel 片段也套用在兩條 RED series selector 上，它們各帶一個自己的 matcher——`edge_relation!="link"`（見上表）。
+`servicegraph` connector 產生的**虛擬節點**——`client="user"`（未被 instrument 的呼叫端）與 `unknown`（無法解析的對端）——會在 query 層排除（`client!~"user|unknown",server!~"user"`），通常不會出現為任何節點或邊。比對為精確且大小寫敏感，因此 host 只是「包含」`user` 的 `://` 連線字串不受影響。**Server 端收窄為 `server!~"user"`**，因此 `server="unknown"` 的 series 仍會到達 reader：當其 client 端解析為**真實** pod、且 client 端記錄的對端位址（依序 `client_server_address`、`client_network_peer_address`、`client_net_peer_name`，第一個非空者勝出）指向某個 Kubernetes Service 時，該對端會被還原成 `pod-calls-service` 邊（Pod IP 則成為 `pod-calls-pod` 邊，非叢集位址則成為 `external` 節點），而非直接丟棄；其餘所有 `server="unknown"` 情況仍如舊 byte-for-byte 丟棄。同一段 sentinel 片段也套用在兩條 RED series selector 上，它們各帶一個自己的 matcher——`edge_relation!="link"`（見上表）。
 
 ### 探針 — 診斷用，不屬於圖資料
 
 | PromQL | 用途 |
 |---|---|
-| `up` | 支撐 `GET /readyz`，並區分「視窗內無資料」（`outside_retention`）與「上游正常但視窗為空」。僅在**未帶過濾參數**的建圖才發送——只要帶了任一過濾參數，零筆結果即代表「範圍內無資料」，回 200 空圖。不是圖資料。 |
+| `count(up)` | 支撐 `GET /readyz`，並區分「視窗內無資料」（`outside_retention`）與「上游正常但視窗為空」。僅在**未帶過濾參數**的建圖才發送——只要帶了任一過濾參數，零筆結果即代表「範圍內無資料」，回 200 空圖。不是圖資料。 |
 
-帶過濾的建圖若未載入任何 pod 也未載入任何 service，三條 `traces_service_graph_*` 查詢會**整組跳過**——admission 不可能留下任何 series，且這三條是唯一不受請求 matcher 收斂的家族。
+帶過濾的建圖若未載入任何 pod 也未載入任何 service，三條 `traces_service_graph_*` 查詢會**整組跳過**——admission 不可能留下任何 series，且這三條既不受請求 matcher 收斂，也不依 zone routing。
 
 **不是 VictoriaMetrics 系列、也不是圖輸入：** 可選的 ClickHouse Istio route store（`--route-store-dsn`）把 global FQDN peer 解成 Service（預設關閉；miss 退成 `external`）；`kube_state_graph_*` 是 API 自己的 `/metrics` self-metrics。
 

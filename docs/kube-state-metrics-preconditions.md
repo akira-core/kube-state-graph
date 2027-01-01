@@ -16,7 +16,7 @@ This document is the install-side companion to the *Topology metrics* table in
 `README.md` and the complete catalog in
 [`upstream-metrics.md`](upstream-metrics.md), which lists every name the
 builder queries — 54 graph-input series (kube-state-metrics, Harvest, kubelet,
-service-graph) plus the `up` diagnostic probe.
+service-graph, `ALERTS`) plus the `up` diagnostic probe.
 
 ## Series → collector → RBAC
 
@@ -111,7 +111,7 @@ metricAllowlist:
 metricLabelsAllowlist:
   # REQUIRED for service-selects-pod edges: joins an EndpointSlice to its Service.
   # Without it kube_endpointslice_labels carries no label_kubernetes_io_service_name
-  # and every "://" connection string degrades to an `external` node.
+  # and a `service` node has no edge to its backing pods.
   - endpointslices=[kubernetes.io/service-name]
   # ArgoCD Application (data.application) under the default
   # --application-source=label: on service / PVC nodes and — through the pod's
@@ -234,10 +234,10 @@ upstream as **raw** label matchers (`az="…"`, `env="…"`, configurable per ke
   nothing under those filters, and since the default projection keeps only
   connectivity-connected workload, one missing label can empty a filtered graph
   rather than thin it. The build logs `selector_family_empty` (Warn) when KSM
-  matched but kubelet returned nothing. Harvest carries the same two matchers
-  and needs the same two labels (see `netapp-harvest-preconditions.md`), but is
-  never named by that Warn: an empty Harvest read is also what a deployment
-  without NetApp storage returns.
+  matched but kubelet returned nothing. Harvest carries neither
+  matcher and needs neither label: `az` only selects which `harvest` backend is
+  asked (see `netapp-harvest-preconditions.md`). It is never named by that Warn:
+  an empty Harvest read is also what a deployment without NetApp storage returns.
 
 **The two labels also define cluster IDENTITY**, not just the filters. A
 Kubernetes cluster is `<az>-<env>-<cluster>`, because the raw name is reused
@@ -249,7 +249,7 @@ every other family (kubelet, owner, label, annotation, and the service-graph
 trace label) resolves against that table:
 
 - carries both labels → composes its own identity;
-- carries neither, and its raw name maps to exactly one identity → adopts it;
+- lacks one or both, and its raw name maps to exactly one identity → adopts it;
 - otherwise → stands as its own cluster under the raw name and joins nothing,
   logging one aggregated `cluster_identity_unresolved` per metric.
 
@@ -257,8 +257,8 @@ So an estate that stamps the pair on SOME families and not others still joins
 while each raw name is unambiguous, and breaks visibly (an orphan cluster plus
 that Warn) once one name spans two zones. Stamp both labels on every
 kube-state-metrics and kubelet family. A family whose pair DISAGREES with the
-entity families composes a different identity and joins nothing — the three
-stampers must agree exactly, the same rule the filters already require.
+entity families composes a different identity and joins nothing — every
+stamper must agree exactly, the same rule the filters already require.
 
 Sanity check — one row per cluster, all three labels populated:
 
@@ -339,9 +339,9 @@ degraded, CronJob-managed pods carry no `data.application` instead of being attr
 their CronJob.
 
 **Kinds that cannot be covered.** `ReplicationController` has no
-label or annotation family in kube-state-metrics; `Node`
-(static / mirror pods) and third-party CRD controllers (argo-rollouts
-`Rollout`, OpenKruise `CloneSet`, …) have none either. Pods owned by those kinds
+label or annotation family in kube-state-metrics, and third-party CRD
+controllers (argo-rollouts `Rollout`, OpenKruise `CloneSet`, …) have none
+either; for `Node` (static / mirror pods) the server reads no Application. Pods owned by those kinds
 keep their `owner` and carry no `application`.
 
 **Nothing here is required.** Absence degrades gracefully and **per family**,
@@ -388,8 +388,8 @@ above instead.
 Running two KSM replicas (or a rollout landing inside the query window) yields
 duplicate series that differ only in target labels. The builder is
 duplicate-tolerant by construction: nodes dedupe by `(cluster, node)`, pod→PVC
-bindings by `(PodID, PVCID)`, and every multi-sample join resolves ties by a
-lexicographic pick, so the response stays byte-identical. No `honor_labels` or
+bindings by `(PodID, PVCID)`, and duplicates that differ only in target labels
+carry the same facts into every join, so the response stays byte-identical. No `honor_labels` or
 deduplication rule is required for correctness.
 
 ## Verifying an install
@@ -404,7 +404,7 @@ count by (__name__, cluster) (
 )
 
 # 2. The one REQUIRED non-default label — empty result means no
-#    service-selects-pod edges and every "://" endpoint falls to `external`.
+#    service-selects-pod edges: a `service` node has no edge to its pods.
 count(kube_endpointslice_labels{label_kubernetes_io_service_name!=""})
 
 # 3. Optional instance labels, read under the default --application-source=label:
@@ -465,5 +465,7 @@ tell an install fault from an ordinary state. A `0` means any of:
   errored on a `/v1/graph` build and the leg degraded to an empty vector — look for the
   `optional topology query failed; continuing with empty vector` Warn.
 
-Probe 1 (all 22 series present) is what still separates "the collector is
-off" from the rest: it queries the bare family names with no matcher.
+Probe 1 (all 22 series present) narrows it down, because it queries the bare
+family names with no matcher: a family it returns rules out the first two
+causes; a family it does not return means one of those two, or a cluster with no
+object of that kind.

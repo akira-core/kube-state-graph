@@ -58,10 +58,10 @@ length and cost one lookup per Harvest series.
 1. Deploy with the defaults. Nothing to configure for stock Trident + stock
    Harvest.
 2. Read `netapp_volume_join_miss` from the build logs. Zero means the
-   derivation covers the estate. Read it from an **unrooted** request
-   (`/v1/graph`, or `/v1/storage-graph` with no `ontap_cluster=` / `aggr=`
-   root): a rooted request counts only the claims it actually asked about, so it
-   cannot report a derivation that fits no claim at all — see below.
+   derivation covers the estate. Read it from `/v1/graph`: every
+   `/v1/storage-graph` request is rooted, and its `volume_labels` read is
+   restricted to that root or to the claims it reached, so it cannot report a
+   derivation that fits no claim at all — see below.
 3. If non-zero, look at what the filer actually calls its volumes:
    `count by (volume) (volume_labels)`, and compare with a claim's
    `volumename`. Adjust the rewrite rules.
@@ -109,12 +109,13 @@ build where hop A matched nothing issues no hop-B query at all.
    series; a claim whose only workload rows are LUN-level (a SAN backend) is
    the exception — its edge carries no `metrics` while its PVC node keeps
    `data.qos`.
-5. **A FlexVol name matched from two zones or environments.** A claim joins
-   only FlexVols of its OWN zone: its `volume_labels` candidates are restricted
-   to series whose `az` / `env` agree with the pair its
-   `kube_persistentvolumeclaim_info` series carries. A series is excluded only
-   when BOTH sides carry a complete pair and the pairs differ, so a Harvest
-   series with no `az` / `env` still competes for every claim. Two filers of
+5. **A FlexVol name matched from two zones or environments.** A claim PREFERS
+   FlexVols of its OWN zone: when at least one matched `volume_labels` series
+   agrees with the `az` / `env` pair its `kube_persistentvolumeclaim_info` series
+   carries, only the agreeing series are candidates; when none agrees, every
+   matched series is. A series disagrees only when BOTH sides carry a complete
+   pair and the pairs differ, so a Harvest series with no `az` / `env` still
+   competes for every claim. Two filers of
    ONE zone whose volume names both match a claim's token are still both
    candidates, and the claim joins the lexically-smallest
    `(ontap_cluster, aggr)` with no warning. FlexVol names derived from
@@ -150,14 +151,14 @@ name belongs to two different filers.
 
 ## Storage-rooted requests read claims FROM the FlexVol name
 
-A `/v1/storage-graph` request rooted at `ontap_cluster=`, `aggr=` or `svm=`
+A `/v1/storage-graph` request rooted at `ontap_cluster=`, `ontap_node=`, `aggr=` or `svm=`
 does not scan the zone's claims: it reads the rooted `volume_labels` rows first
 and derives candidate PersistentVolume names from their `volume` label — every
 suffix that starts with `pvc_` at the start of the name or right after a `_`,
 with `_` rewritten to `-` (`trident_pvc_ab12_cd34` → `pvc-ab12-cd34`). Only
 claims bound to a candidate PV are read, under the request's `az` / `env`
 matchers and from the backends its `az` values select — a filer shared across
-zones is drawn with the selected zones' claims only, each joining only FlexVols
+zones is drawn with the selected zones' claims only, each preferring FlexVols
 of its own zone. The
 configured derivation above still decides every pick; extraction only decides
 which claims are loaded. That adds a precondition the forward join does not
@@ -169,8 +170,8 @@ have:
   provisioner configured with a custom volume-name prefix, or a Trident
   `nameTemplate` that drops the PV name is NOT found from a storage root, even
   when the forward join would match it: such a claim draws no path in a
-  storage-rooted body. `/v1/graph`, rootless storage requests and requests
-  rooted only at `pod=`, `pvc=`, `pv=`, `application=` or `node=` still join it;
+  storage-rooted body. `/v1/graph` and storage requests
+  rooted at `pod=`, `pvc=`, `pv=`, `application=` or `node=` still join it;
   `pv=<pv-name>` (or `pvc=<namespace>/<claim>`) is the way to see such a claim's
   filer, aggregate and SVM from a storage-graph request, because a claim root
   reads the claim directly instead of deriving it from a FlexVol name. Size the
@@ -205,7 +206,7 @@ lexically-smallest complete pair. Different workloads of one claim are never
 dropped in favour of one another.
 
 The labels also scope alert matching. Each ONTAP cluster collects the `az` / `env` pairs carried by its
-entity-naming series (`volume_labels`, `aggr_*`, `node_*`, `system_node_*` — not
+entity-naming series (`volume_labels`, `aggr_*`, `node_*` — not
 the QoS families), and an alert naming that filer's aggregate or controller
 attaches only when its own `az` / `env` pair is one of them. This keeps another
 zone's alert about an identically named filer off this one, which matters
@@ -219,12 +220,11 @@ Three coverage signals, each gated on its OWN family being present:
 - `slog.Warn("netapp_volume_join_miss", "count", n)` — claims with no hop-A
   match, or only empty-`aggr` matches, **iff** at least one `volume_labels`
   series was read. Under a `/v1/storage-graph` request rooted at
-  `ontap_cluster=` / `aggr=` / `svm=` the read is restricted to the rooted components, so
+  `ontap_cluster=` / `ontap_node=` / `aggr=` / `svm=` the read is restricted to the rooted components, so
   the count is taken over the claims that MATCHED a series: a FlexGroup still
   reports, while a claim with no candidate at all is one the request did not ask
   about and is not counted. A derivation that fits NO claim therefore reports
-  nothing on a rooted request — alert on it from the unrooted path, the one
-  `make verify` and `scripts/wait-ready.sh` exercise.
+  nothing on a rooted request — alert on it from `/v1/graph`, the unrooted path.
 - `slog.Warn("netapp_qos_join_miss", "count", n)` — claims that DID draw their
   edge but matched no QoS workload series, **iff** at least one QoS series was
   read. Under the scoped read that means "at least one issued chunk of at least
@@ -237,8 +237,8 @@ Three coverage signals, each gated on its OWN family being present:
   `reason="no_claim"` (with `candidates`) means candidates were derived and no
   claim is bound to any of them in the stores the build reaches — PVs renamed,
   or claims in a store the routing table does not serve for the `ksm` family.
-  Root volumes (`vol0`, `<svm>_root`) never yield a candidate and never fire it
-  on their own. Neither changes the response status.
+  Root volumes (`vol0`, `<svm>_root`) never yield a candidate, so a root
+  that holds nothing else fires `no_pv_candidate` too. Neither changes the response status.
 
 So a deployment running the volume template without the QoS template gets its
 topology graph and no spurious I/O warning, and a non-NetApp deployment (neither
@@ -263,7 +263,7 @@ template name.
 
 | Series | Hop | Template (Harvest v26.08.0) | Role |
 |---|---|---|---|
-| `volume_labels` | A | `conf/rest/9.12.0/volume.yaml` (`object: volume`; `instance_keys: aggr, node, style, svm, volume`) | Topology: aggregate, owning controller, `svm`. Info series — value ignored, labels only. Read UNFILTERED, except by a storage-rooted `/v1/storage-graph` request (restricted to the rooted `ontap_cluster=` / `aggr=` / `svm=`, every aggregate an SVM root touched re-read whole for its owner vote, then re-read for the matched claims' tokens) |
+| `volume_labels` | A | `conf/rest/9.12.0/volume.yaml` (`object: volume`; `instance_keys: aggr, node, style, svm, volume`) | Topology: aggregate, owning controller, `svm`. Info series — value ignored, labels only. Read UNFILTERED on `/v1/graph`. A `/v1/storage-graph` request restricts it: a storage root to the rooted `ontap_cluster=` / `ontap_node=` / `aggr=` / `svm=` (every aggregate an SVM or controller root touched re-read whole for its owner vote, then re-read for the matched claims' tokens), any other root to the loaded claims' tokens (every aggregate they touch re-read whole) |
 | `qos_read_ops`, `qos_write_ops`, `qos_read_latency`, `qos_write_latency`, `qos_read_data`, `qos_write_data` | B | `conf/restperf/9.12.0/workload.yaml` (`object: qos`; counters `read_ops`, `write_ops`, `read_latency`, `write_latency`, `read_data`, `write_data`; `instance_keys` include `lun`, `policy_group`, `svm`, `volume`) | I/O (verbatim; no `rate()`; data families are already bytes/s). Read SCOPED |
 | `qos_policy_fixed_max_throughput_iops`, `qos_policy_fixed_max_throughput_mbps` | C | `conf/rest/9.12.0/qos_policy_fixed.yaml` (`object: qos_policy_fixed`; `instance_keys: class, name, svm`; `max_throughput_iops` / `max_throughput_mbps` are instance labels) | Declared ceiling of the volume's own policy group, keyed on `(cluster, svm, policy_group)` — cluster and svm from hop A, policy group from hop B. Surfaced as `data.qos` `{policy_group, max_iops, max_bytes_per_sec}` on the claim's PVC node, and as `max_iops` / `max_bytes_per_sec` on its `pvc-to-netapp-aggr` edge when that edge carries a measurement. The policy's identity label is `name` here, which is why the reader falls back to `policy_group` only for template variance |
 | `aggr_new_status`, `aggr_space_used`, `aggr_space_total` | — | `conf/rest/9.12.0/aggr.yaml` (`object: aggr`; `space.block_storage.used => space_used`, `space.block_storage.size => space_total`; `new_status` from the LabelAgent `value_to_num` mapping of `state`) | Aggregate health / usage |
@@ -273,9 +273,9 @@ template name.
 
 Required Harvest templates: volume instance labels (for `volume_labels`), QoS
 workload, and QoS fixed policy. The aggregate, node and `system_node` templates
-are OPTIONAL — each of the corresponding legs degrades log-and-continue, so a
-deployment running none of them keeps its storage topology and simply carries no
-aggregate usage, controller health, `data.hardware` or `data.perf`.
+are OPTIONAL — a template that is not deployed is an empty answer, never an
+error, so a deployment running none of them keeps its storage topology and simply
+carries no aggregate usage, controller health, `data.hardware` or `data.perf`.
 
 ## SVM entity and the storage-flow chain
 
@@ -379,7 +379,7 @@ silently: no coverage signal fires, because hop B still matched and a missing
 ceiling is a legitimate reading. The same holds for the policy's identity label
 — a series carrying neither `name` nor `policy_group` cannot be keyed.
 
-All fifteen Harvest/kubelet legs are OPTIONAL on `/v1/graph`: a query error
+All twenty Harvest/kubelet legs are OPTIONAL on `/v1/graph`: a query error
 logs and continues with an empty vector and never fails that build. On
 `/v1/storage-graph` they fail closed — any query error returns 502 `upstream`
 naming the family — because a storage body with a silently missing Harvest leg
