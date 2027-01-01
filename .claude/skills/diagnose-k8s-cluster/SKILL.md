@@ -1,6 +1,6 @@
 ---
 name: diagnose-k8s-cluster
-description: Diagnoses the state of a Kubernetes cluster from metrics in any PromQL backend (kube-state-metrics, kubelet, cAdvisor, node_exporter, NetApp Harvest) - which node is broken and which pods it hurts, which pod eats CPU or memory, which workload or NetApp volume eats storage I/O or network, and who suffers from it. Use for a cluster health check, a slow or restarting pod, a busy or NotReady node, slow storage, or a suspected noisy neighbour. Not for changing this repository's Go code.
+description: Diagnoses the state of a Kubernetes cluster from metrics in any PromQL backend (kube-state-metrics, kubelet, cAdvisor, node_exporter, NetApp Harvest, OpenTelemetry eBPF Instrumentation (OBI) or other service graph metrics) - which node is broken and which pods it hurts, which pod eats CPU or memory, which workload or NetApp volume eats storage I/O or network, which slow or failing service drags down the services that call it, and who suffers from it. Use for a cluster health check, a slow or restarting pod, a slow or failing service, a busy or NotReady node, slow storage, or a suspected noisy neighbour. Not for changing this repository's Go code.
 ---
 
 # Diagnose a Kubernetes cluster from metrics
@@ -15,7 +15,7 @@ Goal: find what is wrong now, who causes it and who is hurt by it, and prove the
 2. **Culprit**: A takes a large share of it, and its use rose when the trouble began.
 3. **Victim**: B uses the same resource, takes little of it, and waits.
 
-With one missing, call A a *suspect* and name the missing finding. A pod that waits because of its **own** limit (CPU limit, memory limit, QoS policy) is no victim: the cause is the limit.
+With one missing, call A a *suspect* and name the missing finding. Pain also travels along calls: whoever calls a slow service waits without sharing any resource with the culprit. Those callers are *indirect victims*, see [references/service-calls.md](references/service-calls.md). A pod that waits because of its **own** limit (CPU limit, memory limit, QoS policy) is no victim: the cause is the limit.
 
 ## Placeholders
 
@@ -45,7 +45,7 @@ Choose T, one minute ago or the time the user names, and evaluate **every** quer
 Which sources exist, and how many clusters are in the store:
 
 ```promql
-count by (__name__, cluster) ({__name__=~"kube_node_info|kube_pod_info|kube_node_status_condition|container_cpu_usage_seconds_total|container_pressure_cpu_waiting_seconds_total|container_fs_writes_bytes_total|container_network_receive_bytes_total|kubelet_volume_stats_available_bytes|node_cpu_seconds_total|node_pressure_cpu_waiting_seconds_total|node_mountstats_nfs_total_read_bytes_total|volume_labels|volume_avg_latency|qos_latency|node_filesystem_files|kubelet_volume_stats_inodes|container_cpu_cfs_periods_total|headroom_aggr_current_utilization|headroom_cpu_current_utilization|nic_util_percent|ALERTS"})
+count by (__name__, cluster) ({__name__=~"kube_node_info|kube_pod_info|kube_node_status_condition|container_cpu_usage_seconds_total|container_pressure_cpu_waiting_seconds_total|container_fs_writes_bytes_total|container_network_receive_bytes_total|kubelet_volume_stats_available_bytes|node_cpu_seconds_total|node_pressure_cpu_waiting_seconds_total|node_mountstats_nfs_total_read_bytes_total|volume_labels|volume_avg_latency|qos_latency|node_filesystem_files|kubelet_volume_stats_inodes|container_cpu_cfs_periods_total|headroom_aggr_current_utilization|headroom_cpu_current_utilization|nic_util_percent|traces_service_graph_request_total|ALERTS"})
 ```
 
 - A missing name makes that check **unknown**, never healthy. The same holds for a `check` of the node, NIC or claims sweep that returns no row at all.
@@ -107,6 +107,13 @@ label_replace(topk(10, max by (namespace, deployment) (kube_deployment_spec_repl
 or label_replace(topk(10, max by (namespace, statefulset) (kube_statefulset_replicas{<K>}) - on (namespace, statefulset) max by (namespace, statefulset) (kube_statefulset_status_replicas_ready{<K>}) > 0), "check", "statefulset_missing", "", "")
 ```
 
+Scaled to zero since `<B>`. Nothing is missing then, so the query above is silent:
+
+```promql
+label_replace(topk(10, max by (namespace, deployment) (kube_deployment_spec_replicas{<K>}) == 0 and on (namespace, deployment) max by (namespace, deployment) (kube_deployment_spec_replicas{<K>} offset <B>) > 0), "check", "deployment_scaled_to_0", "", "")
+or label_replace(topk(10, max by (namespace, statefulset) (kube_statefulset_replicas{<K>}) == 0 and on (namespace, statefulset) max by (namespace, statefulset) (kube_statefulset_replicas{<K>} offset <B>) > 0), "check", "statefulset_scaled_to_0", "", "")
+```
+
 **Node resources:**
 
 ```promql
@@ -118,8 +125,8 @@ or label_replace(topk(5, max by (instance) (rate(node_pressure_memory_waiting_se
 or label_replace(topk(5, max by (instance) (rate(node_pressure_io_waiting_seconds_total{<K>}[<W>]))), "check", "io_waiting", "", "")
 or label_replace(topk(5, max by (instance, device) (rate(node_disk_io_time_weighted_seconds_total{<K>}[<W>]))), "check", "disk_queue", "", "")
 or label_replace(topk(5, max by (instance, device) ((rate(node_disk_read_time_seconds_total{<K>}[<W>]) + rate(node_disk_write_time_seconds_total{<K>}[<W>])) / (rate(node_disk_reads_completed_total{<K>}[<W>]) + rate(node_disk_writes_completed_total{<K>}[<W>]) > 1))), "check", "disk_latency_s", "", "")
-or label_replace(topk(5, max by (instance, mountpoint) (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660",<K>} / node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660",<K>})), "check", "fs_used", "", "")
-or label_replace(topk(5, max by (instance, mountpoint) (1 - node_filesystem_files_free{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660",<K>} / (node_filesystem_files{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660",<K>} > 0))), "check", "fs_inodes_used", "", "")
+or label_replace(topk(5, max by (instance, mountpoint) (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660",mountpoint!~"/etc/(hosts|hostname|resolv.conf)",<K>} / node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660",mountpoint!~"/etc/(hosts|hostname|resolv.conf)",<K>})), "check", "fs_used", "", "")
+or label_replace(topk(5, max by (instance, mountpoint) (1 - node_filesystem_files_free{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660",mountpoint!~"/etc/(hosts|hostname|resolv.conf)",<K>} / (node_filesystem_files{fstype!~"tmpfs|ramfs|overlay|squashfs|iso9660",mountpoint!~"/etc/(hosts|hostname|resolv.conf)",<K>} > 0))), "check", "fs_inodes_used", "", "")
 or label_replace(topk(5, max by (instance) (node_nf_conntrack_entries{<K>} / node_nf_conntrack_entries_limit{<K>})), "check", "conntrack_used", "", "")
 ```
 
@@ -178,6 +185,8 @@ or label_replace(topk(5, max by (namespace, persistentvolumeclaim) (kubelet_volu
 
 **NetApp**, when step 2 found `volume_*` or `qos_*`: run the sweep in [references/netapp.md](references/netapp.md).
 
+**Calls between services**, when step 2 found `traces_service_graph_request_total`: run the sweep in [references/service-calls.md](references/service-calls.md).
+
 **Alerts**, as leads:
 
 ```promql
@@ -215,6 +224,7 @@ Read the file for the resource and run its queries until you have all three find
 | node short of CPU or memory; a pod is throttled, OOMKilled, evicted or restarts | [references/cpu-memory.md](references/cpu-memory.md) |
 | local disk slow, NIC full, packet loss, node traffic that no pod explains | [references/disk-network.md](references/disk-network.md) |
 | NetApp volume, aggregate, controller or port; pods that use PVCs are slow | [references/netapp.md](references/netapp.md) |
+| a service is slow or returns errors, and its own pods lack nothing; who else is hurt by a slow service or database | [references/service-calls.md](references/service-calls.md) |
 
 Rules for all of them:
 
@@ -236,6 +246,14 @@ or label_replace(max(rate(container_pressure_memory_waiting_seconds_total{namesp
 or label_replace(max(rate(container_pressure_io_waiting_seconds_total{namespace="<NS>",pod="<POD>",<K>}[<W>])), "value", "io_waiting", "", "")
 ```
 
+**What was changed?** Settings that differ from `<B>` ago, with their new value, and pods younger than an hour (a rollout). A change that falls together with the onset is the cause to report: a limit that was just lowered is to be restored, not "raised". These are plain values without a rate window, so a range query dates them to one scrape. A limit that came with a rollout gives no `limit_now` row, because the pod names are new: compare a young pod's limits with those of its predecessor (same workload) at T minus `<B>`.
+
+```promql
+label_replace(topk(10, max by (namespace, pod, container, resource) (kube_pod_container_resource_limits{<K>}) != on (namespace, pod, container, resource) max by (namespace, pod, container, resource) (kube_pod_container_resource_limits{<K>} offset <B>)), "check", "limit_now", "", "")
+or label_replace(topk(10, max by (namespace, deployment) (kube_deployment_spec_replicas{<K>}) != on (namespace, deployment) max by (namespace, deployment) (kube_deployment_spec_replicas{<K>} offset <B>)), "check", "replicas_now", "", "")
+or label_replace(bottomk(10, time() - max by (namespace, pod) (kube_pod_created{<K>}) < 3600), "check", "new_pod_age_s", "", "")
+```
+
 Continue until every row past its line in step 4 is either explained or listed as unexplained. One incident often produces many rows: name the earliest cause once and its effects under it.
 
 ### 6. Report
@@ -243,7 +261,7 @@ Continue until every row past its line in step 4 is either explained or listed a
 Lead with the verdict, in the user's language:
 
 1. **State**: healthy, degraded or failing, at T (with time zone), for which cluster.
-2. **Problems**, worst first. For each: culprit → saturated resource → victims, the number behind each of the three, since when, and *proven* or *suspect*.
+2. **Problems**, worst first. For each: culprit → saturated resource → victims → services that call the victims, the number behind each, since when, and *proven* or *suspect*.
 3. **Not a problem**: loud rows that you checked and cleared, in one line each. This stops the reader from chasing them.
 4. **Unknown**: sources missing in step 2, failed queries, nodes without data.
 5. **Next**: one action per problem. This skill only reads; changes are for a human.
