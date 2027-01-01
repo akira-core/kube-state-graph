@@ -113,7 +113,7 @@ are AND-combined.
 |---|---|---|
 | `cluster` | upstream **and** projection | Repeatable. `unknown` addresses series carrying no `cluster` label. |
 | `namespace` | upstream **and** projection | Repeatable. Narrows the pod-, claim-, Service- and EndpointSlice-scoped series; nodes and NetApp aggregates follow **by reference**. |
-| `az` | upstream | Repeatable. Matched against `--az-label` (default `az`) on every topology query. |
+| `az` | upstream | Repeatable. Matched against `--az-label` (default `az`) on every topology query except the NetApp Harvest ones, which it only routes. |
 | `env` | upstream | Repeatable. Matched against `--env-label` (default `env`). |
 | `prune` | projection | `true` (default) keeps only workload on a connectivity edge. `false` returns the inventory: every loaded pod with its node / PVC / NetApp chain, plus unreferenced infrastructure when no `cluster` or `namespace` filter narrows it. |
 
@@ -232,8 +232,9 @@ Summary: one `/v1/graph` request fans out **37** topology queries in parallel
 log-and-continue — the accumulating-cardinality ReplicaSet and Job families of
 the selected Application source, and `kube_pod_container_info` — + 12 Harvest +
 2 kubelet + `ALERTS` log-and-continue; the count is the same under either
-`--application-source`, and the other source's families are not queried), then **3** service-graph queries (skipped when a filtered
-build loaded neither pods nor services), plus `up{}` only for an unfiltered
+`--application-source`, and the other source's families are not queried), plus **3** service-graph queries (beside the topology queries when
+unfiltered; after them when filtered, and skipped when a filtered
+build loaded neither pods nor services), plus `count(up)` only for an unfiltered
 empty topology. There is **no metric-name prefix**; every series is queried at
 its bare name. Query results are cached per backend store for a short TTL (see above); built graphs are not cached.
 
@@ -256,11 +257,11 @@ accumulates with history, not live object count), `kube_pod_container_info`
 `kube_pod_container_info` or the four Service / EndpointSlice families (its
 body carries no `data.containers` and no service node), and it reads pods,
 Kubernetes nodes and controllers **by reference**: `kube_pod_info` /
-`kube_pod_owner` only for pods a claim binding names, a `pod=` root names, or — when the request roots at `application=<argo-app>` — the pods that recovery read found for that Application (loaded even when they mount nothing). An `application=` root is workload-side: a path is kept when its pod or its claim carries the Application, and it suppresses the pod-only namespace derivation. The other by-reference reads are unchanged:
+`kube_pod_owner` only for pods a claim binding names, a `pod=` root names, or — when the request roots at `application=<argo-app>` — the pods that recovery read found for that Application (loaded even when they mount nothing); a `node=` root also reads `kube_pod_info` for the pods on that node. An `application=` root is workload-side: a path is kept when its pod or its claim carries the Application. The other by-reference reads are unchanged:
 the four `kube_node_*` families only for the Kubernetes nodes those pods are
 scheduled on or a `node=` root names; and the two controller-owner families
 and the selected Application source's six controller families only for the owner names those
-pods' resolved owners carry. A request rooted at `ontap_cluster=`, `aggr=` or `svm=` is read
+pods' resolved owners carry. A request rooted at `ontap_cluster=`, `ontap_node=`, `aggr=` or `svm=` is read
 through the **volume hub**: the claim families are read FROM the rooted
 `volume_labels` rows (a FlexVol name embedding `pvc_<uid>` names the PV
 `pvc-<uid>`). The claim queries carry the request's `az` / `env` matchers;
@@ -310,7 +311,7 @@ external-label requirements are in `docs/kube-state-metrics-preconditions.md`.
 
 | Metric | Used for | Labels read | Required? |
 |---|---|---|---|
-| `volume_labels` | **Hop A — the whole storage topology.** PVC→aggregate join (a token derived from the PV name matched against `volume`), the `netapp-aggr` / `netapp-node` entities, and the PVC `svm` label. An info series: its value is ignored, only its labels are read. Read unfiltered — except by a `/v1/storage-graph` request rooted at `ontap_cluster=` / `aggr=` / `svm=`, which reads it restricted to those components (plus, for `svm=`, every aggregate the SVM touches, re-read whole for its owner vote) and reads the claims FROM those rows | `cluster` (ONTAP cluster), `node`, `aggr`, `svm`, `volume` | Optional (absent ⇒ no NetApp nodes / edges / `svm`, and no QoS query is issued) |
+| `volume_labels` | **Hop A — the whole storage topology.** PVC→aggregate join (a token derived from the PV name matched against `volume`), the `netapp-aggr` / `netapp-node` entities, and the PVC `svm` label. An info series: its value is ignored, only its labels are read. Read unfiltered by `/v1/graph`. A `/v1/storage-graph` request rooted at `ontap_cluster=` / `ontap_node=` / `aggr=` / `svm=` first reads it restricted to those components (plus, for `ontap_node=` and `svm=`, every aggregate they touch, re-read whole for its owner vote) and reads the claims FROM those rows; any other root reads it restricted to the volumes of the claims it loaded (plus every aggregate those volumes sit on, re-read whole) | `cluster` (ONTAP cluster), `node`, `aggr`, `svm`, `volume` | Optional (absent ⇒ no NetApp nodes / edges / `svm`, and no QoS query is issued) |
 | `qos_read_ops` / `qos_write_ops` / `qos_read_latency` / `qos_write_latency` / `qos_read_data` / `qos_write_data` | **Hop B — I/O** on `pvc-to-netapp-aggr` (`read_ops`, `write_ops`, `read_latency_us`, `write_latency_us`, `read_bytes_per_sec`, `write_bytes_per_sec`). Read **verbatim** — Harvest already resolves ONTAP counters (ops/s, average µs, bytes/s); never wrapped in `rate()`. **Scoped** to the FlexVol names hop A matched and carrying no other matcher. A LUN workload carries its FlexVol's `volume` and is fetched — on a SAN backend it is the only series naming the QoS policy — then discarded by the reader before any sum, so it is never added on top | `cluster`, `svm`, `policy_group`, `lun`, `volume` | Optional (absent ⇒ edge with no `metrics`) |
 | `qos_policy_fixed_max_throughput_iops` / `qos_policy_fixed_max_throughput_mbps` | **Hop C — the declared ceiling** `max_iops` / `max_bytes_per_sec` on the same edge, joined on the `(cluster, svm, policy_group)` triple — cluster and svm from hop A, policy group from hop B. An unmatched or incomplete key is ignored, never widened to another policy group in the same SVM. The `mbps` figure is the one converted value (× 1048576 → bytes/s) so it shares the unit of `read_bytes_per_sec` | `cluster`, `svm`, `name` (or `policy_group`) | Optional (absent ⇒ no ceiling fields; never `0`) |
 | `aggr_new_status` | Aggregate `data.health` (`online` if sample is `1`, else `degraded`; omitted if no series) | `cluster`, `node`, `aggr` | Optional |
@@ -321,10 +322,12 @@ external-label requirements are in `docs/kube-state-metrics-preconditions.md`.
 | `node_total_ops` / `node_total_latency` / `node_total_data` | Controller `data.perf.total_ops`, `total_latency_us`, `total_bytes_per_sec` | `cluster`, `node` | Optional (absent ⇒ field omitted) |
 | `kubelet_volume_stats_used_bytes` / `kubelet_volume_stats_capacity_bytes` | PVC `data.usage` `{used_bytes, capacity_bytes}` | `cluster`, `namespace`, `persistentvolumeclaim` | Optional |
 
-Every label above is **stock Harvest output** — no relabel rule is required, and none is read. ONTAP volume names admit no `-`, so the bridge to Kubernetes is built in the backend: the PVC's bound PV name is rewritten into a match token (default: replace `-` with `_`) and matched against `volume` (default: as a suffix, so the provisioner's `storagePrefix` need not be declared). Both are configurable. See `docs/netapp-harvest-preconditions.md`.
+Every label above is **stock Harvest output** — no relabel rule is required, and none is read. ONTAP volume names admit no `-`, so the bridge to Kubernetes is built in the backend: the PVC's bound PV name is rewritten into a match token (default: replace `-` with `_`) and matched against `volume` (always as a suffix, so the provisioner's `storagePrefix` need not be declared). Only the rewrite is configurable (`--netapp-volume-key-rewrite`). See `docs/netapp-harvest-preconditions.md`.
 
 Each is wrapped in `last_over_time(<metric>[<window>]) @ <end>` so the result
 reflects the most recent value within the requested `[start, end]` window — except
+the six `qos_*` families under `/v1/storage-graph?io_rollup=max` / `avg`, which use
+`max_over_time` / `avg_over_time`, and
 `kube_pod_container_info`, which uses `tlast_over_time(...)` so each per-image
 row carries its last-sample timestamp, letting the reader pick the latest image
 per container (a recency pick that is accurate for near-now windows; for a
@@ -371,7 +374,7 @@ via the missing pod-UID human-label fallback.
 
 #### RED metrics on edges (`data.metrics`)
 
-An edge receives a typed `data.metrics` object **iff** it is trace-derived
+An edge receives RED fields in its typed `data.metrics` object **only when** it is trace-derived
 (produced by at least one `traces_service_graph_request_total` series) **and**
 both endpoints resolved to a `type="pod"` node (real or synthesised) or a
 `type="service"` node. **How** the endpoint was identified does not matter — a
@@ -404,7 +407,7 @@ When present:
 | `rate` | RED family: requests per second over the window (always > 0). Schema-optional because `data.metrics` is a union |
 | `error_rate` | RED: failed fraction in `[0, 1]`. **Absent** when the failure counter could not be read; **`0`** when it was read and reported no failures — do not conflate the two |
 | `p90_server_ms` | RED: 90th percentile **server-observed** duration in milliseconds |
-| `read_ops` / `write_ops` | I/O family (`pvc-to-netapp-aggr` only): Harvest ops/s, verbatim |
+| `read_ops` / `write_ops` | I/O family (`pvc-to-netapp-aggr`, and `storage-flow` on `/v1/storage-graph`): Harvest ops/s, verbatim |
 | `read_latency_us` / `write_latency_us` | I/O family: Harvest average latency in microseconds, verbatim |
 | `read_bytes_per_sec` / `write_bytes_per_sec` | I/O family: Harvest throughput in bytes per second, verbatim |
 | `max_iops` / `max_bytes_per_sec` | I/O family: declared QoS ceiling on the same edge. `max_bytes_per_sec` is `qos_policy_fixed_max_throughput_mbps × 1048576`. Neither field can appear without a measurement; absence means "no declared ceiling", never `0` |
@@ -449,7 +452,8 @@ merely *contains* `user` is unaffected. The **server side is narrowed to
 its client resolves to a **real** pod and the client-recorded peer address
 (`client_server_address`, then `client_network_peer_address`, then
 `client_net_peer_name` — first non-empty wins) names a Kubernetes Service,
-that peer is recovered into a `pod-calls-service` edge (or an `external` node
+that peer is recovered into a `pod-calls-service` edge (or a `pod-calls-pod` edge
+for a Pod IP, or an `external` node
 for a non-cluster address) instead of being dropped; every other
 `server="unknown"` case is still dropped, byte-for-byte as before. The same
 sentinel fragment is applied to the two RED series selectors, which carry one
@@ -459,11 +463,11 @@ matcher of their own — `edge_relation!="link"` (see the table above).
 
 | PromQL | Purpose |
 |---|---|
-| `up` | Backs `GET /readyz`, and distinguishes "no data in window" (`outside_retention`) from "upstream healthy but window empty". Issued only for an **unfiltered** build — under any request filter, zero rows means "nothing in scope" and returns an empty `200`. Not graph data. |
+| `count(up)` | Backs `GET /readyz`, and distinguishes "no data in window" (`outside_retention`) from "upstream healthy but window empty". Issued only for an **unfiltered** build — under any request filter, zero rows means "nothing in scope" and returns an empty `200`. Not graph data. |
 
 The three `traces_service_graph_*` queries are also **skipped** when a filtered
 build loaded neither pods nor services — admission cannot keep any series, and
-those three are the one family no request matcher narrows.
+neither a request matcher nor zone routing narrows those three.
 
 **Not VictoriaMetrics series, not graph-input metrics:** the optional ClickHouse
 Istio route store (`--route-store-dsn`) resolves global FQDN peers to Services

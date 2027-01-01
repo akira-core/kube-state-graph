@@ -81,7 +81,7 @@ Every query belongs to exactly one family. The mapping is hardcoded
 | Family | Series | Routed by zone? |
 |---|---|---|
 | `ksm` | every `kube_*` kube-state-metrics series — pod, node, claim, Service, EndpointSlice, owner, instance-label, tracking-id-annotation; and `node_detail_capacity` | yes |
-| `kubelet` | `kubelet_volume_stats_used_bytes`, `kubelet_volume_stats_capacity_bytes`; and the eight cAdvisor usage queries of the node pod usage lookup (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_network_{receive,transmit}_bytes_total`, `node_root_{cpu_usage,memory_working_set,network_receive,network_transmit}`); its four [pressure queries](#range-query); and ten of the [node detail queries](#node-detail-query). These read cAdvisor and node_exporter series, and no graph build issues them | yes |
+| `kubelet` | `kubelet_volume_stats_used_bytes`, `kubelet_volume_stats_capacity_bytes`; and the eight cAdvisor usage queries of the node pod usage lookup (`container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`, `container_network_{receive,transmit}_bytes_total`, `node_root_{cpu_usage,memory_working_set,network_receive,network_transmit}`); its four [pressure queries](#range-query); and eleven of the [node detail queries](#node-detail-query). These read cAdvisor and node_exporter series, and no graph build issues them | yes |
 | `harvest` | every NetApp Harvest series: `volume_labels`, the six `qos_*` families, the two `qos_policy_fixed_max_throughput_*`, `aggr_new_status`, `aggr_space_used`, `aggr_space_total`, `node_new_status`, `node_labels`, `node_cpu_busy`, `node_total_ops`, `node_total_latency`, `node_total_data` | yes — **without a matcher** |
 | `servicegraph` | the three `traces_service_graph_*` series | **no** |
 | `probe` | the `count(up)` store-health probe | **no** |
@@ -122,7 +122,7 @@ matcher: the store is its zone filter.
 **A storage seed routes like every other storage build.** A
 `/v1/storage-graph` request reads claims FROM the rooted filer's rows, or from
 the workload root's pods, but every one of its queries is routed by the
-request's `az` and carries the request's matchers. No query reaches a store of
+request's `az`, and every one but the Harvest reads carries the request's matchers. No query reaches a store of
 another zone; a filer shared across zones is drawn with the requested zone's
 claims only.
 
@@ -181,7 +181,7 @@ they do for any upstream error: that leg is dropped, the build continues. The
 [node detail](#node-detail-query) and the node pod usage
 [pressure opt-in](#node-pod-usage) have their own lists of what may fail.
 
-`/readyz` probes **every** backend concurrently within the one `--api-timeout`
+`/readyz` probes every backend serving `probe` concurrently within the one `--api-timeout`
 budget and returns 503 unless all of them answer. Its body names the backends
 that did not — names only, never a URL, host, or IP.
 
@@ -248,8 +248,8 @@ backend the new table no longer declares has its idle connections released.
 self-metric would break every dashboard and recording rule built on it.
 
 Every upstream query span (`prometheus.query`) carries
-`kube_state_graph.backend` when routing is configured; the attribute is omitted
-entirely in a single-upstream deployment.
+`kube_state_graph.backend`; in a single-upstream deployment its value is
+`default`.
 
 ## Concurrency limit and query cache
 
@@ -363,7 +363,8 @@ and each rejected one adds one to
 `kube_state_graph_upstream_query_failures_total`, also when a later attempt
 succeeds.
 
-Setting any of the controls above to `0` disables it.
+Setting any of the controls above to `0` disables it, except `--query-cache-ttl`,
+which must be positive while the cache is enabled.
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -545,7 +546,8 @@ sets, err := router.QueryLabels(ctx, promql.LabelQuery{
 
 | Family | `az` set |
 |---|---|
-| `ksm`, `kubelet`, `alerts`, `harvest` | routed to the zone's backends **and** rendered as a matcher (the configured `az` label key) |
+| `ksm`, `kubelet`, `alerts` | routed to the zone's backends **and** rendered as a matcher (the configured `az` label key) |
+| `harvest` | routed to the zone's backends, **without a matcher** |
 | `servicegraph`, `probe` | **request error** naming the family; pass the `az` label as a filter with the field left empty |
 
 Other rules:
@@ -643,7 +645,7 @@ apps, err := build.ResolvePodApplications(ctx, router, build.PodApplicationsRequ
   the window, the lexically smallest wins, not the latest; a ReplicaSet with several Deployment
   owners likewise takes the smallest Deployment name.
 
-Three ways to obtain the table, all producing the same validated value:
+Four ways to obtain the table, all producing the same validated value:
 
 | Source | Call |
 |---|---|
@@ -848,5 +850,5 @@ querier is not a `*promql.Router` (or another `build.NodeDetailQuerier`) returns
 4. Add per-zone backends and their credential variables. Verify a `?az=`-scoped
    request and an unfiltered request agree on the scoped zone's node set.
 
-Rollback at any step is removing `--backends-file` or reverting the ConfigMap
-and waiting one interval — neither needs a redeploy.
+Rollback at any step is reverting the ConfigMap and waiting one interval, which
+needs no redeploy, or removing `--backends-file`, which needs a restart.

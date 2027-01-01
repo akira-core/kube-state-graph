@@ -20,8 +20,8 @@ Two reads are not graph inputs and are listed apart. The node pod usage lookup
 (`build.ResolveNodePodUsage`, a Go API whose time series have no HTTP route)
 reads cAdvisor, and node_exporter when pressure data is asked for; see
 [cAdvisor and node_exporter](#cadvisor-and-node_exporter). The window summary
-`GET /v1/node-detail` reads both, plus one kube-state-metrics capacity series;
-see [Node detail](#node-detail).
+`GET /v1/node-detail` reads both, plus the kube-state-metrics pod list, node
+capacity and controller series; see [Node detail](#node-detail).
 With `ResolveApplications` set the usage lookup also reads the controller chain
 below (`kube_pod_owner`, `kube_replicaset_owner`, `kube_job_owner` and the six
 controller families of the selected Application source) for the pods it
@@ -74,15 +74,16 @@ GET /v1/graph?start=&end=&…
         │        Chunked by --netapp-qos-scope-batch-bytes; each chunk
         │        log-and-continue (empty vector)
         │
-        ├─ up{}  — only when the request is unfiltered AND pods+nodes are empty
+        ├─ count(up)  — only when the request is unfiltered AND pods+nodes are empty
         │           (classifies outside_retention vs a genuine empty graph)
         │
         └─ ReadServiceGraph — 3 queries in parallel
               unfiltered request: issued BESIDE ReadTopology (they depend on
               no topology row; only the parse does) and joined before the
-              parse; cancelled when topology fails, left to finish and
-              discarded when the build is outside_retention (a cancelled
-              in-flight query would count as an upstream failure on a 400).
+              parse; cancelled when topology fails, given up to one second to
+              finish and discarded when the build is outside_retention (a
+              cancelled in-flight query would count as an upstream failure on
+              a 400).
               filtered request: issued after ReadTopology, and skipped
               entirely when the selector loaded neither pods nor services
               (those three series are never narrowed by ?cluster= /
@@ -90,7 +91,9 @@ GET /v1/graph?start=&end=&…
               otherwise scan the whole estate)
 ```
 
-v1 has no result cache: this fan-out runs on every request.
+Every query but the `up` probe passes its store's result cache (on by default,
+`--query-cache-max-series` / `--query-cache-ttl`), so a repeated query reaches
+the store only on a miss. Built graphs are not cached.
 
 ### Wrappers
 
@@ -101,7 +104,7 @@ v1 has no result cache: this fan-out runs on every request.
 | six `qos_{read,write}_{ops,latency,data}` | `<rollup>_over_time(<metric>{volume=~"…"}[<window>])` on `/v1/storage-graph` (`last_over_time`, `max_over_time` or `avg_over_time`). `/v1/graph` always renders `last_over_time`. See [io_rollup](#io_rollup). With `io_delta=true` each family also gets the end-minus-start form, see [io_delta](#io_delta) |
 | `kube_pod_container_info` only | `max by (cluster, <az label>, <env label>, namespace, pod, container, image) (tlast_over_time(...))` so each image carries the timestamp it was last seen at |
 | `traces_service_graph_*` | `rate(<metric>[<window>])` evaluated at `end` |
-| `up` | bare `up` (no window) |
+| `up` | `count(up)` (no window) |
 
 ## Fan-out per `/v1/storage-graph` request
 
@@ -120,17 +123,14 @@ GET /v1/storage-graph?start=&end=&az=&env=&…
                 kube_endpointslice_endpoints, kube_endpointslice_labels,
                 kube_service_labels, kube_service_annotations (the body
                 carries no containers and no service node)
-              read UNRESTRICTED, exactly as for /v1/graph (18 legs): the
-                claim-binding family (the scope root every wave below is
-                computed from), kube_persistentvolumeclaim_info, the claim
-                family of the Application source
-                (kube_persistentvolumeclaim_labels, or _annotations), the
-                two kubelet families, every NetApp Harvest inventory leg
-                (a storage root must be drawable with no claim), and
-                ALERTS — except in HUB MODE (a request rooted at ontap_cluster=, aggr= or svm=; see
-                "Storage-side roots read the claim chain through the volume
-                hub" below), where volume_labels is read RESTRICTED and the
-                five claim families leave the first wave: 13 legs
+              read UNRESTRICTED: ALERTS alone. Every other family is
+                restricted to what the root names or reaches, by its seed
+                and the expansion: the claim-binding family,
+                kube_persistentvolumeclaim_info, the claim family of the
+                Application source (kube_persistentvolumeclaim_labels, or
+                _annotations), the two kubelet families and the NetApp
+                Harvest families (a storage root's own gauges are read by
+                its name, so it is drawable with no claim)
               ── recovery, only when the request carries application=;
                  starts with the first wave (request-derived) ─────────────
                three stages, each waiting on the previous. Stage 1: the six
@@ -142,9 +142,8 @@ GET /v1/storage-graph?start=&end=&az=&env=&…
                the same request matchers as the by-reference reads.
                Every family fails the build on a chunk error (the storage
                build fails closed).
-               Capped at 16 chunks per family; past that the family is read
-               once unrestricted and filtered in the reader
-               (application_root_restriction_unbounded). Stage 2: kube_replicaset_owner
+               Capped at 16 chunks per family; past that the request is
+               rejected as invalid_scope before any query. Stage 2: kube_replicaset_owner
                for the recovered Deployment names and kube_job_owner for the
                recovered CronJob names (required; an empty name set issues
                nothing). Stage 3: kube_pod_owner once per non-empty kind
@@ -152,7 +151,9 @@ GET /v1/storage-graph?start=&end=&az=&env=&…
                StatefulSet, DaemonSet, and the direct Deployment / CronJob
                arms), required. Series are tallied under the family name and
                added to whatever the by-reference read of that family contributes.
-               The wave yields pod names only.
+               The claim family is read by root beside stage 1. After stage 3
+               the claim bindings are read for the recovered pods, then for
+               the claims those pods mount and the claims naming a root.
               ── wave 1, gated on kube_pod_spec_volumes_persistentvolumeclaims_info
                  and, under application=, also on the recovery and on
                  the claim family of the Application source ───────────────
@@ -160,7 +161,7 @@ GET /v1/storage-graph?start=&end=&az=&env=&…
                  a claim binding names plus the request's pod=<ns>/<name>
                  roots plus the recovered names. Under application= the binding
                  half narrows to claims whose own Application is a root
-                 or mounted by a recovered / pod= pod, every mounter of such a
+                 or mounted by a recovered pod, every mounter of such a
                  claim included, so an unrelated binding pod is not read.
                  NOT issued when the scope is empty. Chunked by
                  --netapp-qos-scope-batch-bytes; a chunk error FAILS the build
@@ -206,17 +207,18 @@ common claim or pod name is never read across the estate, and a cross pair the
 two alternations admit is dropped in the reader and tallied:
 
 ```
- L1  volume_labels phase 1 (aggr / svm groups)   aggr_* node_* qos_policy_* ALERTS   app recovery st.1
- L2  kube_persistentvolumeclaim_info{volumename}  owner completion (svm= only)        app recovery st.2
+ L1  volume_labels phase 1 (one root kind)   aggr_* (aggr=, ontap_cluster=) / node_* (ontap_node=, ontap_cluster=)   ALERTS   app recovery st.1
+ L2  kube_persistentvolumeclaim_info{volumename}  owner completion (svm=; ontap_node= runs it before L2)   app recovery st.2
  L3  bindings / pvc application / kubelet ×2 {namespace=~,persistentvolumeclaim=~}   phase 2 {volume=~tok}   st.3
- L4  pods                                          QoS ×6
+ L4  pods                                          QoS ×6   qos_policy_*   aggr_* then node_* of the reached components
  L5  kube_node_* ×4      controllers stage A
  L6                      controllers stage B
 ```
 
 Critical path: the seed, then claim expansion, then the pod / node / controller
-waves. Every query carries the request's matchers and is routed by the
-request's `az` — no query reaches a store of another zone. `ALERTS` is the one
+waves. Every Kubernetes and `ALERTS` query carries the request's
+matchers its family accepts; a Harvest query carries none. Every query is routed
+by the request's `az` — no query reaches a store declared for another zone only. `ALERTS` is the one
 family read across the requested zone.
 
 **The storage build fails closed.** On `/v1/storage-graph` a query error of any
@@ -227,10 +229,10 @@ build with HTTP 502 `reason: "upstream"` and `message: "upstream query failed:
 empty vector is never a failure. The degrade column of the table below applies
 to `/v1/graph` only.
 
-No `up{}` probe and no service-graph read. A pod / node / controller name is
-unique per namespace (or per cluster, for nodes) only, so a by-reference scope
-may admit a same-named object from another namespace or cluster; it is
-consulted by no loaded pod and the body is unchanged.
+No `up{}` probe and no service-graph read. A node or controller is read by
+name alone, so its by-reference scope may admit a same-named object from
+another cluster (or, for a controller, another namespace); it is consulted by
+no loaded pod and the body is unchanged.
 
 **Fan-out per build**. A storage request's first wave is `ALERTS` alone; everything else is the seed and the expansion. The historical unscoped inventory — 18 legs, plus 2 when the
 pod scope is non-empty, plus 4 when any loaded pod is scheduled or a `node=`
@@ -246,10 +248,10 @@ bindings still require:
 
 | Request | Recovery queries | Then |
 |---|---|---|
-| `application=x`, nothing matches | 6 (stage 1 only) | no pod query when the only bindings are unrelated |
-| one Deployment-managed claimless pod | 6 + 1 (`kube_replicaset_owner`) + 2 (`kube_pod_owner` for ReplicaSet and the direct Deployment arm) | pods 2, nodes 4, controllers 3 |
-| one CronJob-managed claimless pod | 6 + 1 (`kube_job_owner`) + 2 (`kube_pod_owner` for Job and the direct CronJob arm) | pods 2, nodes 4, controllers 3 |
-| every kind present, matched volume | 6 + 2 + 6 | plus the 38-leg forward maximum |
+| `application=x`, nothing matches | 7 (stage 1 and the claim family) | no pod query when the only bindings are unrelated |
+| one Deployment-managed claimless pod | 7 + 1 (`kube_replicaset_owner`) + 2 (`kube_pod_owner` for ReplicaSet and the direct Deployment arm) | bindings 1, pods 2, nodes 4, controllers 3 |
+| one CronJob-managed claimless pod | 7 + 1 (`kube_job_owner`) + 2 (`kube_pod_owner` for Job and the direct CronJob arm) | bindings 1, pods 2, nodes 4, controllers 3 |
+| every kind present, matched volume | 7 + 2 + 6 | plus the 38-leg forward maximum, a second claim-binding query and a second `volume_labels` query |
 
 **Fan-out per build, storage seed**: the gauge families of a flowless root plus `volume_labels`, not the old 13 first-wave families (the 18 above minus
 the five claim families), plus 1 (`kube_persistentvolumeclaim_info`) when the
@@ -258,14 +260,14 @@ rooted rows yield a PV candidate, plus 4 (bindings, claim Applications, kubelet
 chunk of the loaded claims' `(namespace, claim)` pairs, so one query for up to
 100 namespaces and 100 claim names within the byte budget, plus the pod / node / controller / QoS
 additions above for what those claims lead to. `volume_labels` is issued once
-per phase-1 chunk, plus once per owner-completion chunk (only with `svm=`, and
-only for aggregates no `aggr=` root read whole), plus once per phase-2 chunk
+per phase-1 chunk, plus once per owner-completion chunk (only with `svm=` or
+`ontap_node=`), plus once per phase-2 chunk
 when a claim matched. `TestBuildStorage_FanOutLegCount_Hub` pins:
 
 | Request | Families | `volume_labels` queries |
 |---|---|---|
-| `aggr=`, no rooted volume embeds `pvc_` | 13 | 1 |
-| `aggr=`, a candidate naming no claim | 14 | 1 |
+| `aggr=`, no rooted volume embeds `pvc_` | 11 | 1 |
+| `aggr=`, a candidate naming no claim | 12 | 1 |
 | `aggr=`, one StatefulSet-owned pod on a matched volume | 31 | 2 (phase 1, phase 2) |
 | `svm=`, the same path | 31 | 3 (phase 1, owner completion, phase 2) |
 
@@ -300,18 +302,15 @@ parser does not add the roots' namespaces to the request selector. An explicit
 
 **Storage-side roots narrow the volume-label read.** `volume_labels` is the
 largest leg of a NetApp estate and no request dimension narrows it, so a request
-rooted at `?ontap_cluster=`, `?aggr=` and/or `?svm=` restricts it to the rooted
-components, in phases:
+rooted at `?ontap_cluster=`, `?ontap_node=`, `?aggr=` or `?svm=` restricts it to
+the rooted components, in phases:
 
-1. **Phase 1 — the roots.** First-wave queries in up to two groups, mirroring
-   how the projection combines the roots (it UNIONS `aggr=` with `svm=` and
-   narrows both by `ontap_cluster=`): an aggregate group
-   `volume_labels{cluster=~"…",aggr=~"…"}` and an SVM group
-   `volume_labels{cluster=~"…",svm=~"…"}`, the cluster matcher present only
-   when the request carries `ontap_cluster=` (a request rooted at ONTAP
-   clusters alone issues `volume_labels{cluster=~"…"}`). Each group is chunked
-   by the same byte budget, charging the repeated matcher at its rendered
-   length; the groups' results are merged de-duplicated by label set. A
+1. **Phase 1 — the roots.** Queries issued beside `ALERTS`, on the one root kind
+   the request carries: `volume_labels{aggr=~"…"}` for `aggr=`,
+   `volume_labels{svm=~"…"}` for `svm=`, `volume_labels{cluster=~"…"}` for
+   `ontap_cluster=` and `volume_labels{node=~"…"}` for `ontap_node=`. The values
+   are chunked by the same byte budget, and the chunks' results are merged in
+   chunk order. A
    **qualified** `aggr=<ontap_cluster>/<name>` / `svm=<ontap_cluster>/<name>` value
    adds one group per ONTAP cluster after the bare groups —
    `volume_labels{cluster="ontap-prod",aggr=~"aggr1|aggr2"}` — so an aggregate or
@@ -322,13 +321,14 @@ components, in phases:
    restriction that would take more than sixteen queries in total, every bare and
    qualified group counted, is rejected
    as `invalid_scope` before any query, and no body is returned.
-2. **Owner completion — SVM roots only.** An aggregate's owning controller is a
-   vote over every one of its series, and an SVM group returns only the SVM's
-   share of each aggregate it touches. After phase 1 the family is re-read
-   whole for every `(ONTAP cluster, aggregate)` an SVM-group row names, minus
-   the aggregates an `aggr=` root already read whole —
-   `volume_labels{cluster="…",aggr=~"…"}`, one chunked query per ONTAP cluster.
-   Its rows feed the owner vote and the inventory, never the seed's claim read.
+2. **Owner completion — SVM and ONTAP node roots.** An aggregate's owning
+   controller is a vote over every one of its series, and an SVM or node
+   restriction returns only a share of each aggregate it touches. After phase 1
+   the family is re-read whole for every `(ONTAP cluster, aggregate)` a phase-1
+   row names — `volume_labels{cluster="…",aggr=~"…"}`, one chunked query per
+   ONTAP cluster. Under `svm=` its rows feed the owner vote and the inventory,
+   never the seed's claim read; under `ontap_node=` the claim read takes the
+   rows of every aggregate whose vote lands on a root controller.
    Once phase 2 (below) has returned, the same read runs again for every
    aggregate phase 2 ALONE named: the aggregate and SVM picks are separate, so
    a claim retained through its rooted SVM can land on a clone's aggregate. It
@@ -341,15 +341,16 @@ components, in phases:
    tokens of exactly the claims phase 1 matched (`volume=~".*<token>"`). This is the
    *forward* derivation the join already computes. It is **not issued** when
    phase 1 matched no claim; a rooted component with no claim is still drawn
-   from the unrestricted aggregate / controller / policy families. When the
+   from its phase-1 rows and the aggregate / controller families read for it. When the
    restriction names ONLY ONTAP clusters, phase 2 additionally carries
    `cluster!~"…"` for them: phase 1 read those filers whole.
 
 The three are merged, de-duplicated by label set, before the QoS wave and the
-parse. `pod=`, `application=` and `node=` compose freely — the projection ANDs
-each with the storage-exclusive roots. A request whose only storage-side root is
-`node=` reads unrestricted (a path through a Kubernetes node is found from its
-pods, not from the filer). `/v1/graph` carries no roots and never restricts.
+parse. A request carries one root kind, so `pod=`, `application=` and `node=` never
+combine with a storage-side root. Under those roots the family is read on the
+tokens of the claims the seed tracked, plus owner completion (a path through a
+Kubernetes node is found from its pods, not from the filer). `/v1/graph` carries
+no roots and never restricts.
 
 **Storage-side roots read the claim chain from the seed.** Every suffix of a phase-1 `volume` value that
 starts with `pvc_` at the start of the name or right after a `_` yields a
@@ -364,8 +365,8 @@ names a loaded claim.
 Extraction is a candidate generator, never a judge: a candidate naming no PV
 loads nothing, and the forward join still decides every pick. No candidate
 issues no claim query; no claim issues no binding, pod, node or controller
-query. A claim scope that would take more than sixteen chunks is read once
-unrestricted and filtered in the reader, with the same body. Two aggregated
+query. A claim scope is chunked however large it is, never replaced by an
+unrestricted read. Two aggregated
 warnings report the whole-hub misses: `storage_root_claim_miss` with
 `reason="no_pv_candidate"` (rooted volumes, no `pvc_` in any name) and
 `reason="no_claim"` (candidates that named no claim the build can reach); a
@@ -495,8 +496,9 @@ an empty vector is never a failure. There is no `outside_retention`
 classification, no `up{}` probe, and no last-build gauge is written. A family's
 series tally counts every series a restriction matched — the cross pairs a
 grouped restriction matched included — whether or not it landed in the body.
-`/v1/storage-graph` is unchanged: it keeps its per-namespace reads, their order
-and its bodies (`TestBuildStorage_FanOutUnchanged`).
+`/v1/storage-graph` groups its reads of known pods and claims the same way but
+keeps its own order of reads (`TestBuildStorage_FanOutUnchanged`); only the seed
+of a `pvc=` root is read per namespace.
 
 ## Query error vs empty vector
 
@@ -508,18 +510,18 @@ feature?". Query **errors** (timeout, 5xx, PromQL parse) are a separate axis:
 | 19 kube-state-metrics topology queries | **Fails the build** (HTTP 5xx / mapped `build.Reason`) | Feature omitted (no pods, no IPs, no `://` services, …) |
 | 2 accumulating-cardinality families of the Application source (`kube_replicaset_labels`, `kube_job_labels`; `_annotations` under the `annotation` source), `/v1/graph` | Log-and-continue; empty vector — **except** a failure caused by the CALLER's own context (build timeout / client disconnect), which still fails the request (`optionalQueryFatal`). Cardinality grows with history (`revisionHistoryLimit` / Job history limits), not live object count. The degrade is silent in the response — alert on the self-metric `kube_state_graph_upstream_query_failures_total{query="kube_replicaset_labels"}` / `{query="kube_job_labels"}` (or the `_annotations` names), which `pkg/promql.Client` increments for every failed query regardless of which fetch helper called it, or on the `optional topology query failed` Warn | No `data.application` for bare-ReplicaSet / Job-owned pods — which also **reshapes the Cytoscape hierarchy** (those pods reparent from `…/application/<app>/controller/…` to `…/controller/…`, an `application` group node with no other member disappears, and a PVC that inherited its Application from such a pod re-inherits from a different mounter). A degraded Job family additionally **suppresses the Job → CronJob hop** for that build (`topologyVectors.Degraded`): the hop is gated on "this Job has no Application of its own", which an unread family cannot establish, so following it would attribute a directly-managed Job's pod to its CronJob's Application — a wrong value, not a missing one. A Job with nothing of its own under a CronJob that has an Application therefore also loses it while the leg is degraded. With the hop suppressed, every degrade in this table is subtractive |
 | `kube_pod_container_info` | Log-and-continue; empty vector — **except** a failure caused by the CALLER's own context, which still fails the request (`optionalQueryFatal`). Cardinality **multiplies** with the live object count (containers × image variants, and every pod that existed at any instant of the window), so it is the largest kube-state-metrics family and the first to meet a memory-derived series limit (`the number of matching timeseries exceeds …`). Alert on `kube_state_graph_upstream_query_failures_total{query="kube_pod_container_info"}`, or watch it approach the cap (below) | No `data.containers` on any pod; nothing else moves |
-| Scoped `kube_pod_info` / `kube_pod_owner` chunks (`/v1/storage-graph` only) | **Fails the build** — a pod is topology, and a missing chunk would be a smaller, plausible, wrong body | n/a — an empty scope issues no query |
-| Scoped `kube_node_info` / `kube_node_status_addresses` / `kube_node_labels` / `kube_node_status_condition` chunks (`/v1/storage-graph` only) | **Fails the build** — a Kubernetes node is topology, same reasoning as a pod chunk | n/a — an empty scope (no scheduled pod, no `node=` root) issues no query |
-| Scoped `kube_replicaset_owner` / `kube_job_owner` chunks, and those of the Application source's Deployment, StatefulSet, DaemonSet and CronJob families (`/v1/storage-graph` only) | **Fails the build** — required exactly as their unscoped read is | n/a — an owner kind no loaded pod is owned by (or, for the two Stage-B families, no first-stage series resolved) issues no query |
-| Scoped chunks of the Application source's ReplicaSet and Job families (`/v1/storage-graph` only) | **Fails the build** — the storage build fails closed on every family but `ALERTS` | No Application for the ReplicaSets / Jobs concerned |
+| Scoped `kube_pod_info` / `kube_pod_owner` chunks (`/v1/storage-graph` and `/v1/k8s-graph`) | **Fails the build** — a pod is topology, and a missing chunk would be a smaller, plausible, wrong body | n/a — an empty scope issues no query |
+| Scoped `kube_node_info` / `kube_node_status_addresses` / `kube_node_labels` / `kube_node_status_condition` chunks (`/v1/storage-graph` and `/v1/k8s-graph`) | **Fails the build** — a Kubernetes node is topology, same reasoning as a pod chunk | n/a — an empty scope (no scheduled pod, no `node=` root) issues no query |
+| Scoped `kube_replicaset_owner` / `kube_job_owner` chunks, and those of the Application source's Deployment, StatefulSet, DaemonSet and CronJob families (`/v1/storage-graph`; `/v1/k8s-graph` too, with the Deployment and CronJob families read ahead) | **Fails the build** — required exactly as their unscoped read is | n/a — an owner kind no loaded pod is owned by (or, on `/v1/storage-graph`, for the two Stage-B families, no first-stage series resolved) issues no query |
+| Scoped chunks of the Application source's ReplicaSet and Job families (`/v1/storage-graph` and `/v1/k8s-graph`) | **Fails the build** — both builds fail closed on every family but `ALERTS` | No Application for the ReplicaSets / Jobs concerned |
 | `traces_service_graph_request_total` | **Fails the build** | No call edges; topology still returned |
 | 18 Harvest + 2 kubelet + `ALERTS` | On `/v1/graph`: log-and-continue; empty vector — **except** a failure caused by the CALLER's own context (build timeout / client disconnect), which still fails the request (`optionalQueryFatal`). On `/v1/storage-graph`: **fails the build** (502 naming the family), `ALERTS` excepted | No NetApp chain / no PVC `usage` / no `data.alerts` |
 | `traces_service_graph_request_failed_total` | Log-and-continue | Measured edges omit `error_rate` (never reports `0`) |
 | `traces_service_graph_request_server_seconds_bucket` | Log-and-continue | Measured edges omit `p90_server_ms` |
-| `up` | Warn; skip `outside_retention` classification | n/a |
+| `up` | Warn; skip `outside_retention` classification | Skip `outside_retention` classification |
 
 An **unfiltered** build with zero parsed pods **and** zero parsed nodes, plus a
-healthy `up{}`, is classified `outside_retention` (HTTP 400). A **filtered**
+non-empty `count(up)`, is classified `outside_retention` (HTTP 400). A **filtered**
 build never probes `up{}`: zero rows means "nothing in scope" and returns HTTP
 200 with empty `elements`.
 
@@ -531,8 +533,8 @@ count is taken before any aggregation, so no `sum by` helps. Every successful
 query records its result size in
 `kube_state_graph_upstream_query_result_series{query}` (buckets 1024 … 1048576;
 one observation per issued query, per chunk of a scoped read, and per backend a
-routed query reaches), and both build log lines (`graph built`,
-`storage graph built`) name the `largest_leg`. A leg whose high quantile sits
+routed query reaches), and every build log line (`graph built`,
+`storage graph built`, `k8s graph built`) names the `largest_leg`. A leg whose high quantile sits
 one bucket below the cap is the next rejection:
 
 ```promql
@@ -650,7 +652,7 @@ Helm values are in
 
 ## NetApp Harvest (18)
 
-All 18 are OPTIONAL (log-and-continue). Harvest `cluster` is the ONTAP cluster
+On `/v1/graph` all 18 are OPTIONAL (log-and-continue); `/v1/storage-graph` fails the build on a query error of any of them. Harvest `cluster` is the ONTAP cluster
 and is **never** used as a Kubernetes `?cluster=` matcher. No Harvest query
 carries an `az` or `env` matcher — the unrestricted legs and every restricted
 `volume_labels` / `qos_*` / `aggr_*` / `node_*` read alike. `?az=` still routes
@@ -679,7 +681,7 @@ names hop A matched. See
 
 | Metric | Hop | Graph role | Empty / miss |
 |---|---|---|---|
-| `volume_labels` | A — topology | Sole source of the storage *shape*: `pvc-to-netapp-aggr`, `netapp-aggr` / `netapp-node`, PVC `labels.svm`. Info series: sample **value discarded**, labels only (`cluster`, `node`, `aggr`, `svm`, `volume`). Read UNFILTERED — the interesting FlexVol names are not known until it has been read — except by a `/v1/storage-graph` request rooted at `ontap_cluster=` / `aggr=`, which reads it restricted to those components and then re-reads it for the matched claims' tokens | No NetApp nodes, edges, or `svm`, and no QoS query is issued at all |
+| `volume_labels` | A — topology | Sole source of the storage *shape*: `pvc-to-netapp-aggr`, `netapp-aggr` / `netapp-node`, PVC `labels.svm`. Info series: sample **value discarded**, labels only (`cluster`, `node`, `aggr`, `svm`, `volume`). Read UNFILTERED — the interesting FlexVol names are not known until it has been read — except by `/v1/storage-graph`, which always restricts it: an `ontap_cluster=` / `ontap_node=` / `aggr=` / `svm=` root reads it restricted to those components and then re-reads it for the matched claims' tokens, and every other root reads it by the tracked claims' tokens | No NetApp nodes (except, on `/v1/storage-graph`, the aggregates and controllers an `ontap_cluster=` / `ontap_node=` / `aggr=` root's own `aggr_*` / `node_*` series name), edges, or `svm`, and no QoS query is issued at all |
 | `qos_read_ops` | B — I/O | `<rollup>_over_time` per series, then the per-claim sum. `data.metrics.read_ops` (ops/s, verbatim — never `rate()`) | Edge kept, no I/O fields |
 | `qos_write_ops` | B | `<rollup>_over_time` per series, then the per-claim sum. `write_ops` | same |
 | `qos_read_latency` | B | `<rollup>_over_time` per series, then the per-claim sum. `read_latency_us` (average µs, verbatim) | same |
@@ -746,11 +748,11 @@ The delta is independent of `io_rollup`: it is always the last value at `end` mi
 
 **Absence.** A series with no sample in the span before `start` (created inside the window, a gap, or `start - window` older than retention) has no delta; its field is omitted, never `0`. A series whose labels changed between `start` and `end` (a policy group moved, an `svm` label added or renamed, a poller relabelled or re-zoned) is not dropped by the query: the OLD series has samples on both sides of `start`, so the upstream returns its stale change, while the new series has no start sample. The reader discards it: when any series of a workload appeared inside the window without a start value, the whole workload contributes no delta. That includes a second poller, of any zone, that started scraping the workload mid-window, even when the claim's own zone has a valid change, and a Harvest exporter restart that changes its scrape labels (`instance`, `pod`), which removes the delta of every workload on that poller for any window spanning the restart; the start value of the whole workload is then unknown. The check cannot see every stale change: a FlexVol renamed to another name the claim still matches, an ONTAP cluster or `lun` rename, a label that moved away before `start` and back inside the window, or a measurement served from the 60-second result cache before a relabel landing just before `end` still pass the old series' change. The workload's measurement is still read, and the check is per workload and family, so the claim's other workloads and families keep their deltas. A claim sums only the workloads that have a delta, so a claim with two workloads, one new, carries a partial change. A tier change sums only the claims that carry one, so it is not the tier's end weight minus its start weight when a claim appeared inside the window. A delta never creates a measurement, and the policy pick, the ceiling and the `netapp_*_join_miss` signals read the measurement rows only.
 
-**Cost.** Each delta query scans twice the window (`2w`), and the retention of the Harvest store must cover `start - w`. A delta query renders the `volume` alternation twice, so the delta read chunks the same scope with **half** the byte budget (`--netapp-qos-scope-batch-bytes`), at most 100 values per alternation as always. A scope that fits one measurement chunk can therefore split into two delta chunks. The extra queries are issued in the same wave under the same concurrency limit, merged in chunk order, and fail the build on error like every storage-build query: `+6` queries per delta chunk, none when no FlexVol matched. They reuse the family name, so self-metrics and the `upstream query failed: <family>` message carry the family only; the full text is on the query span and in the `promql query failed` log line. They are not counted in the per-family series tally (`RawSeriesCount` / `largest_leg`), which keeps describing the measurement read.
+**Cost.** Each delta query scans twice the window (`2w`), and the retention of the Harvest store must cover `start - w`. A delta query renders the `volume` alternation twice, so the delta read chunks the same scope with **half** the byte budget (`--netapp-qos-scope-batch-bytes`), at most 100 values per alternation as always. A scope that fits one measurement chunk can therefore split into two delta chunks. The extra queries are issued in the same wave under the same concurrency limit, merged in chunk order, and fail the build on error like every storage-build query: `+6` queries per delta chunk, none when no FlexVol matched. They reuse the family name, so self-metrics and the `upstream query failed: <family>` message carry the family only; the query text, truncated to 2 KiB, is on the query span and in the `promql query failed` log line. They are not counted in the per-family series tally (`RawSeriesCount` / `largest_leg`), which keeps describing the measurement read.
 
 ## kubelet (2)
 
-OPTIONAL (log-and-continue). Namespaced — `?cluster=` / `?namespace=` /
+OPTIONAL (log-and-continue) on `/v1/graph`; `/v1/storage-graph` and `/v1/k8s-graph` fail the build on a query error. Namespaced — `?cluster=` / `?namespace=` /
 `?az=` / `?env=` all apply.
 
 | Metric | Graph role | Labels read | Empty vector |
@@ -1285,7 +1287,7 @@ that share a raw name cannot be disambiguated from labels alone. Missing
 a candidate whose zone is known and different never matches it. A Kubernetes
 object's zone is the pair its cluster identity was composed from; a NetApp
 controller's or aggregate's is every pair its ONTAP cluster's entity-naming
-Harvest series carried (`volume_labels`, `aggr_*`, `node_*`, `system_node_*`).
+Harvest series carried (`volume_labels`, `aggr_*`, `node_*`).
 The check applies to the cluster-qualified aggregate and controller lookups
 (a cluster-qualified Kubernetes lookup is already zone-exact through the
 identity) and removes other-zone candidates BEFORE the missing-`cluster`
@@ -1381,5 +1383,5 @@ kind present, 38 with one matched FlexVol added. With `io_delta=true` the same
 rows issue 6 more queries for a one-chunk scope and none when no FlexVol
 matched; the delta queries reuse the family names, so the distinct-family
 counts above do not move.
-`TestBuildStorage_FanOutLegCount_Hub` pins a storage seed: families with no
-candidate, 14 with a candidate naming no claim, 31 for one claim's full path.
+`TestBuildStorage_FanOutLegCount_Hub` pins a storage seed: 11 families with no
+candidate, 12 with a candidate naming no claim, 31 for one claim's full path.
