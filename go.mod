@@ -7,10 +7,10 @@ toolchain go1.27.5
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.53.0
 	github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261121235324-cf54211a9308
-	github.com/gin-gonic/gin v1.12.0
+	github.com/gin-gonic/gin v1.13.0
 	github.com/google/uuid v1.6.0
 	github.com/prometheus/client_golang v1.25.0
-	github.com/prometheus/common v0.74.0
+	github.com/prometheus/common v0.75.0
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.45.0
 	go.opentelemetry.io/contrib/bridges/otelslog v0.21.1
